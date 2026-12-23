@@ -96,6 +96,19 @@ def _capture_text(spec: PlayerRules) -> str:
     return "no capture"
 
 
+def _move_text(spec: PlayerRules, mode: str) -> str:
+    if mode == "place":
+        return f"on your turn, {_placement_text(spec)}"
+    if mode == "move":
+        return f"on your turn, {_movement_text(spec)}"
+    if mode == "both":
+        return f"on your turn, either {_placement_text(spec)} or {_movement_text(spec)}"
+    return (
+        f"while any legal placement exists, {_placement_text(spec)}; once no placement is possible, "
+        f"on each turn {_movement_text(spec)} instead"
+    )
+
+
 def _rules_bullets(rs: Ruleset) -> list[str]:
     rs = normalize(rs)
     s0 = effective_player_rules(rs, 0)
@@ -113,28 +126,17 @@ def _rules_bullets(rs: Ruleset) -> list[str]:
 
     mode = rs.mode
     if same:
-        if mode == "place":
-            moves = _placement_text(s0)
-        elif mode == "move":
-            moves = _movement_text(s0)
-        elif mode == "both":
-            moves = f"{_placement_text(s0)}, or {_movement_text(s0)}"
-        else:
-            moves = f"{_placement_text(s0)} while possible, then {_movement_text(s0)}"
-        bullets.append(f"<strong>Moves:</strong> On your turn, {_esc(moves)}.")
+        moves = _move_text(s0, mode)
+        bullets.append(f"<strong>Moves:</strong> {_esc(moves[0].upper() + moves[1:])}.")
     else:
-        parts = []
-        for label, spec in (("X", s0), ("O", s1)):
-            if mode == "place":
-                txt = _placement_text(spec)
-            elif mode == "move":
-                txt = _movement_text(spec)
-            elif mode == "both":
-                txt = f"{_placement_text(spec)} or {_movement_text(spec)}"
-            else:
-                txt = f"{_placement_text(spec)} while possible, then {_movement_text(spec)}"
-            parts.append(f"{label}: {_esc(txt)}")
+        parts = [f"{label}: {_esc(_move_text(spec, mode))}" for label, spec in (("X", s0), ("O", s1))]
         bullets.append(f"<strong>Moves</strong> ({_esc(mode)}): " + "; ".join(parts) + ".")
+    if mode == "place_then_move":
+        bullets.append(
+            "<strong>Turn phases:</strong> placement comes first. Movement only becomes available "
+            "after no legal placement exists for the player to move (with unrestricted placement "
+            "that means a full board); a game may end before that happens."
+        )
 
     if same:
         if s0.capture:
@@ -159,11 +161,24 @@ def _rules_bullets(rs: Ruleset) -> list[str]:
         extra.append("after X's first placement, O may use the pie rule to swap sides instead of moving")
     if extra:
         bullets.append("<strong>Setup:</strong> " + _esc("; ".join(extra)) + ".")
-    bullets.append(
-        "<strong>How a game ends:</strong> completing a line or group wins immediately (unless "
-        "misère); a full board without a win is a draw; threefold repetition or reaching the "
-        f"{rs.max_turns}-ply limit is a draw."
-    )
+    end_bits: list[str] = []
+    if rs.win_type in ("line", "group"):
+        end_bits.append("completing the line or group wins immediately (unless misère, where completing it loses)")
+        if mode == "place":
+            end_bits.append("a full board without a winner is a draw")
+        else:
+            end_bits.append("a player with no legal moves loses")
+    elif rs.win_type == "majority":
+        end_bits.append("when the game ends the player with more stones wins (misère reverses this); ties are draws")
+    else:
+        end_bits.append("the game ends when the objective is met or no moves remain")
+    if rs.repetition_limit is not None:
+        end_bits.append(
+            f"threefold repetition or reaching the {rs.max_turns}-ply limit is a draw"
+        )
+    else:
+        end_bits.append(f"reaching the {rs.max_turns}-ply limit resolves the game (draw for non-scoring objectives)")
+    bullets.append("<strong>How a game ends:</strong> " + _esc("; ".join(end_bits)) + ".")
     if rs.pie_rule:
         bullets.append(
             "<strong>Pie rule:</strong> when the Swap button appears on O's first turn, O can take "
@@ -829,8 +844,11 @@ PLAY_APP_JS = r"""
   var botToken = 0;
   var selected = null;
   var cells = [];
-  var NOTE_BOT = "You play X. The bot plays O with a small built-in heuristic — not the trained model. Click a highlighted stone to see where it can move.";
-  var NOTE_HUMAN = "Pass and play: X and O take turns on this device. Select one of your stones to move it, or click a highlighted square to place.";
+  var PHASE_NOTE = game.rs.mode === "place_then_move"
+    ? " Placement comes first; stones can only be moved once no placement is legal."
+    : "";
+  var NOTE_BOT = "You play X. The bot plays O with a small built-in heuristic — not the trained model. Click a highlighted stone to see where it can move." + PHASE_NOTE;
+  var NOTE_HUMAN = "Pass and play: X and O take turns on this device. Select one of your stones to move it, or click a highlighted square to place." + PHASE_NOTE;
 
   function loadScores() {
     try {
@@ -953,6 +971,15 @@ PLAY_APP_JS = r"""
     else {
       discClass = state.turn === 0 ? "x" : "o";
       text = (state.turn === 0 ? "X" : "O") + " to move";
+      if (game.rs.mode === "place_then_move") {
+        var hasPlace = false, hasMove = false;
+        for (var ph = 0; ph < legal.length; ph++) {
+          if (legal[ph] < game.N) hasPlace = true;
+          else if (legal[ph] < game.swapAction) hasMove = true;
+        }
+        if (hasPlace) text += " · placement phase";
+        else if (hasMove) text += " · movement phase";
+      }
       if (selected !== null) text += " · choose a destination";
     }
     els.turnDisc.className = "disc small " + discClass;

@@ -81,6 +81,27 @@ def test_render_play_page_escapes_summary_and_has_movement_rules():
     assert "ruleset details" in text.lower()
 
 
+def test_place_then_move_rules_wording_and_phase_indicator():
+    from autogamer.rules import ruleset_from_dict
+
+    rs = ruleset_from_dict(
+        {
+            "blocked": [], "capture": None, "directions": [], "group_diagonal": True,
+            "height": 5, "initial": "none", "k": 3, "max_turns": 100, "misere": True,
+            "mode": "place_then_move", "movement": "king", "pie_rule": False,
+            "placement": "any", "width": 5, "win_type": "group",
+        }
+    )
+    text = render_play_page(_record(rs, summary="3aad test ruleset"), run_name="demo")
+    # wording must describe the phase switch, not "place then move each turn"
+    assert "While any legal placement exists, place a stone on any empty square" in text
+    assert "once no placement is possible" in text
+    assert "Turn phases:" in text
+    assert "a game may end before that happens" in text
+    assert "placement phase" in text and "movement phase" in text
+    assert "Completing a line or group wins immediately" in text or "completing the line or group wins immediately" in text
+
+
 def test_play_cli(tmp_path, capsys):
     run_dir = str(tmp_path / "run")
     store = RunStore(run_dir)

@@ -65,6 +65,12 @@ custodian / flip capture, line/group/majority and misère objectives, pie-rule s
 starting stones and per-player asymmetric rules. The page includes generated "How to play" bullets,
 move log, undo, scoreboard and two-player or heuristic-bot modes.
 
+Note on `place_then_move`: it is **phase-based**, matching the engine — players place stones while
+any legal placement exists for them, and only once no placement is possible do turns switch to
+movement. The page labels the current phase, and the rules text explicitly notes that some games
+can end before the movement phase is reached (for example a misère group objective that ends the
+game while the board is still filling).
+
 ## Ruleset grammar
 
 A ruleset is a JSON-serializable record. Malformed or degenerate rulesets are rejected by cheap

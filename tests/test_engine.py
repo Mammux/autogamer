@@ -471,6 +471,36 @@ def test_piece_royal_capture_no_moves_and_move_limit():
     assert st3.result == DRAW
 
 
+def test_place_then_move_phase_switch():
+    # placement phase: while any empty cell is available, only placements are legal
+    rs = normalize(
+        Ruleset(
+            width=4, height=4, win_type="group", k=4, mode="place_then_move",
+            placement="any", movement="step", capture="replacement", initial="corners", max_turns=64,
+        )
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    acts = legal_actions(c, st)
+    assert acts and all(a < c.n for a in acts)  # placements only
+    assert c.n + 0 * c.n + 1 not in acts  # no movement action yet
+
+    # movement phase: P0's stone at the corner is sealed in by blockers, so it
+    # has no adjacent placement; movement unlocks even though empty cells remain.
+    rs_move = normalize(
+        Ruleset(
+            width=3, height=3, win_type="group", k=4, mode="place_then_move",
+            placement="adjacent_own", movement="any", initial="corners",
+            blocked=(1, 3, 4), max_turns=18,
+        )
+    )
+    c2 = compile_rules(rs_move)
+    st2 = initial_state(c2)
+    acts2 = legal_actions(c2, st2)
+    assert acts2 and all(c2.n <= a < c2.swap_action for a in acts2)  # movement only
+    assert c2.n + 0 * c2.n + 2 in acts2
+
+
 def test_validation_filters_trivial_and_degenerate():
     # immediate win: checkerboard 4x4 with k=3 h/v and replacement movement
     rs = normalize(
