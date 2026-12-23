@@ -148,25 +148,28 @@ weights live in `EvalConfig` and can be changed.
 
 ### Calibration benchmark
 
-`autogamer benchmark --fidelity full` on the builtins (about two minutes on the development laptop):
+`autogamer benchmark --fidelity full` on the 12 builtins (about three minutes on the development
+laptop; scores move a little between runs because training is stochastic):
 
 | rank | score | depth | skill W | balance | dec | tension | div | ruleset |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | 0.737 | 6.0 | 0.79 | 0.95 | 1.00 | 1.00 | 0.08 | 6x6 5-in-row |
-| 2 | 0.668 | 4.5 | 0.77 | 0.80 | 1.00 | 0.82 | 0.04 | 5x5 4-in-row |
-| 3 | 0.665 | 5.0 | 0.72 | 0.80 | 1.00 | 0.53 | 0.04 | 5x5 4-in-row, place-then-move king |
-| 4 | 0.638 | 4.5 | 0.64 | 0.97 | 0.97 | 0.86 | 0.12 | 4x4 3-in-row, custodial capture |
-| 5 | 0.634 | 4.0 | 0.81 | 0.60 | 1.00 | 0.96 | 0.06 | 4x4 place-or-move step, custodial |
-| 6 | 0.634 | 5.5 | 0.61 | 1.00 | 1.00 | 0.76 | 0.06 | 4x4 3-in-row, flip capture |
-| 7 | 0.502 | 4.5 | 0.72 | 0.32 | 0.46 | 0.61 | 1.00 | tic-tac-toe (solved draw) |
-| 8 | 0.463 | 2.0 | 0.57 | 0.65 | 1.00 | 0.86 | 0.06 | 4x4 3-in-row |
-| 9 | 0.319 | 5.5 | 0.57 | 0.29 | 0.42 | 0.55 | 0.11 | misère tic-tac-toe (solved draw) |
-| 10 | 0.266 | 3.0 | 0.23 | 0.58 | 0.60 | 0.92 | 0.04 | checkerboard movement/replacement |
+| 1 | 0.712 | 6.5 | 0.71 | 0.80 | 1.00 | 0.78 | 0.04 | 5x5 directional asymmetric (X horizontal 4, O vertical 4) |
+| 2 | 0.656 | 5.5 | 0.81 | 0.55 | 1.00 | 0.75 | 0.16 | 5x5 4-in-row, place-then-move king |
+| 3 | 0.615 | 4.5 | 0.66 | 0.70 | 1.00 | 0.92 | 0.06 | 4x4 place-or-move step, custodial capture |
+| 4 | 0.592 | 4.0 | 0.61 | 0.95 | 1.00 | 0.75 | 0.08 | 6x6 5-in-row |
+| 5 | 0.571 | 4.5 | 0.62 | 0.75 | 1.00 | 0.49 | 0.18 | 5x5 asymmetric line lengths (X 4, O 5) |
+| 6 | 0.558 | 3.5 | 0.74 | 0.70 | 0.50 | 0.66 | 1.00 | tic-tac-toe (solved draw) |
+| 7 | 0.549 | 5.0 | 0.58 | 0.70 | 1.00 | 0.93 | 0.06 | 4x4 3-in-row, flip capture |
+| 8 | 0.540 | 4.0 | 0.61 | 0.65 | 1.00 | 0.69 | 0.09 | 4x4 3-in-row, custodial capture |
+| 9 | 0.521 | 5.0 | 0.63 | 0.15 | 1.00 | 1.00 | 0.04 | 5x5 4-in-row |
+| 10 | 0.458 | 3.5 | 0.55 | 0.65 | 1.00 | 0.57 | 0.06 | 4x4 3-in-row |
+| 11 | 0.235 | 4.0 | 0.34 | 0.27 | 0.55 | 0.83 | 0.08 | checkerboard movement/replacement |
+| 12 | 0.195 | 4.0 | 0.44 | 0.33 | 0.45 | 0.67 | 0.11 | misère tic-tac-toe (solved draw) |
 
-Tic-tac-toe lands below the interesting threshold (solved, draw-dominated), the larger
-k-in-a-row placement games score highest, and the replacement-movement game scores low because
-training barely converts into wins. These are heuristic scores, not ground truth; the benchmark
-command exists so the criteria can be recalibrated if the learner changes.
+The directional asymmetric game tops the table; tic-tac-toe stays below the 0.58 interesting
+threshold (solved, draw-dominated), and the replacement-movement and misère games score low. These
+are heuristic scores, not ground truth; the benchmark command exists so the criteria can be
+recalibrated if the learner changes.
 
 ## Search loop
 
