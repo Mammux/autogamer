@@ -25,6 +25,7 @@ python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/autogamer list-builtins
 .venv/bin/autogamer eval tic_tac_toe --out runs/my-eval
+.venv/bin/autogamer eval simple_chess --out runs/eval-simple-chess
 .venv/bin/autogamer search --budget 5m --out runs/demo
 .venv/bin/autogamer show runs/demo --top 10
 .venv/bin/autogamer report runs/demo --open
@@ -70,7 +71,7 @@ structural checks and random-playout filters before any training happens.
 
 | Field | Values | Meaning |
 |---|---|---|
-| `width`, `height` | 3..6, at most 36 cells | rectangular board; cells indexed row-major |
+| `width`, `height` | 3..8, at most 64 cells | rectangular board; cells indexed row-major |
 | `blocked` | tuple of cell indices | permanently blocked cells |
 | `win_type` | `line`, `group`, `majority` | k-in-a-row, connected component of size k, or most stones |
 | `k` | >= 3 | line/group size (0 for majority) |
@@ -83,8 +84,11 @@ structural checks and random-playout filters before any training happens.
 | `mode` | `place`, `move`, `both`, `place_then_move` | action repertoire; `place_then_move` places while possible, then moves |
 | `initial` | `none`, `corners`, `checker` | optional starting stones |
 | `pie_rule` | bool | second player may swap sides after the first placement |
-| `max_turns` | between N and 4N plies | hard ply bound |
+| `max_turns` | between N and 4N plies | hard ply bound (and the only draw for piece rulesets) |
 | `p0_rules`, `p1_rules` | optional per-player `PlayerRules` | asymmetric objective/capabilities (stored when the two players differ) |
+| `pieces` | optional tuple of `PieceDef` | piece definitions for `mode=pieces` (movement patterns + `royal` flag) |
+| `initial_pieces` | optional `(player, cell, piece_id)` tuples | explicit starting layout in piece mode |
+| `repetition_limit` | int or `None` (default 3) | threefold-style repetition draw limit; piece rulesets require `None` |
 
 By default both players share the same rules. A ruleset can give X and O separate `PlayerRules`
 (`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`);
@@ -100,10 +104,36 @@ the board symmetries that preserve player identity, the labelled starting setup 
 direction, so equivalent descriptions collapse to one hash. Asymmetric rulesets are not swapped
 between X and O because X always moves first.
 
+### Piece rulesets and `simple_chess`
+
+Boards can be up to 8×8 (64 cells). A ruleset with `mode="pieces"` uses per-piece movement
+patterns instead of the single-stone movement module:
+
+- `PieceDef(id, moves, royal)`: each `MovePattern` is either leaper `steps` or sliding `rays`
+  (optional `max_range`), with `capture` in `any` / `empty` / `capture`, and `relative=True` to
+  orient offsets from player 0's forward direction (rotated 180° for player 1, e.g. pawns).
+- `initial_pieces` places stone types explicitly for each player; the board keeps per-player,
+  per-piece-type bitboards.
+- Captures are by landing on an opponent piece. Capturing a `royal` piece wins immediately.
+  There are no check/checkmate restrictions (a king is simply a capturable royal piece).
+- Piece rulesets only support `win_type="royal"` and `mode="pieces"`, require `repetition_limit=None`,
+  and terminate on royal capture, no legal moves (that player loses — no stalemate draw), or
+  `max_turns` (the only draw). There is no full-board or repetition draw in piece mode.
+
+The built-in `simple_chess` is an 8×8 variant: standard starting layout and pieces, one-step pawns
+(no double-step), no castling, no en passant, no promotion, capturable kings, and a 200-ply move
+limit. Evaluation of piece rulesets uses a reduced profile (`piece_config`: 8 rounds, 2 seeds,
+32 self-play games/round, smaller arena matches, ~15–20 s on the dev laptop), skips the exact solver,
+and uses `2P + 3` input channels (per-type own/opponent planes plus blocked, empty and seat planes).
+`eval simple_chess` picks this profile automatically. Piece rulesets are excluded from default
+search seeds and from the default benchmark (use `benchmark --include-pieces` to include them);
+the JS play page rejects piece rulesets with a clear message (use `replay`/reports instead).
+
 Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_tic_tac_toe`,
 `three_in_row_4x4`, `four_in_row_5x5`, `five_in_row_6x6`, `custodian_4x4`, `flip_4x4`,
 `place_or_move_4x4`, `race_5x5`, `checker_war_4x4`, `unequal_lines_5x5` (X needs 4, O needs 5),
-`directional_lines_5x5` (X needs horizontal, O vertical).
+`directional_lines_5x5` (X needs horizontal, O vertical), and `simple_chess` (fixed piece-mode
+variant, not a search seed).
 
 ## Learner
 
@@ -120,7 +150,8 @@ place / move / swap action scores. No search is used.
   deterministic policies still produce varied games.
 - Board features are own stones, opponent stones, blocked cells, empty cells and a constant seat
   plane (whether the player to move is X or O), so asymmetric rulesets are learnable by the same
-  network architecture.
+  network architecture. Piece rulesets use `2P + 3` channels (one own/opponent plane per piece
+  type, then blocked, empty and seat); the CNN input channel count is stored in the model config.
 
 ## Criteria
 
@@ -144,7 +175,9 @@ and training-gap matches; the random anchor sits at Elo 0.
    when solved, otherwise the fraction of first moves whose Q-value is within 0.1 of the best.
 
 The ruleset score is the weighted sum; `interesting` is `score >= 0.58`. All thresholds and
-weights live in `EvalConfig` and can be changed.
+weights live in `EvalConfig` and can be changed. The exact solver is skipped for piece rulesets
+(recorded as “not supported”); diversity falls back to the Q-value opening measure and depth gets
+no solver discount.
 
 ### Calibration benchmark
 
@@ -235,7 +268,7 @@ autogamer list-builtins
 autogamer validate <ruleset> [--playouts 16]
 autogamer eval <ruleset> [--fidelity full|proxy] [--rounds R] [--seeds S] [--games G]
                        [--out DIR] [--json] [--verbose]
-autogamer benchmark [--fidelity full|proxy] [--out DIR]
+autogamer benchmark [--fidelity full|proxy] [--out DIR] [--include-pieces]
 autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--promote-threshold X] [--max-candidates N] [--builtins a,b]
                 [--workers N] [--cache PATH] [--no-cache]
@@ -255,11 +288,13 @@ autogamer replay <run_dir> <hash> [--index 0] [--moves-only]
 
 The suite covers ruleset canonicalization/mutation (including asymmetric rules, labelled setups and
 gravity orientation), engine rules (known tic-tac-toe counts, asymmetric goals/capture/movement/
-misère, pie rule, repetition), the learner improving on tic-tac-toe, solver/ratings/metrics,
-parallel workers, shared cache reuse, verification/ranking reporting, HTML report generation,
-generic play-page generation, and tiny end-to-end search with resume, `show`, and `replay`. The
-embedded JavaScript engine was also cross-checked against the Python engine on random games across
-26 rulesets (4,193 state transitions) and the page UI was exercised with a DOM stub.
+misère, pie rule, repetition, piece movement/captures, capturable royals, no-moves loss and
+move-limit draws on 8×8 `simple_chess`), the learner improving on tic-tac-toe and running on piece
+rulesets, solver/ratings/metrics, parallel workers, shared cache reuse, verification/ranking
+reporting, HTML report generation, generic play-page generation (and piece-ruleset rejection), and
+tiny end-to-end search/evaluation with resume, `show`, and `replay`. The embedded JavaScript engine
+was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
+transitions) and the page UI was exercised with a DOM stub.
 
 ## Current limits / next steps
 
@@ -267,8 +302,11 @@ embedded JavaScript engine was also cross-checked against the Python engine on r
   model capacity, but a game that is deep beyond both capacities can still look shallow.
 - No chance elements or arbitrary graph/hex boards yet (the grammar is modular so these fit as new
   fields/modules).
+- Piece rulesets currently support capturable royals only (no check/checkmate legality, no
+  castling, en passant, promotion or move-count draw rules beyond `max_turns`), and piece
+  layouts/definitions are not yet mutated by search.
 - Search parallelises across candidate evaluations on one machine; there is no distributed search.
-- The generic play page uses a small heuristic bot; playing against the actual trained checkpoint
-  would need a local inference server or an exported model.
+- The generic play page uses a small heuristic bot and does not support piece rulesets; playing
+  against the actual trained checkpoint would need a local inference server or an exported model.
 - AlphaZero-style lookahead search is deliberately deferred; the arena/agent interfaces are kept
   separate from the learner so a search agent can be added later.
