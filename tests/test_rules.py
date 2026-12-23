@@ -186,6 +186,110 @@ def test_asymmetric_mutation_and_random_sampling():
     assert asym_count > 0
 
 
+def test_simple_chess_builtin_and_piece_roundtrip():
+    rs = BUILTINS["simple_chess"]
+    assert structural_errors(rs) == []
+    assert rs.mode == "pieces" and rs.win_type == "royal"
+    assert len(rs.pieces) == 6 and len(rs.initial_pieces) == 32
+    assert rs.repetition_limit is None
+    d = ruleset_to_dict(rs)
+    assert d["mode"] == "pieces" and len(d["pieces"]) == 6 and len(d["initial_pieces"]) == 32
+    assert d["repetition_limit"] is None
+    assert ruleset_from_dict(d) == rs
+    assert "royal-capture" in summary(rs) and "mode=pieces" in summary(rs)
+    # classic rulesets still serialize without the new fields
+    ttt = ruleset_to_dict(BUILTINS["tic_tac_toe"])
+    assert "pieces" not in ttt and "initial_pieces" not in ttt and "repetition_limit" not in ttt
+    assert ruleset_hash(rs) == ruleset_hash(ruleset_from_dict(d))
+
+
+def test_piece_grammar_validation():
+    from autogamer.rules import MovePattern, PieceDef
+    from autogamer.rules.validate import structural_errors as errs_of
+
+    def base(**kw):
+        defaults = dict(
+            width=4,
+            height=4,
+            mode="pieces",
+            win_type="royal",
+            repetition_limit=None,
+            pieces=(
+                PieceDef("K", (MovePattern(steps=((1, 0), (0, 1), (-1, 0), (0, -1))),), royal=True),
+            ),
+            initial_pieces=((0, 0, "K"), (1, 15, "K")),
+            max_turns=32,
+        )
+        defaults.update(kw)
+        return Ruleset(**defaults)
+
+    assert errs_of(base()) == []
+    assert any("piece" in e for e in errs_of(Ruleset(width=4, height=4, mode="pieces", max_turns=32)))
+    assert any("mode=pieces" in e for e in errs_of(base(mode="place")))
+    assert any("repetition_limit" in e for e in errs_of(base(repetition_limit=3)))
+    assert any("royal" in e for e in errs_of(base(pieces=(PieceDef("Q", (MovePattern(rays=((1, 0),)),)),))))
+    assert any("duplicate" in e for e in errs_of(base(pieces=(
+        PieceDef("K", (MovePattern(steps=((1, 0),)),), royal=True),
+        PieceDef("K", (MovePattern(steps=((0, 1),)),)),
+    ))))
+    assert any("unknown piece" in e for e in errs_of(base(initial_pieces=((0, 0, "K"), (1, 15, "Q")))))
+    assert any("share a cell" in e for e in errs_of(base(initial_pieces=((0, 0, "K"), (1, 0, "K")))))
+    assert any("blocked" in e for e in errs_of(base(blocked=(0,))))
+    assert any("zero" in e or "pattern" in e for e in errs_of(base(pieces=(
+        PieceDef("K", (MovePattern(steps=((0, 0),)),), royal=True),
+    ))))
+    assert any("capture" in e for e in errs_of(base(pieces=(
+        PieceDef("K", (MovePattern(steps=((1, 0),), capture="bogus"),), royal=True),
+    ))))
+
+
+def test_piece_canonicalization_preserves_layout_orientation():
+    from autogamer.rules import MovePattern, PieceDef
+
+    rs = Ruleset(
+        width=4,
+        height=4,
+        mode="pieces",
+        pieces=(
+            PieceDef("K", (MovePattern(steps=((1, 0), (0, 1), (-1, 0), (0, -1))),), royal=True),
+            PieceDef("R", (MovePattern(rays=((1, 0), (-1, 0), (0, 1), (0, -1))),)),
+        ),
+        initial_pieces=((0, 0, "K"), (0, 6, "R"), (1, 15, "K")),
+        max_turns=32,
+        repetition_limit=None,
+    )
+    # piece layouts keep their authored orientation (important for display)
+    assert canonical_ruleset(rs) == normalize(rs)
+    assert ruleset_hash(rs) == ruleset_hash(
+        Ruleset(
+            width=4,
+            height=4,
+            mode="pieces",
+            pieces=(
+                PieceDef("R", (MovePattern(rays=((1, 0), (-1, 0), (0, 1), (0, -1))),)),
+                PieceDef("K", (MovePattern(steps=((1, 0), (0, 1), (-1, 0), (0, -1))),), royal=True),
+            ),
+            initial_pieces=((1, 15, "K"), (0, 6, "R"), (0, 0, "K")),
+            max_turns=32,
+            repetition_limit=None,
+        )
+    )
+    # a different initial layout has a different hash
+    other = Ruleset(
+        width=4,
+        height=4,
+        mode="pieces",
+        pieces=(
+            PieceDef("K", (MovePattern(steps=((1, 0), (0, 1), (-1, 0), (0, -1))),), royal=True),
+            PieceDef("R", (MovePattern(rays=((1, 0), (-1, 0), (0, 1), (0, -1))),)),
+        ),
+        initial_pieces=((0, 0, "K"), (0, 5, "R"), (1, 15, "K")),
+        max_turns=32,
+        repetition_limit=None,
+    )
+    assert ruleset_hash(rs) != ruleset_hash(other)
+
+
 def test_line_window_masks_and_initial_stones():
     rs = BUILTINS["tic_tac_toe"]
     masks = line_window_masks(rs)

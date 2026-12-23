@@ -177,9 +177,14 @@ def _transform_candidate(
 
 def all_symmetries(rs: Ruleset) -> list[Ruleset]:
     rs = normalize(rs)
+    # Piece rulesets carry an explicit initial layout and relative piece
+    # directions; keep their orientation so the starting position is displayed
+    # as authored and legacy-style symmetry dedupe is not applied.
+    if rs.mode == "pieces":
+        return [rs]
+    out: list[Ruleset] = []
     spec0 = effective_player_rules(rs, 0)
     spec1 = effective_player_rules(rs, 1)
-    out: list[Ruleset] = []
     for name, coord_fn, vec_fn in _TRANSFORMS:
         cand = _transform_candidate(rs, spec0, spec1, name, coord_fn, vec_fn)
         if cand is not None:

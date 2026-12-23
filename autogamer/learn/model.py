@@ -6,10 +6,11 @@ import torch
 import torch.nn as nn
 
 
-def default_model_config(width: int, height: int) -> dict:
+def default_model_config(width: int, height: int, in_channels: int = 5) -> dict:
     return {
         "width": width,
         "height": height,
+        "in_channels": in_channels,
         "channels": 32,
         "emb": 32,
         "hidden": 64,
@@ -22,6 +23,7 @@ class PolicyValueNet(nn.Module):
         self,
         width: int,
         height: int,
+        in_channels: int = 5,
         channels: int = 32,
         emb: int = 32,
         hidden: int = 64,
@@ -34,6 +36,7 @@ class PolicyValueNet(nn.Module):
         self.config = {
             "width": width,
             "height": height,
+            "in_channels": in_channels,
             "channels": channels,
             "emb": emb,
             "hidden": hidden,
@@ -41,7 +44,7 @@ class PolicyValueNet(nn.Module):
         }
         self.action_space = self.n + self.n * self.n + 1
         self.encoder = nn.Sequential(
-            nn.Conv2d(5, channels, 3, padding=1),
+            nn.Conv2d(in_channels, channels, 3, padding=1),
             nn.ReLU(),
             nn.Conv2d(channels, channels, 3, padding=1),
             nn.ReLU(),

@@ -24,16 +24,18 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 MIN_SIZE = 3
-MAX_SIZE = 6
-MAX_CELLS = 36
+MAX_SIZE = 8
+MAX_CELLS = 64
+MAX_CLASSIC_SIZE = 6
 
 DIRECTIONS = ("h", "v", "d1", "d2")
-WIN_TYPES = ("line", "group", "majority")
+WIN_TYPES = ("line", "group", "majority", "royal")
 PLACEMENTS = ("any", "adjacent_own", "adjacent_stones", "gravity")
 MOVEMENTS = ("step", "king", "slide", "queen", "any")
 CAPTURES = ("replacement", "custodian", "flip")
-MODES = ("place", "move", "both", "place_then_move")
+MODES = ("place", "move", "both", "place_then_move", "pieces")
 INITIALS = ("none", "corners", "checker")
+PATTERN_CAPTURES = ("any", "empty", "capture")
 
 
 def default_max_turns(width: int, height: int) -> int:
@@ -50,6 +52,32 @@ class PlayerRules:
     placement: str | None = "any"
     movement: str | None = None
     capture: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MovePattern:
+    """One movement option of a piece.
+
+    ``steps`` are leaper offsets (e.g. a knight) and ``rays`` are slide
+    directions (e.g. a rook/bishop), optionally capped by ``max_range``.
+    With ``relative=True`` offsets are given from player 0's forward direction
+    (towards decreasing y) and are rotated 180 degrees for player 1.
+    ``capture`` restricts the destination: ``any`` (empty or enemy), ``empty``
+    (non-capturing only) or ``capture`` (capturing only).
+    """
+
+    steps: tuple[tuple[int, int], ...] = ()
+    rays: tuple[tuple[int, int], ...] = ()
+    max_range: int | None = None
+    capture: str = "any"
+    relative: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PieceDef:
+    id: str
+    moves: tuple[MovePattern, ...] = ()
+    royal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +99,9 @@ class Ruleset:
     max_turns: int = 18
     p0_rules: PlayerRules | None = None
     p1_rules: PlayerRules | None = None
+    pieces: tuple[PieceDef, ...] = ()
+    initial_pieces: tuple[tuple[int, int, str], ...] = ()
+    repetition_limit: int | None = 3
 
     @property
     def n_cells(self) -> int:
@@ -132,6 +163,72 @@ def _shared_spec(rs: Ruleset) -> PlayerRules:
     )
 
 
+def move_pattern_to_dict(p: MovePattern) -> dict[str, Any]:
+    return {
+        "steps": [list(s) for s in p.steps],
+        "rays": [list(r) for r in p.rays],
+        "max_range": p.max_range,
+        "capture": p.capture,
+        "relative": p.relative,
+    }
+
+
+def move_pattern_from_dict(d: dict[str, Any]) -> MovePattern:
+    allowed = {"steps", "rays", "max_range", "capture", "relative"}
+    unknown = set(d) - allowed
+    if unknown:
+        raise ValueError(f"unknown move pattern fields: {sorted(unknown)}")
+    max_range = d.get("max_range")
+    return MovePattern(
+        steps=tuple((int(s[0]), int(s[1])) for s in d.get("steps", ())),
+        rays=tuple((int(r[0]), int(r[1])) for r in d.get("rays", ())),
+        max_range=int(max_range) if max_range is not None else None,
+        capture=str(d.get("capture", "any")),
+        relative=bool(d.get("relative", False)),
+    )
+
+
+def piece_def_to_dict(piece: PieceDef) -> dict[str, Any]:
+    return {
+        "id": piece.id,
+        "moves": [move_pattern_to_dict(m) for m in piece.moves],
+        "royal": piece.royal,
+    }
+
+
+def piece_def_from_dict(d: dict[str, Any]) -> PieceDef:
+    allowed = {"id", "moves", "royal"}
+    unknown = set(d) - allowed
+    if unknown:
+        raise ValueError(f"unknown piece fields: {sorted(unknown)}")
+    return PieceDef(
+        id=str(d.get("id", "")),
+        moves=tuple(move_pattern_from_dict(m) for m in d.get("moves", ())),
+        royal=bool(d.get("royal", False)),
+    )
+
+
+def _normalize_pattern(p: MovePattern) -> MovePattern:
+    return MovePattern(
+        steps=tuple(sorted(set((int(a), int(b)) for a, b in p.steps))),
+        rays=tuple(sorted(set((int(a), int(b)) for a, b in p.rays))),
+        max_range=int(p.max_range) if p.max_range is not None else None,
+        capture=str(p.capture),
+        relative=bool(p.relative),
+    )
+
+
+def _normalize_piece(piece: PieceDef) -> PieceDef:
+    moves = tuple(
+        sorted(set(_normalize_pattern(m) for m in piece.moves), key=repr)
+    )
+    return PieceDef(id=str(piece.id), moves=moves, royal=bool(piece.royal))
+
+
+def _is_piece_mode(rs: Ruleset) -> bool:
+    return rs.mode == "pieces" or bool(rs.pieces)
+
+
 def effective_player_rules(rs: Ruleset, player: int) -> PlayerRules:
     """Resolve the rules used by ``player`` (0 = X, 1 = O)."""
     if rs.p0_rules is None and rs.p1_rules is None:
@@ -178,6 +275,30 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
 def normalize(rs: Ruleset) -> Ruleset:
     """Canonicalize irrelevant fields and sort collections."""
     blocked = tuple(sorted(set(rs.blocked)))
+    if rs.mode == "pieces" or rs.pieces:
+        pieces = tuple(sorted((_normalize_piece(p) for p in rs.pieces), key=lambda p: p.id))
+        initial_pieces = tuple(
+            sorted((int(pl), int(cell), str(pid)) for pl, cell, pid in rs.initial_pieces)
+        )
+        if rs.mode == "pieces":
+            return replace(
+                rs,
+                blocked=blocked,
+                win_type="royal",
+                k=0,
+                directions=(),
+                group_diagonal=False,
+                misere=False,
+                placement=None,
+                movement=None,
+                capture=None,
+                initial="none",
+                p0_rules=None,
+                p1_rules=None,
+                pieces=pieces,
+                initial_pieces=initial_pieces,
+            )
+        return replace(rs, blocked=blocked, pieces=pieces, initial_pieces=initial_pieces)
     initial = rs.initial
     if rs.mode == "place":
         initial = "none"
@@ -244,6 +365,11 @@ def ruleset_to_dict(rs: Ruleset) -> dict[str, Any]:
     if rs.p0_rules is not None and rs.p1_rules is not None:
         d["p0_rules"] = player_rules_to_dict(rs.p0_rules)
         d["p1_rules"] = player_rules_to_dict(rs.p1_rules)
+    if rs.repetition_limit != 3:
+        d["repetition_limit"] = rs.repetition_limit
+    if rs.pieces:
+        d["pieces"] = [piece_def_to_dict(p) for p in rs.pieces]
+        d["initial_pieces"] = [[pl, cell, pid] for pl, cell, pid in rs.initial_pieces]
     return d
 
 
@@ -266,12 +392,22 @@ def ruleset_from_dict(d: dict[str, Any]) -> Ruleset:
         "max_turns",
         "p0_rules",
         "p1_rules",
+        "pieces",
+        "initial_pieces",
+        "repetition_limit",
     }
     unknown = set(d) - known
     if unknown:
         raise ValueError(f"unknown ruleset fields: {sorted(unknown)}")
     p0 = player_rules_from_dict(d["p0_rules"]) if d.get("p0_rules") is not None else None
     p1 = player_rules_from_dict(d["p1_rules"]) if d.get("p1_rules") is not None else None
+    pieces = tuple(piece_def_from_dict(p) for p in d.get("pieces", ()))
+    initial_pieces = tuple(
+        (int(item[0]), int(item[1]), str(item[2])) for item in d.get("initial_pieces", ())
+    )
+    repetition_limit = d.get("repetition_limit", 3)
+    if repetition_limit is not None:
+        repetition_limit = int(repetition_limit)
     rs = Ruleset(
         width=int(d.get("width", 3)),
         height=int(d.get("height", 3)),
@@ -290,6 +426,9 @@ def ruleset_from_dict(d: dict[str, Any]) -> Ruleset:
         max_turns=int(d.get("max_turns", default_max_turns(int(d.get("width", 3)), int(d.get("height", 3))))),
         p0_rules=p0,
         p1_rules=p1,
+        pieces=pieces,
+        initial_pieces=initial_pieces,
+        repetition_limit=repetition_limit,
     )
     return normalize(rs)
 
@@ -313,6 +452,13 @@ def _objective_label(spec: PlayerRules) -> str:
 
 def summary(rs: Ruleset) -> str:
     rs = normalize(rs)
+    if rs.mode == "pieces":
+        ids = ",".join(p.id for p in rs.pieces)
+        royals = sum(1 for p in rs.pieces if p.royal)
+        return (
+            f"{rs.width}x{rs.height} royal-capture pieces=[{ids}] royals={royals} "
+            f"start={len(rs.initial_pieces)} mode=pieces max_turns={rs.max_turns}"
+        )
     bits = [f"{rs.width}x{rs.height}"]
     if rs.blocked:
         bits.append(f"{len(rs.blocked)} blocked")

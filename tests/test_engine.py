@@ -364,6 +364,113 @@ def test_validate_rejects_invalid_asymmetric_rulesets():
     assert any("win_type" in e for e in structural_errors(mixed_win))
 
 
+def test_simple_chess_piece_moves_and_captures():
+    c = compile_rules(BUILTINS["simple_chess"])
+    st = initial_state(c)
+    acts = legal_actions(c, st)
+    assert len(acts) == 12  # 8 one-step pawn moves + 4 knight moves
+    # white pawn at cell 48 (row 6, col 0) moves one step up to cell 40
+    assert c.n + 48 * c.n + 40 in acts
+    assert c.n + 48 * c.n + 32 not in acts  # no double-step
+    # black pawn at cell 8 (row 1, col 0) moves down to cell 16 after white's move
+    st2 = step(c, st, c.n + 48 * c.n + 40)
+    acts2 = legal_actions(c, st2)
+    assert c.n + 8 * c.n + 16 in acts2
+    # pawn cannot capture straight ahead and no promotion move kind exists: only move action range
+    assert all(c.n <= a < c.swap_action for a in acts)
+
+    # knight jump and pawn diagonal capture in a crafted small position
+    from autogamer.engine.game import State
+
+    # use simple_chess board: white pawn on (2,4)=34, black piece on (3,3)=27
+    key = 0
+    p0 = (1 << 34) | (1 << 4)
+    p1 = (1 << 27) | (1 << 60)
+    pieces0 = (0, 0, 0, 0, 0, 0)
+    pieces1 = (0, 0, 0, 0, 0, 0)
+    # K index 0 is royal in sorted piece order B,K,N,P,Q,R -> need actual order
+    idx = {pid: i for i, pid in enumerate(c.piece_ids)}
+    p0_list = [0] * len(c.piece_ids)
+    p1_list = [0] * len(c.piece_ids)
+    p0_list[idx["K"]] |= 1 << 4
+    p0_list[idx["P"]] |= 1 << 34
+    p1_list[idx["K"]] |= 1 << 60
+    p1_list[idx["P"]] |= 1 << 27
+    stc = State(
+        sum(p0_list), sum(p1_list), 0, 0, (), ONGOING, tuple(p0_list), tuple(p1_list)
+    )
+    acts_c = legal_actions(c, stc)
+    capture = c.n + 34 * c.n + 27
+    assert capture in acts_c
+    nxt = step(c, stc, capture)
+    assert not ((nxt.p1 >> 27) & 1)
+    assert (nxt.p0 >> 27) & 1
+    assert nxt.result == ONGOING
+
+
+def test_piece_royal_capture_no_moves_and_move_limit():
+    from autogamer.rules import MovePattern, PieceDef
+    from autogamer.engine.game import DRAW, State
+
+    # rook captures the enemy royal piece -> immediate win
+    rs = Ruleset(
+        width=4, height=4, mode="pieces", win_type="royal", repetition_limit=None, max_turns=32,
+        pieces=(
+            PieceDef("K", (MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
+            PieceDef("R", (MovePattern(rays=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=False),
+        ),
+        initial_pieces=((0, 0, "K"), (0, 12, "R"), (1, 15, "K")),
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    capture = c.n + 12 * c.n + 15
+    assert capture in legal_actions(c, st)
+    nxt = step(c, st, capture)
+    assert nxt.result == 0
+    assert not ((nxt.p1 >> 15) & 1)
+
+    # a player with no legal moves loses (no stalemate draw)
+    rs2 = Ruleset(
+        width=3, height=3, mode="pieces", win_type="royal", repetition_limit=None, max_turns=18,
+        blocked=(1, 3, 4),
+        pieces=(
+            PieceDef("K", (MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
+        ),
+        initial_pieces=((1, 0, "K"), (0, 8, "K")),
+    )
+    c2 = compile_rules(rs2)
+    st2 = initial_state(c2)
+    acts = legal_actions(c2, st2)
+    assert acts  # X can move from the corner
+    nxt2 = step(c2, st2, acts[0])
+    assert nxt2.result == 0  # O is trapped and has no legal moves
+
+    # only the move limit draws; repeating positions does not
+    rs3 = Ruleset(
+        width=4, height=4, mode="pieces", win_type="royal", repetition_limit=None, max_turns=6,
+        pieces=(
+            PieceDef("K", (MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))),), royal=True),
+        ),
+        initial_pieces=((0, 0, "K"), (1, 15, "K")),
+    )
+    c3 = compile_rules(rs3)
+    st3 = initial_state(c3)
+    seq = [
+        c3.n + 0 * c3.n + 5,
+        c3.n + 15 * c3.n + 10,
+        c3.n + 5 * c3.n + 0,
+        c3.n + 10 * c3.n + 15,
+        c3.n + 0 * c3.n + 5,
+        c3.n + 15 * c3.n + 10,
+    ]
+    for i, a in enumerate(seq):
+        assert a in legal_actions(c3, st3)
+        st3 = step(c3, st3, a)
+        if i < len(seq) - 1:
+            assert st3.result == ONGOING  # repeated positions do not end the game
+    assert st3.result == DRAW
+
+
 def test_validation_filters_trivial_and_degenerate():
     # immediate win: checkerboard 4x4 with k=3 h/v and replacement movement
     rs = normalize(

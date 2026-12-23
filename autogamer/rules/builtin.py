@@ -2,7 +2,64 @@
 
 from __future__ import annotations
 
-from .schema import DIRECTIONS, PlayerRules, Ruleset, normalize, with_player_rules
+from .schema import (
+    DIRECTIONS,
+    MovePattern,
+    PieceDef,
+    PlayerRules,
+    Ruleset,
+    normalize,
+    with_player_rules,
+)
+
+_ORTHO = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_DIAG = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+_KING = _ORTHO + _DIAG
+_KNIGHT = (
+    (1, 2), (2, 1), (2, -1), (1, -2),
+    (-1, -2), (-2, -1), (-2, 1), (-1, 2),
+)
+
+
+def _simple_chess() -> Ruleset:
+    """8x8 chess-like variant: no castling, en passant, promotion or check rules.
+
+    Kings are ordinary capturable royal pieces (capturing one wins immediately),
+    pawns move one square forward and capture diagonally, a player with no legal
+    moves loses, and the only draw is reaching max_turns.
+    """
+    pieces = (
+        PieceDef(id="K", moves=(MovePattern(steps=_KING),), royal=True),
+        PieceDef(id="Q", moves=(MovePattern(rays=_KING),)),
+        PieceDef(id="R", moves=(MovePattern(rays=_ORTHO),)),
+        PieceDef(id="B", moves=(MovePattern(rays=_DIAG),)),
+        PieceDef(id="N", moves=(MovePattern(steps=_KNIGHT),)),
+        PieceDef(
+            id="P",
+            moves=(
+                MovePattern(steps=((0, -1),), capture="empty", relative=True),
+                MovePattern(steps=((-1, -1), (1, -1)), capture="capture", relative=True),
+            ),
+        ),
+    )
+    back = ("R", "N", "B", "Q", "K", "B", "N", "R")
+    initial: list[tuple[int, int, str]] = []
+    for x, pid in enumerate(back):
+        initial.append((1, 0 * 8 + x, pid))  # black (O) back rank, top
+        initial.append((1, 1 * 8 + x, "P"))
+        initial.append((0, 6 * 8 + x, "P"))  # white (X) pawns
+        initial.append((0, 7 * 8 + x, pid))  # white back rank, bottom
+    return normalize(
+        Ruleset(
+            width=8,
+            height=8,
+            mode="pieces",
+            pieces=pieces,
+            initial_pieces=tuple(initial),
+            max_turns=200,
+            repetition_limit=None,
+        )
+    )
 
 BUILTINS: dict[str, Ruleset] = {
     "tic_tac_toe": normalize(
@@ -104,6 +161,7 @@ BUILTINS: dict[str, Ruleset] = {
         PlayerRules(k=4, directions=("h",), placement="any"),
         PlayerRules(k=4, directions=("v",), placement="any"),
     ),
+    "simple_chess": _simple_chess(),
 }
 
 

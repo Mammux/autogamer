@@ -370,7 +370,9 @@ def train(
     cfg = cfg or TrainingConfig()
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
-    model_cfg = default_model_config(compiled.w, compiled.h)
+    model_cfg = default_model_config(
+        compiled.w, compiled.h, in_channels=getattr(compiled, "feature_channels", 5)
+    )
     for key in ("channels", "emb", "hidden", "qk_dim"):
         override = getattr(cfg, key)
         if override is not None:

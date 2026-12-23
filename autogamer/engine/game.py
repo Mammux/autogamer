@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 from autogamer.rules.geometry import (
     has_group,
@@ -27,6 +28,7 @@ from autogamer.rules.geometry import (
     ray_cells,
 )
 from autogamer.rules.schema import (
+    PieceDef,
     PlayerRules,
     Ruleset,
     action_space_size,
@@ -58,6 +60,9 @@ class State:
     ply: int
     history: tuple[int, ...]
     result: int = ONGOING  # ONGOING, 0, 1, or DRAW (2)
+    # per-piece-type bitboards for piece rulesets (empty for classic games)
+    pieces0: tuple[int, ...] = ()
+    pieces1: tuple[int, ...] = ()
 
 
 class CompiledRules:
@@ -84,6 +89,12 @@ class CompiledRules:
         "capture_rays",
         "swap_action",
         "action_space",
+        "piece_mode",
+        "piece_ids",
+        "piece_royal",
+        "feature_channels",
+        "piece_leapers",
+        "piece_rays",
     )
 
     def __init__(self, rs: Ruleset):
@@ -110,7 +121,13 @@ class CompiledRules:
         self.pie_rule = rs.pie_rule
         self.initial = rs.initial
         self.max_turns = rs.max_turns
-        self.has_movement = any(spec.movement is not None for spec in self.specs)
+        self.piece_mode = rs.mode == "pieces"
+        self.piece_ids = tuple(p.id for p in rs.pieces)
+        self.piece_royal = tuple(bool(p.royal) for p in rs.pieces)
+        self.feature_channels = (2 * len(rs.pieces) + 3) if self.piece_mode else 5
+        self.has_movement = self.piece_mode or any(
+            spec.movement is not None for spec in self.specs
+        )
 
         self.ortho_nbrs = tuple(tuple(ortho_neighbors(c, w, h)) for c in range(n))
         king_nbrs = []
@@ -153,6 +170,69 @@ class CompiledRules:
         )
         self.swap_action = n + n * n
         self.action_space = action_space_size(n)
+
+        self.piece_leapers: tuple[Any, ...] = ()
+        self.piece_rays: tuple[Any, ...] = ()
+        if self.piece_mode:
+            leapers_players = []
+            rays_players = []
+            for player in (0, 1):
+                leapers_types = []
+                rays_types = []
+                for piece in rs.pieces:
+                    leaper_cells = []
+                    ray_cells_list = []
+                    for src in range(n):
+                        x0, y0 = src % w, src // w
+                        leaper_map: dict[int, list[bool]] = {}
+                        ray_entries = []
+                        for pat in piece.moves:
+                            if pat.relative and player == 1:
+                                steps = tuple((-dx, -dy) for dx, dy in pat.steps)
+                                rays = tuple((-dx, -dy) for dx, dy in pat.rays)
+                            else:
+                                steps = pat.steps
+                                rays = pat.rays
+                            allow_empty = pat.capture in ("any", "empty")
+                            allow_capture = pat.capture in ("any", "capture")
+                            for dx, dy in steps:
+                                nx, ny = x0 + dx, y0 + dy
+                                if 0 <= nx < w and 0 <= ny < h:
+                                    dst = ny * w + nx
+                                    if self.blocked_mask & (1 << dst):
+                                        continue
+                                    entry = leaper_map.setdefault(dst, [False, False])
+                                    entry[0] = entry[0] or allow_empty
+                                    entry[1] = entry[1] or allow_capture
+                            for dx, dy in rays:
+                                cells = []
+                                nx, ny = x0 + dx, y0 + dy
+                                steps_taken = 0
+                                while 0 <= nx < w and 0 <= ny < h:
+                                    if pat.max_range is not None and steps_taken >= pat.max_range:
+                                        break
+                                    dst = ny * w + nx
+                                    if self.blocked_mask & (1 << dst):
+                                        break
+                                    cells.append(dst)
+                                    steps_taken += 1
+                                    nx += dx
+                                    ny += dy
+                                if cells:
+                                    ray_entries.append((tuple(cells), allow_empty, allow_capture))
+                        leaper_cells.append(
+                            tuple(
+                                (dst, flags[0], flags[1])
+                                for dst, flags in sorted(leaper_map.items())
+                            )
+                        )
+                        ray_cells_list.append(tuple(ray_entries))
+                    leapers_types.append(tuple(leaper_cells))
+                    rays_types.append(tuple(ray_cells_list))
+                leapers_players.append(tuple(leapers_types))
+                rays_players.append(tuple(rays_types))
+            self.piece_leapers = tuple(leapers_players)
+            self.piece_rays = tuple(rays_players)
 
 
 @lru_cache(maxsize=512)
@@ -293,7 +373,58 @@ def _move_actions(
     return out
 
 
+def _piece_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
+    player = state.turn
+    n = compiled.n
+    own_pieces = state.pieces0 if player == 0 else state.pieces1
+    if player == 0:
+        own_board, opp_board = state.p0, state.p1
+    else:
+        own_board, opp_board = state.p1, state.p0
+    occupied = own_board | opp_board
+    leapers_p = compiled.piece_leapers[player]
+    rays_p = compiled.piece_rays[player]
+    acts: list[int] = []
+    seen: set[int] = set()
+    for t, own in enumerate(own_pieces):
+        bits = own
+        while bits:
+            lsb = bits & -bits
+            src = lsb.bit_length() - 1
+            bits ^= lsb
+            base = n + src * n
+            for dst, allow_empty, allow_capture in leapers_p[t][src]:
+                bit = 1 << dst
+                if occupied & bit:
+                    if not (opp_board & bit and allow_capture):
+                        continue
+                elif not allow_empty:
+                    continue
+                a = base + dst
+                if a not in seen:
+                    seen.add(a)
+                    acts.append(a)
+            for cells, allow_empty, allow_capture in rays_p[t][src]:
+                for dst in cells:
+                    bit = 1 << dst
+                    if occupied & bit:
+                        if opp_board & bit and allow_capture:
+                            a = base + dst
+                            if a not in seen:
+                                seen.add(a)
+                                acts.append(a)
+                        break
+                    if allow_empty:
+                        a = base + dst
+                        if a not in seen:
+                            seen.add(a)
+                            acts.append(a)
+    return acts
+
+
 def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
+    if compiled.piece_mode:
+        return _piece_legal_actions(compiled, state)
     spec = compiled.specs[state.turn]
     own, opp, occupied, empty = _boards(compiled, state)
     mode = compiled.mode
@@ -386,6 +517,44 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
     return p0, p1, mover, dest
 
 
+def _apply_piece_move(
+    compiled: CompiledRules, state: State, action: int
+) -> tuple[int, int, int, int, bool, tuple[int, ...], tuple[int, ...]]:
+    n = compiled.n
+    if action < n or action >= compiled.swap_action:
+        raise ValueError("piece rulesets only support move actions")
+    q = action - n
+    src, dst = q // n, q % n
+    mover = state.turn
+    pieces0 = list(state.pieces0)
+    pieces1 = list(state.pieces1)
+    mover_pieces = pieces0 if mover == 0 else pieces1
+    opp_pieces = pieces1 if mover == 0 else pieces0
+    sbit, dbit = 1 << src, 1 << dst
+    piece_type = -1
+    for t, bb in enumerate(mover_pieces):
+        if bb & sbit:
+            piece_type = t
+            break
+    if piece_type < 0:
+        raise ValueError("illegal move source")
+    mover_pieces[piece_type] &= ~sbit
+    captured_royal = False
+    for t, bb in enumerate(opp_pieces):
+        if bb & dbit:
+            opp_pieces[t] = bb & ~dbit
+            captured_royal = bool(compiled.piece_royal[t])
+            break
+    mover_pieces[piece_type] |= dbit
+    p0 = 0
+    for bb in pieces0:
+        p0 |= bb
+    p1 = 0
+    for bb in pieces1:
+        p1 |= bb
+    return p0, p1, mover, dst, captured_royal, tuple(pieces0), tuple(pieces1)
+
+
 def _has_win(compiled: CompiledRules, board: int, player: int) -> bool:
     spec = compiled.specs[player]
     if spec.win_type == "line":
@@ -444,6 +613,25 @@ def _make_result(
 def step(compiled: CompiledRules, state: State, action: int) -> State:
     if state.result != ONGOING:
         raise ValueError("cannot step a finished game")
+    if compiled.piece_mode:
+        p0, p1, mover, _dest, captured_royal, pieces0, pieces1 = _apply_piece_move(
+            compiled, state, action
+        )
+        next_turn = 1 - mover
+        ply_new = state.ply + 1
+        history_new = state.history
+        if captured_royal:
+            result = mover
+        elif ply_new >= compiled.max_turns:
+            result = DRAW
+        else:
+            probe = State(
+                p0, p1, next_turn, ply_new, history_new, ONGOING, pieces0, pieces1
+            )
+            result = mover if not _compute_actions(compiled, probe) else ONGOING
+        return State(
+            p0, p1, next_turn, ply_new, history_new, result, pieces0, pieces1
+        )
     p0, p1, mover, _dest = apply_action(compiled, state, action)
     next_turn = 1 - state.turn
     ply_new = state.ply + 1
@@ -464,6 +652,22 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
 
 
 def initial_state(compiled: CompiledRules) -> State:
+    if compiled.piece_mode:
+        idx = {pid: i for i, pid in enumerate(compiled.piece_ids)}
+        pieces0 = [0] * len(compiled.piece_ids)
+        pieces1 = [0] * len(compiled.piece_ids)
+        for player, cell, pid in compiled.rs.initial_pieces:
+            (pieces0 if player == 0 else pieces1)[idx[pid]] |= 1 << cell
+        p0 = 0
+        for bb in pieces0:
+            p0 |= bb
+        p1 = 0
+        for bb in pieces1:
+            p1 |= bb
+        st = State(p0, p1, 0, 0, (), ONGOING, tuple(pieces0), tuple(pieces1))
+        if not _compute_actions(compiled, st):
+            st = State(p0, p1, 0, 0, (), 1, tuple(pieces0), tuple(pieces1))
+        return st
     p0, p1 = initial_bitboards(compiled.rs)
     key0 = position_key(compiled, p0, p1, 0)
     st = State(p0, p1, 0, 0, (key0,), ONGOING)

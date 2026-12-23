@@ -22,6 +22,7 @@ from .schema import (
     MIN_SIZE,
     MODES,
     MOVEMENTS,
+    PATTERN_CAPTURES,
     PLACEMENTS,
     WIN_TYPES,
     PlayerRules,
@@ -81,6 +82,79 @@ def structural_errors(rs: Ruleset) -> list[str]:
     if errs:
         return errs
 
+    if rs.mode == "pieces" or rs.pieces:
+        if not rs.pieces:
+            errs.append("mode=pieces needs at least one piece definition")
+        if rs.mode != "pieces":
+            errs.append("piece rulesets require mode=pieces")
+        if rs.win_type != "royal":
+            errs.append("piece rulesets require win_type=royal")
+        if rs.pie_rule:
+            errs.append("pie rule is not supported for piece rulesets")
+        if rs.repetition_limit is not None:
+            errs.append("piece rulesets only draw by max_turns; repetition_limit must be None")
+        ids: list[str] = []
+        royal_ids: set[str] = set()
+        for piece in rs.pieces:
+            if not piece.id or len(piece.id) > 4 or any(ch.isspace() for ch in piece.id):
+                errs.append(f"invalid piece id {piece.id!r}")
+            if piece.id in ids:
+                errs.append(f"duplicate piece id {piece.id!r}")
+            ids.append(piece.id)
+            if piece.royal:
+                royal_ids.add(piece.id)
+            if not piece.moves:
+                errs.append(f"piece {piece.id!r} needs at least one move pattern")
+            for pat in piece.moves:
+                if pat.capture not in PATTERN_CAPTURES:
+                    errs.append(f"piece {piece.id!r}: unknown pattern capture {pat.capture!r}")
+                if not pat.steps and not pat.rays:
+                    errs.append(f"piece {piece.id!r}: pattern needs steps or rays")
+                if pat.max_range is not None and pat.max_range < 1:
+                    errs.append(f"piece {piece.id!r}: max_range must be >= 1")
+                for dx, dy in pat.steps:
+                    if dx == 0 and dy == 0:
+                        errs.append(f"piece {piece.id!r}: zero step offset")
+                    if abs(dx) >= max(w, h) or abs(dy) >= max(w, h):
+                        errs.append(f"piece {piece.id!r}: step offset out of range")
+                for dx, dy in pat.rays:
+                    if dx == 0 and dy == 0:
+                        errs.append(f"piece {piece.id!r}: zero ray direction")
+                    elif abs(dx) > 1 or abs(dy) > 1:
+                        errs.append(f"piece {piece.id!r}: ray directions must be unit vectors")
+        if not royal_ids:
+            errs.append("piece rulesets need at least one royal piece definition")
+        seen_cells: set[int] = set()
+        royal_counts = [0, 0]
+        id_to_piece = {p.id: p for p in rs.pieces}
+        for pl, cell, pid in rs.initial_pieces:
+            if pl not in (0, 1):
+                errs.append(f"initial piece has invalid player {pl}")
+                continue
+            if not (0 <= cell < n):
+                errs.append("initial piece cell out of range")
+                continue
+            if cell in rs.blocked:
+                errs.append("initial piece sits on a blocked cell")
+            if cell in seen_cells:
+                errs.append("two initial pieces share a cell")
+            seen_cells.add(cell)
+            piece = id_to_piece.get(pid)
+            if piece is None:
+                errs.append(f"initial piece references unknown piece {pid!r}")
+            elif piece.royal:
+                royal_counts[pl] += 1
+        if royal_counts[0] != 1:
+            errs.append("player X needs exactly one royal piece in the initial layout")
+        if royal_counts[1] != 1:
+            errs.append("player O needs exactly one royal piece in the initial layout")
+        if not (n <= rs.max_turns <= 4 * n):
+            errs.append(f"max_turns {rs.max_turns} should be between {n} and {4 * n}")
+        return errs
+
+    if rs.repetition_limit is not None and not (1 <= rs.repetition_limit <= 1000):
+        errs.append("repetition_limit must be None or between 1 and 1000")
+
     spec0 = effective_player_rules(rs, 0)
     spec1 = effective_player_rules(rs, 1)
     specs = (("X", spec0), ("O", spec1))
@@ -97,6 +171,8 @@ def structural_errors(rs: Ruleset) -> list[str]:
             errs.append(f"{label}: unknown direction in {spec.directions!r}")
     if errs:
         return errs
+    if spec0.win_type == "royal" or spec1.win_type == "royal":
+        errs.append("win_type=royal requires a piece ruleset")
     if spec0.win_type != spec1.win_type:
         errs.append("both players must share the same win_type (k, directions and misere may differ)")
     if spec0.win_type == "majority" and spec0.misere != spec1.misere:
@@ -250,10 +326,11 @@ def validate_ruleset(
         if after.result == 0:
             return False, ["first player has an immediate winning move"], {}
     stats = playout_stats(rs, playouts=playouts, seed=seed)
-    if stats["hit_limit_rate"] >= 0.8:
-        return False, ["most random playouts run to the limit without finishing"], stats
     if stats["mean_length"] < 2.0:
         return False, ["games end almost immediately"], stats
-    if stats["draw_rate"] >= 1.0 and stats["mean_length"] >= 0.7 * compiled.max_turns:
-        return False, ["random playouts always draw at great length"], stats
+    if not getattr(compiled, "piece_mode", False):
+        if stats["hit_limit_rate"] >= 0.8:
+            return False, ["most random playouts run to the limit without finishing"], stats
+        if stats["draw_rate"] >= 1.0 and stats["mean_length"] >= 0.7 * compiled.max_turns:
+            return False, ["random playouts always draw at great length"], stats
     return True, [], stats

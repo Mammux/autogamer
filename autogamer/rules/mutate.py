@@ -10,7 +10,7 @@ from .schema import (
     CAPTURES,
     DIRECTIONS,
     INITIALS,
-    MAX_SIZE,
+    MAX_CLASSIC_SIZE,
     MIN_SIZE,
     MODES,
     MOVEMENTS,
@@ -70,11 +70,11 @@ def _op_resize(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
     dims = [rs.width, rs.height]
     axis = int(rng.integers(2))
     new = dims[axis] + int(rng.choice([-1, 1]))
-    if not (MIN_SIZE <= new <= MAX_SIZE):
+    if not (MIN_SIZE <= new <= MAX_CLASSIC_SIZE):
         return rs
     dims[axis] = new
     w, h = dims
-    if w * h > 36:
+    if w * h > MAX_CLASSIC_SIZE * MAX_CLASSIC_SIZE:
         return rs
     n = w * h
     blocked = tuple(c for c in rs.blocked if c < n)[: max(0, n - 4)]
@@ -342,9 +342,9 @@ def random_ruleset(rng: np.random.Generator, max_attempts: int = 500) -> Ruleset
     """Sample a structurally valid random ruleset (sometimes asymmetric)."""
     for _ in range(max_attempts):
         while True:
-            w = int(rng.integers(MIN_SIZE, MAX_SIZE + 1))
-            h = int(rng.integers(MIN_SIZE, MAX_SIZE + 1))
-            if w * h <= 36:
+            w = int(rng.integers(MIN_SIZE, MAX_CLASSIC_SIZE + 1))
+            h = int(rng.integers(MIN_SIZE, MAX_CLASSIC_SIZE + 1))
+            if w * h <= MAX_CLASSIC_SIZE * MAX_CLASSIC_SIZE:
                 break
         n = w * h
         mode = str(rng.choice(MODES))
