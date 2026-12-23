@@ -326,7 +326,7 @@ def _solver_text(solver: dict[str, Any]) -> str:
     return f"unsolved within cap ({state_txt})"
 
 
-def _facts(rec: dict[str, Any]) -> str:
+def _facts(rec: dict[str, Any], verified_rec: dict[str, Any] | None = None) -> str:
     d = rec.get("descriptors") or {}
     training = rec.get("training") or {}
     random_stats = d.get("random") or {}
@@ -343,6 +343,15 @@ def _facts(rec: dict[str, Any]) -> str:
         ("Training", f"{training.get('rounds', '?')} rounds × {training.get('seeds', '?')} seeds"),
         ("Fidelity", f"{rec.get('fidelity', '?')}" + (f" · {rec.get('duration_s')}s" if rec.get("duration_s") is not None else "")),
     ]
+    if verified_rec is not None:
+        v = verified_rec.get("verification") or {}
+        facts.append(
+            (
+                "Deeper check",
+                f"{float(verified_rec.get('score', 0.0)):.3f} vs {float(v.get('full_score', rec.get('score', 0.0))):.3f} · "
+                f"rank {v.get('full_rank', '?')} → {v.get('verified_rank', '?')}",
+            )
+        )
     return "".join(
         f'<div class="fact"><span>{_esc(label)}</span><strong>{_esc(value)}</strong></div>'
         for label, value in facts
@@ -382,6 +391,7 @@ def _result_card(
     defs: list[dict[str, str]],
     weights: dict[str, float],
     lineage: dict[str, Any] | None,
+    verified_rec: dict[str, Any] | None = None,
 ) -> str:
     scores = _criteria_scores(rec)
     score = _clamp01(rec.get("score", 0.0))
@@ -391,6 +401,8 @@ def _result_card(
     chips = [f'<span class="chip mono">{ruleset_hash}</span>']
     if rec.get("interesting"):
         chips.append('<span class="chip good">Interesting</span>')
+    if verified_rec is not None:
+        chips.append('<span class="chip verified">✓ Verified</span>')
     if solver.get("solved"):
         chips.append('<span class="chip solved">Solver solved</span>')
     if rec.get("fidelity") and rec.get("fidelity") != "full":
@@ -441,7 +453,7 @@ def _result_card(
                 {_curve_svg(curve, rank)}
                 <p class="chart-note">{_esc(chart_note)}</p>
                 <h4>At a glance</h4>
-                <div class="fact-grid">{_facts(rec)}</div>
+                <div class="fact-grid">{_facts(rec, verified_rec)}</div>
                 {_lineage_html(rec, lineage)}
               </div>
             </div>
@@ -472,9 +484,12 @@ def render_report(
     meta: dict[str, Any],
     lineages: dict[str, dict[str, Any] | None] | None = None,
     generated_at: str | None = None,
+    verified: dict[str, dict[str, Any]] | None = None,
+    verification_meta: dict[str, Any] | None = None,
 ) -> str:
     """Render a self-contained HTML report from already-loaded top records."""
     lineages = lineages or {}
+    verified = verified or {}
     generated_at = generated_at or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     first_cfg = (records[0].get("config") or {}) if records else {}
     weights = _weights_from_record(records[0] if records else None)
@@ -488,7 +503,14 @@ def render_report(
     ledger = _criteria_legend(defs, weights)
 
     cards = "".join(
-        _result_card(rec, idx + 1, defs, weights, lineages.get(rec.get("ruleset_hash", "")))
+        _result_card(
+            rec,
+            idx + 1,
+            defs,
+            weights,
+            lineages.get(rec.get("ruleset_hash", "")),
+            verified.get(rec.get("ruleset_hash", "")),
+        )
         for idx, rec in enumerate(records)
     )
     if cards:
@@ -506,6 +528,22 @@ def render_report(
         proxy_notice = (
             '<div class="notice">This run has no full evaluations yet, so the table below shows the '
             "top valid proxy screens instead.</div>"
+        )
+    verification_panel = ""
+    if verification_meta and verification_meta.get("ranking_holds") is not None:
+        holds = "yes" if verification_meta.get("ranking_holds") else "no"
+        top_holds = "yes" if verification_meta.get("top_holds") else "no"
+        verified_count = verification_meta.get("valid_verified", 0)
+        considered = verification_meta.get("considered", 0)
+        verification_panel = (
+            '<div class="verification-panel">'
+            '<div><span class="vp-label">Finalist verification</span>'
+            "<strong>Top finalists were re-evaluated with a larger model, more seeds and more rounds.</strong></div>"
+            '<div class="vp-stats">'
+            f'<span class="vp-pill">Ranking holds: {holds}</span>'
+            f'<span class="vp-pill">Top result holds: {top_holds}</span>'
+            f'<span class="vp-pill">{verified_count}/{considered} valid</span>'
+            "</div></div>"
         )
 
     best_score = meta.get("top_score", 0.0)
@@ -566,6 +604,7 @@ def render_report(
         <button type="button" class="ghost-btn" id="toggleAll" {toggle_note}>Expand all</button>
       </div>
       {proxy_notice}
+      {verification_panel}
       {results_html}
     </section>
 
@@ -625,10 +664,20 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
             "showing_proxy": showing_proxy and bool(records),
         }
         lineages = {r.get("ruleset_hash", ""): store.lineage(r.get("ruleset_hash", "")) for r in records}
+        verified_records = store.records(fidelity="verified", valid_only=True)
+        verified_map = {r.get("ruleset_hash", ""): r for r in verified_records}
+        verification_meta = store.get_meta("verification")
     finally:
         store.close()
 
-    html_text = render_report(run_dir, records, meta, lineages)
+    html_text = render_report(
+        run_dir,
+        records,
+        meta,
+        lineages,
+        verified=verified_map,
+        verification_meta=verification_meta,
+    )
     if out_path is None:
         out_path = os.path.join(run_dir, "report.html")
     parent = os.path.dirname(os.path.abspath(out_path))
@@ -898,6 +947,46 @@ body {
   letter-spacing: 0.01em;
 }
 .chip.solved { border-color: rgba(255, 209, 102, 0.35); color: #ffe8b0; }
+.chip.verified {
+  border-color: rgba(110, 231, 168, 0.45);
+  background: rgba(110, 231, 168, 0.1);
+  color: #b9f5d7;
+  font-family: inherit;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.verification-panel {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 0 0 14px;
+  padding: 12px 15px;
+  border: 1px solid rgba(110, 231, 168, 0.24);
+  border-radius: 14px;
+  background: rgba(110, 231, 168, 0.055);
+}
+.verification-panel strong { display: block; font-size: 0.82rem; font-weight: 550; color: var(--muted); }
+.vp-label {
+  display: block;
+  margin-bottom: 2px;
+  color: #8ee9c0;
+  font-size: 0.64rem;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.vp-stats { display: flex; flex-wrap: wrap; gap: 6px; }
+.vp-pill {
+  padding: 3px 9px;
+  border: 1px solid rgba(110, 231, 168, 0.3);
+  border-radius: 999px;
+  background: rgba(8, 15, 28, 0.35);
+  color: #c8f7e0;
+  font-size: 0.71rem;
+  font-weight: 600;
+}
 .score-box { flex: none; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.05; }
 .score-box strong { font-size: 1.55rem; font-weight: 820; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
 .score-box span { margin-top: 3px; color: var(--faint); font-size: 0.62rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }

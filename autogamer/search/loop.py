@@ -1,9 +1,15 @@
-"""Time-budgeted evolution loop with cheap proxy evaluation and full promotion."""
+"""Time-budgeted evolution loop with cheap proxy evaluation and full promotion.
+
+Supports sequential execution (workers=1) or a process pool of workers, plus an
+optional shared on-disk cache.  The main process owns the archive, run store and
+shared cache; workers only run evaluations and return records.
+"""
 
 from __future__ import annotations
 
 import os
 import time
+from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
@@ -22,9 +28,25 @@ from autogamer.rules import (
     ruleset_hash,
     ruleset_to_dict,
 )
-from autogamer.rules.schema import summary
 from .archive import Archive
+from .cache import EvalCache, config_fingerprint
 from .store import RunStore
+from .worker import error_record, evaluate_worker
+
+
+class SyncExecutor:
+    """Minimal ProcessPoolExecutor-compatible executor that runs jobs inline."""
+
+    def submit(self, fn, *args, **kwargs) -> Future:
+        fut: Future = Future()
+        try:
+            fut.set_result(fn(*args, **kwargs))
+        except BaseException as exc:  # mirror Future semantics
+            fut.set_exception(exc)
+        return fut
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:  # pragma: no cover - trivial
+        pass
 
 
 @dataclass
@@ -42,6 +64,8 @@ class SearchConfig:
     min_full_seconds: float = 6.0
     initial_full_estimate: float = 14.0
     parent_temperature: float = 0.12
+    workers: int = 1
+    cache_path: str | None = None
 
 
 def parse_budget(text: str | float | int) -> float:
@@ -74,30 +98,13 @@ def _diff_rulesets(parent: Ruleset, child: Ruleset) -> dict[str, Any]:
     return out
 
 
-def _error_record(rs: Ruleset, cfg: EvalConfig, exc: Exception) -> dict[str, Any]:
-    return {
-        "ruleset_hash": ruleset_hash(rs),
-        "ruleset": ruleset_to_dict(rs),
-        "summary": summary(rs),
-        "valid": False,
-        "errors": [f"evaluation error: {type(exc).__name__}: {exc}"],
-        "fidelity": cfg.fidelity,
-        "score": 0.0,
-        "interesting": False,
-        "criteria": {},
-        "descriptors": {},
-        "training": {},
-        "sample_games": [],
-        "config": cfg.to_dict(),
-    }
-
-
 def run_search(
     out_dir: str,
     cfg: SearchConfig | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     cfg = cfg or SearchConfig()
+    workers = max(1, int(cfg.workers))
     store = RunStore(out_dir)
     store.set_meta("search_config", asdict(cfg))
     store.set_meta("last_started_at", time.time())
@@ -117,8 +124,16 @@ def run_search(
     rng = np.random.default_rng(cfg.seed + 1009 * store.count())
     t_start = time.time()
     deadline = t_start + max(0.0, cfg.budget_seconds)
-    counters = {"proxy": 0, "full": 0, "promoted": 0}
+    counters = {"proxy": 0, "full": 0, "promoted": 0, "cache_hits": 0}
     model_dir = os.path.join(out_dir, "models")
+    cache = EvalCache(cfg.cache_path) if cfg.cache_path else None
+    fingerprints = {
+        "proxy": config_fingerprint(cfg.proxy_config),
+        "full": config_fingerprint(cfg.full_config),
+    }
+    executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else SyncExecutor()
+    inflight: dict[Future, dict[str, Any]] = {}
+    pending: list[dict[str, Any]] = []
 
     def remaining() -> float:
         return deadline - time.time()
@@ -132,77 +147,94 @@ def run_search(
         if progress is not None:
             progress(msg)
 
-    def run_eval(
-        rs: Ruleset,
-        fidelity: str,
-        parent_hash: str | None = None,
-        mutation: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        h = ruleset_hash(rs)
-        if store.has(h, fidelity):
-            cached = store.record_for(h, fidelity)
-            return cached
-        eval_cfg = cfg.full_config if fidelity == "full" else cfg.proxy_config
-        t0 = time.time()
-        try:
-            rec = evaluate_ruleset(
-                rs,
-                eval_cfg,
-                save_games=(fidelity == "full"),
-                model_dir=model_dir if fidelity == "full" else None,
-            )
-        except Exception as exc:  # keep the run alive if one candidate breaks
-            rec = _error_record(rs, eval_cfg, exc)
-        rec["duration_s"] = round(time.time() - t0, 2)
-        store.save_record(rec, parent_hash=parent_hash, mutation=mutation)
-        known.add(h)
-        if fidelity == "full":
-            full_durations.append(float(rec["duration_s"]))
-            counters["full"] += 1
+    def handle_result(task: dict[str, Any], raw: dict[str, Any], from_cache: bool) -> dict[str, Any]:
+        rec = raw
+        h = task["hash"]
+        fidelity = task["fidelity"]
+        eval_cfg = task["config"]
+        if from_cache:
+            counters["cache_hits"] += 1
+            rec["cache_hit"] = True
+            rec["duration_s"] = 0.0
+            if fidelity == "full" and cache is not None:
+                cache.restore_models(fingerprints[fidelity], h, model_dir, eval_cfg.seeds)
+            tag = "cached"
         else:
+            tag = f"{rec.get('duration_s', 0.0)}s"
+            if cache is not None:
+                cache.put(fingerprints[fidelity], h, rec)
+                if fidelity == "full":
+                    cache.store_models(fingerprints[fidelity], h, model_dir, eval_cfg.seeds)
+            if fidelity == "full":
+                full_durations.append(float(rec.get("duration_s", 0.0)))
+        store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
+        known.add(h)
+        if fidelity == "proxy":
             counters["proxy"] += 1
-        if rec.get("valid"):
-            if fidelity == "proxy":
+            if rec.get("valid"):
                 proxy_by_hash[h] = rec
+                pending.append(rec)
+        else:
+            counters["full"] += 1
+            if rec.get("valid") and archive.add(rec):
+                counters["promoted"] += 1
         log(
             f"{fidelity:5s} {h} score={rec.get('score', 0.0):.3f} "
-            f"valid={rec.get('valid')} {rec.get('summary', '')} ({rec['duration_s']}s, "
+            f"valid={rec.get('valid')} {rec.get('summary', '')} ({tag}, "
             f"left {max(0.0, remaining()):.0f}s)"
         )
         return rec
 
-    # ---- seed with builtins ---------------------------------------------
-    builtin_names = cfg.builtins if cfg.builtins is not None else list(BUILTINS)
-    seed_records: list[dict[str, Any]] = []
-    for name in builtin_names:
-        if remaining() <= 0 and seed_records:
-            break
-        rs = BUILTINS[name]
-        rec = run_eval(rs, "proxy")
-        seed_records.append(rec)
-    valid_seeds = sorted(
-        [r for r in seed_records if r.get("valid") and r.get("fidelity") == "proxy"],
-        key=lambda r: r.get("score", 0.0),
-        reverse=True,
-    )
-    for rec in valid_seeds[: cfg.seed_full_top]:
-        if remaining() < est_full() * 0.7:
-            break
-        rs = ruleset_from_dict(rec["ruleset"])
-        full = run_eval(rs, "full")
-        if full.get("valid"):
-            if archive.add(full):
-                counters["promoted"] += 1
+    def submit(
+        rs: Ruleset,
+        fidelity: str,
+        parent_hash: str | None = None,
+        mutation: dict[str, Any] | None = None,
+        precomputed_hash: str | None = None,
+    ) -> tuple[Future, dict[str, Any]]:
+        h = precomputed_hash or ruleset_hash(rs)
+        known.add(h)
+        eval_cfg = cfg.proxy_config if fidelity == "proxy" else cfg.full_config
+        rs_dict = ruleset_to_dict(rs)
+        task = {
+            "ruleset": rs_dict,
+            "hash": h,
+            "fidelity": fidelity,
+            "parent_hash": parent_hash,
+            "mutation": mutation,
+            "config": eval_cfg,
+        }
+        fut: Future | None = None
+        if cache is not None:
+            cached = cache.get(fingerprints[fidelity], h, fidelity)
+            if cached is not None:
+                fut = Future()
+                fut.set_result({"record": cached, "from_cache": True})
+        if fut is None:
+            payload = {
+                "ruleset": rs_dict,
+                "config": eval_cfg.to_dict(),
+                "model_dir": model_dir if fidelity in ("full", "verified") else None,
+            }
+            fut = executor.submit(evaluate_worker, payload)
+        inflight[fut] = task
+        return fut, task
 
-    # ---- evolution loop -------------------------------------------------
-    pending: list[dict[str, Any]] = []
-    while remaining() > 0 and (
-        cfg.max_candidates is None or counters["proxy"] < cfg.max_candidates
-    ):
-        # propose an unseen, structurally valid candidate
-        candidate: Ruleset | None = None
-        parent_hash: str | None = None
-        mutation: dict[str, Any] | None = None
+    def process_future(fut: Future) -> dict[str, Any]:
+        task = inflight.pop(fut)
+        try:
+            out = fut.result()
+            if isinstance(out, dict) and "record" in out and "from_cache" in out:
+                raw, from_cache = out["record"], bool(out.get("from_cache"))
+            else:
+                raw, from_cache = out, False
+        except BaseException as exc:
+            raw = error_record(task["ruleset"], task["config"].to_dict(), exc)
+            raw["duration_s"] = 0.0
+            from_cache = False
+        return handle_result(task, raw, from_cache)
+
+    def propose_candidate() -> tuple[Ruleset, str, str | None, dict[str, Any]] | None:
         for _ in range(25):
             entries = archive.entries()
             if not entries:
@@ -219,7 +251,7 @@ def run_search(
                 parent_rec = entries[int(rng.choice(len(entries), p=probs))]
             if parent_rec is None:
                 cand = random_ruleset(rng)
-                ph = None
+                ph: str | None = None
                 mut: dict[str, Any] = {"type": "random"}
             else:
                 parent_rs = ruleset_from_dict(parent_rec["ruleset"])
@@ -229,26 +261,113 @@ def run_search(
                 ph = parent_rec["ruleset_hash"]
                 mut = {"type": "mutate", "changed": _diff_rulesets(parent_rs, cand)}
             cand = canonical_ruleset(cand)
-            if ruleset_hash(cand) in known:
+            h = ruleset_hash(cand)
+            if h in known:
                 continue
-            candidate, parent_hash, mutation = cand, ph, mut
-            break
-        if candidate is None:
-            continue
+            return cand, h, ph, mut
+        return None
 
-        rec = run_eval(candidate, "proxy", parent_hash=parent_hash, mutation=mutation)
-        if rec.get("valid"):
-            pending.append(rec)
+    try:
+        # ---- seed with builtins -----------------------------------------
+        builtin_names = cfg.builtins if cfg.builtins is not None else list(BUILTINS)
+        seed_records: list[dict[str, Any]] = []
+        seed_futures: list[Future] = []
+        for name in builtin_names:
+            if remaining() <= 0 and (seed_records or seed_futures):
+                break
+            rs = BUILTINS[name]
+            h = ruleset_hash(rs)
+            if store.has(h, "proxy"):
+                rec = store.record_for(h, "proxy")
+                if rec is not None:
+                    seed_records.append(rec)
+                continue
+            fut, _task = submit(rs, "proxy")
+            seed_futures.append(fut)
+        if seed_futures:
+            wait(seed_futures, return_when=ALL_COMPLETED)
+            for fut in seed_futures:
+                if fut in inflight:
+                    seed_records.append(process_future(fut))
 
-        if pending:
-            best = max(pending, key=lambda r: r.get("score", 0.0))
-            ready = best.get("score", 0.0) >= cfg.promote_threshold or len(pending) >= cfg.promote_batch
-            if ready and remaining() >= est_full() * 0.7:
-                rs = ruleset_from_dict(best["ruleset"])
-                full = run_eval(rs, "full")
-                if full.get("valid") and archive.add(full):
-                    counters["promoted"] += 1
-                pending.clear()
+        valid_seeds = sorted(
+            [
+                r
+                for r in seed_records
+                if r.get("valid") and r.get("fidelity") == "proxy"
+            ],
+            key=lambda r: r.get("score", 0.0),
+            reverse=True,
+        )
+        for rec in valid_seeds[: cfg.seed_full_top]:
+            if remaining() < est_full() * 0.7:
+                break
+            h = rec["ruleset_hash"]
+            if store.has(h, "full"):
+                cached_full = store.record_for(h, "full")
+                if cached_full is not None:
+                    archive.add(cached_full)
+                continue
+            submit(ruleset_from_dict(rec["ruleset"]), "full", precomputed_hash=h)
+        if inflight:
+            wait(list(inflight.keys()), return_when=ALL_COMPLETED)
+            for fut in list(inflight.keys()):
+                process_future(fut)
+
+        # ---- evolution loop ---------------------------------------------
+        started = 0
+        while True:
+            if remaining() <= 0 and not inflight:
+                break
+            if cfg.max_candidates is not None and started >= cfg.max_candidates and not inflight:
+                break
+
+            # promote the best pending proxy batch whenever a worker slot is free
+            if pending and len(inflight) < workers and remaining() >= est_full() * 0.7:
+                best = max(pending, key=lambda r: r.get("score", 0.0))
+                ready = (
+                    best.get("score", 0.0) >= cfg.promote_threshold
+                    or len(pending) >= cfg.promote_batch
+                )
+                if ready:
+                    pending.clear()
+                    h = best["ruleset_hash"]
+                    if not store.has(h, "full"):
+                        submit(ruleset_from_dict(best["ruleset"]), "full", precomputed_hash=h)
+
+            # fill free worker slots with fresh proxy candidates
+            while (
+                remaining() > 0
+                and len(inflight) < workers
+                and (cfg.max_candidates is None or started < cfg.max_candidates)
+            ):
+                proposal = propose_candidate()
+                if proposal is None:
+                    break
+                cand, h, ph, mut = proposal
+                started += 1
+                submit(cand, "proxy", ph, mut, precomputed_hash=h)
+
+            if not inflight:
+                break
+
+            timeout = 0.5 if remaining() > 0 else None
+            done, _ = wait(list(inflight.keys()), timeout=timeout, return_when=FIRST_COMPLETED)
+            if not done:
+                if remaining() <= 0:
+                    wait(list(inflight.keys()), return_when=ALL_COMPLETED)
+                    done = list(inflight.keys())
+                else:
+                    continue
+            for fut in done:
+                if fut in inflight:
+                    process_future(fut)
+    finally:
+        try:
+            executor.shutdown(wait=True, cancel_futures=False)
+        finally:
+            if cache is not None:
+                cache.close()
 
     store.set_meta("last_finished_at", time.time())
     full_records = store.records(fidelity="full", valid_only=True)

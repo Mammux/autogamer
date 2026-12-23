@@ -14,9 +14,15 @@ import torch
 
 from autogamer import __version__
 from autogamer.engine import compile_rules
-from autogamer.eval.evaluate import evaluate_ruleset, full_config, proxy_config
+from autogamer.eval.evaluate import evaluate_ruleset, full_config, proxy_config, verify_config
 from autogamer.html_report import generate_report
-from autogamer.report import format_game, format_record, format_show_table
+from autogamer.report import (
+    format_game,
+    format_record,
+    format_show_table,
+    format_verification_summary,
+    format_verification_table,
+)
 from autogamer.rules import (
     BUILTINS,
     Ruleset,
@@ -26,6 +32,8 @@ from autogamer.rules import (
 from autogamer.rules.schema import summary
 from autogamer.rules.validate import structural_errors, validate_ruleset
 from autogamer.search import RunStore, SearchConfig, parse_budget, run_search
+from autogamer.search.cache import default_cache_path
+from autogamer.search.verify import verify_run
 
 
 def _load_ruleset(spec: str) -> Ruleset:
@@ -147,16 +155,25 @@ def _cmd_search(args: argparse.Namespace) -> int:
     cfg = SearchConfig(budget_seconds=budget, seed=args.seed)
     cfg.proxy_config.seed_base = args.seed
     cfg.full_config.seed_base = args.seed
+    cfg.workers = max(1, int(args.workers))
+    cache_path = None if args.no_cache else (args.cache or default_cache_path())
+    cfg.cache_path = cache_path
     if args.promote_threshold is not None:
         cfg.promote_threshold = args.promote_threshold
     if args.max_candidates is not None:
         cfg.max_candidates = args.max_candidates
     if args.builtins:
         cfg.builtins = [b.strip() for b in args.builtins.split(",") if b.strip()]
-    print(f"search run: {out_dir} (budget {budget:.0f}s, seed {args.seed})", file=sys.stderr)
+    print(
+        f"search run: {out_dir} (budget {budget:.0f}s, seed {args.seed}, workers {cfg.workers}"
+        + (f", cache {cache_path}" if cache_path else ", no shared cache")
+        + ")",
+        file=sys.stderr,
+    )
     result = run_search(out_dir, cfg, progress=lambda msg: print(msg, file=sys.stderr, flush=True))
     print(f"done in {result['elapsed_seconds']:.1f}s: "
           f"+{result['new_evaluations']['proxy']} proxy, +{result['new_evaluations']['full']} full, "
+          f"{result['new_evaluations'].get('cache_hits', 0)} cache hits, "
           f"archive bins={result['archive_bins']}")
     store = RunStore(out_dir)
     top = store.top(args.top, fidelity="full")
@@ -165,29 +182,98 @@ def _cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify(args: argparse.Namespace) -> int:
+    if not os.path.isdir(args.run_dir):
+        print(f"run directory not found: {args.run_dir}", file=sys.stderr)
+        return 1
+    cfg = verify_config()
+    if args.rounds is not None:
+        cfg.rounds = args.rounds
+    if args.seeds is not None:
+        cfg.seeds = args.seeds
+    if args.games is not None:
+        cfg.games_anchor = args.games
+        cfg.games_ladder = args.games
+        cfg.games_gap = args.games
+        cfg.games_strong = args.games
+    cfg.seed_base = args.seed
+    cache_path = None if args.no_cache else (args.cache or default_cache_path())
+    result = verify_run(
+        args.run_dir,
+        top=args.top,
+        cfg=cfg,
+        workers=max(1, int(args.workers)),
+        cache_path=cache_path,
+        progress=(lambda msg: print(msg, file=sys.stderr, flush=True)),
+    )
+    records = result["records"]
+    if not records:
+        print("no full evaluations to verify in this run", file=sys.stderr)
+        return 1
+    print(format_verification_table(records))
+    summary = format_verification_summary(result["meta"])
+    if summary:
+        print(summary)
+    return 0
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     store = RunStore(args.run_dir)
     fidelity = None if args.fidelity == "any" else args.fidelity
     recs = store.records(fidelity=fidelity, valid_only=args.valid_only)
-    # de-duplicate across fidelities, preferring full
+    verified_records = store.records(fidelity="verified", valid_only=True)
+    verified_records.sort(key=lambda r: r.get("score", 0.0), reverse=True)
+    verified_map = {r["ruleset_hash"]: r for r in verified_records}
+    verification_meta = store.get_meta("verification")
+    # de-duplicate across fidelities, preferring verified, then full
+    priority = {"verified": 3, "full": 2, "proxy": 1}
     best_by_hash: dict[str, dict[str, Any]] = {}
     for r in recs:
         h = r["ruleset_hash"]
         cur = best_by_hash.get(h)
-        if cur is None or (r.get("fidelity") == "full" and cur.get("fidelity") != "full"):
+        if cur is None or priority.get(r.get("fidelity"), 0) > priority.get(cur.get("fidelity"), 0):
             best_by_hash[h] = r
     recs = sorted(best_by_hash.values(), key=lambda r: r.get("score", 0.0), reverse=True)
     if args.top:
         recs = recs[: args.top]
-    print(f"run: {args.run_dir}  (proxy={store.count('proxy')}, full={store.count('full')})")
-    print(format_show_table(recs))
+    print(
+        f"run: {args.run_dir}  (proxy={store.count('proxy')}, full={store.count('full')}, "
+        f"verified={store.count('verified')})"
+    )
+    print(
+        format_show_table(
+            recs,
+            verified=verified_map if args.fidelity != "verified" else None,
+        )
+    )
+    if verified_records and args.fidelity != "verified":
+        print("\nVerified finalists (deeper pass, larger model):")
+        print(format_verification_table(verified_records))
+        summary = format_verification_summary(verification_meta)
+        if summary:
+            print(summary)
+    elif verified_records and args.fidelity == "verified":
+        summary = format_verification_summary(verification_meta)
+        if summary:
+            print(summary)
     if args.hash:
-        rec = store.record_for(args.hash)
+        if args.fidelity == "any":
+            rec = store.record_for(args.hash)
+        else:
+            rec = store.record_for(args.hash, fidelity=args.fidelity)
         if rec is None:
             print(f"no record for {args.hash}", file=sys.stderr)
             return 1
         print()
         print(format_record(rec))
+        if args.hash in verified_map:
+            v = verified_map[args.hash].get("verification") or {}
+            print(
+                f"verified: score {verified_map[args.hash].get('score', 0.0):.3f} "
+                f"vs full {v.get('full_score', 0.0):.3f} · "
+                f"rank {v.get('full_rank')} → {v.get('verified_rank')} "
+                f"(delta {v.get('delta', 0.0):+.3f})"
+            )
         lin = store.lineage(args.hash)
         if lin:
             print(f"lineage: parent={lin['parent_hash']} mutation={json.dumps(lin['mutation'])}")
@@ -258,7 +344,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--promote-threshold", type=float, default=None)
     sp.add_argument("--max-candidates", type=int, default=None)
     sp.add_argument("--builtins", default=None, help="comma-separated subset of builtin seed rulesets")
+    sp.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1), help="parallel evaluation workers")
+    sp.add_argument("--cache", default=None, help="shared evaluation cache path (default: per-user cache)")
+    sp.add_argument("--no-cache", action="store_true", help="disable the shared evaluation cache")
     sp.set_defaults(func=_cmd_search)
+
+    sp = sub.add_parser("verify", help="re-evaluate top finalists with more seeds/rounds and a larger model")
+    sp.add_argument("run_dir")
+    sp.add_argument("--top", type=int, default=5)
+    sp.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
+    sp.add_argument("--cache", default=None)
+    sp.add_argument("--no-cache", action="store_true")
+    sp.add_argument("--rounds", type=int, default=None)
+    sp.add_argument("--seeds", type=int, default=None)
+    sp.add_argument("--games", type=int, default=None, help="override all arena game counts")
+    sp.add_argument("--seed", type=int, default=0)
+    sp.set_defaults(func=_cmd_verify)
 
     sp = sub.add_parser("report", help="generate a standalone HTML leaderboard page for a run")
     sp.add_argument("run_dir")
@@ -270,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("show", help="show the archive of a search run")
     sp.add_argument("run_dir")
     sp.add_argument("--top", type=int, default=20)
-    sp.add_argument("--fidelity", choices=["full", "proxy", "any"], default="full")
+    sp.add_argument("--fidelity", choices=["full", "proxy", "verified", "any"], default="full")
     sp.add_argument("--hash", default=None, help="also print full details for this ruleset hash")
     sp.add_argument("--all", dest="valid_only", action="store_false", help="include invalid records")
     sp.set_defaults(func=_cmd_show)

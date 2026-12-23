@@ -98,6 +98,32 @@ def full_config(**overrides: Any) -> EvalConfig:
     return EvalConfig(**base)
 
 
+def verify_config(**overrides: Any) -> EvalConfig:
+    """Deeper finalist check: more seeds/rounds/games and a larger network."""
+    base = dict(
+        fidelity="verified",
+        rounds=24,
+        seeds=3,
+        games_anchor=32,
+        games_ladder=44,
+        games_gap=40,
+        games_strong=56,
+        solver_max_states=50000,
+        playouts=16,
+        train_overrides={
+            "games_per_round": 128,
+            "updates_per_round": 24,
+            "lr": 1e-3,
+            "channels": 48,
+            "emb": 48,
+            "hidden": 96,
+            "qk_dim": 24,
+        },
+    )
+    base.update(overrides)
+    return EvalConfig(**base)
+
+
 def _mix(seed: int, *parts: int) -> int:
     x = int(seed) & 0x7FFFFFFF
     for p in parts:

@@ -58,6 +58,11 @@ class TrainingConfig:
     self_play_frac: float = 0.6
     random_opponent_frac: float = 0.2
     past_opponent_frac: float = 0.2
+    # optional model-capacity overrides (None keeps the default per profile)
+    channels: int | None = None
+    emb: int | None = None
+    hidden: int | None = None
+    qk_dim: int | None = None
 
 
 @dataclass
@@ -365,7 +370,12 @@ def train(
     cfg = cfg or TrainingConfig()
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
-    model = PolicyValueNet.from_config(default_model_config(compiled.w, compiled.h))
+    model_cfg = default_model_config(compiled.w, compiled.h)
+    for key in ("channels", "emb", "hidden", "qk_dim"):
+        override = getattr(cfg, key)
+        if override is not None:
+            model_cfg[key] = int(override)
+    model = PolicyValueNet.from_config(model_cfg)
     target = PolicyValueNet.from_config(model.config)
     _sync(target, model)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)

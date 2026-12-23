@@ -117,21 +117,68 @@ def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
     return "\n".join(lines)
 
 
-def format_show_table(records: list[dict[str, Any]]) -> str:
+def format_show_table(
+    records: list[dict[str, Any]],
+    verified: dict[str, dict[str, Any]] | set[str] | None = None,
+) -> str:
+    verified_hashes = set(verified.keys()) if isinstance(verified, dict) else set(verified or ())
     header = (
-        f"{'rank':>4} {'score':>6} {'depth':>5} {'skillW':>6} {'balance':>7} "
+        f"{'rank':>4} {'score':>6} {'ver':>3} {'depth':>5} {'skillW':>6} {'balance':>7} "
         f"{'dec':>5} {'ten':>5} {'div':>5} {'hash':<12} summary"
     )
     lines = [header, "-" * len(header)]
     for i, rec in enumerate(records, start=1):
+        h = rec.get("ruleset_hash", "")
+        mark = "✓" if h in verified_hashes else ""
         if not rec.get("valid"):
-            lines.append(f"{i:>4} {'0.000':>6}  invalid       {rec.get('ruleset_hash',''):<12} {rec.get('summary','')}")
+            lines.append(f"{i:>4} {'0.000':>6} {mark:>3}  invalid       {h:<12} {rec.get('summary','')}")
             continue
         c = rec["criteria"]
         lines.append(
-            f"{i:>4} {rec.get('score', 0.0):>6.3f} {c['depth']['count']:>5.1f} "
+            f"{i:>4} {rec.get('score', 0.0):>6.3f} {mark:>3} {c['depth']['count']:>5.1f} "
             f"{c['skill']['win_rate']:>6.2f} {c['balance']['score']:>7.2f} "
             f"{c['decisiveness']['score']:>5.2f} {c['tension']['score']:>5.2f} "
-            f"{c['diversity']['score']:>5.2f} {rec.get('ruleset_hash',''):<12} {rec.get('summary','')}"
+            f"{c['diversity']['score']:>5.2f} {h:<12} {rec.get('summary','')}"
         )
     return "\n".join(lines)
+
+
+def format_verification_table(records: list[dict[str, Any]]) -> str:
+    header = (
+        f"{'vrank':>5} {'full':>6} {'verified':>8} {'delta':>7} {'rank':>7} "
+        f"{'hash':<12} summary"
+    )
+    lines = [header, "-" * len(header)]
+    ordered = sorted(
+        records,
+        key=lambda r: (
+            r.get("verification", {}).get("verified_rank") is None,
+            r.get("verification", {}).get("verified_rank") or 10**9,
+        ),
+    )
+    for rec in ordered:
+        v = rec.get("verification") or {}
+        h = rec.get("ruleset_hash", "")
+        if not rec.get("valid"):
+            lines.append(f"{'—':>5} {v.get('full_score', 0.0):>6.3f} {'invalid':>8} {'':>7} {'':>7} {h:<12} {rec.get('summary','')}")
+            continue
+        vrank = v.get("verified_rank")
+        full_rank = v.get("full_rank")
+        rank_txt = f"{full_rank}→{vrank}" if vrank is not None else f"{full_rank}→–"
+        lines.append(
+            f"{vrank if vrank is not None else '—':>5} {v.get('full_score', 0.0):>6.3f} "
+            f"{rec.get('score', 0.0):>8.3f} {v.get('delta', 0.0):>+7.3f} {rank_txt:>7} "
+            f"{h:<12} {rec.get('summary','')}"
+        )
+    return "\n".join(lines)
+
+
+def format_verification_summary(meta: dict[str, Any] | None) -> str:
+    if not meta or meta.get("ranking_holds") is None:
+        return ""
+    holds = "yes" if meta.get("ranking_holds") else "no"
+    top_holds = "yes" if meta.get("top_holds") else "no"
+    return (
+        f"verification ranking holds: {holds} (top result holds: {top_holds}) · "
+        f"{meta.get('valid_verified', 0)}/{meta.get('considered', 0)} finalists valid"
+    )
