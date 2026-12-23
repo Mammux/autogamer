@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from autogamer.eval.evaluate import EvalConfig
+from autogamer.eval.evaluate import EvalConfig, go_config, piece_config
 from autogamer.eval.evaluate import full_config as make_full_config
 from autogamer.eval.evaluate import proxy_config as make_proxy_config
 from autogamer.rules import (
@@ -68,6 +68,29 @@ class SearchConfig:
     exploration_prob: float = 0.3
     workers: int = 1
     cache_path: str | None = None
+    # optional calibrated profiles for special families reached by mutation;
+    # None falls back to proxy_config/full_config (handy for tiny tests)
+    go_proxy_config: EvalConfig | None = None
+    go_full_config: EvalConfig | None = None
+    piece_proxy_config: EvalConfig | None = None
+    piece_full_config: EvalConfig | None = None
+
+
+def _ruleset_family(rs: Ruleset) -> str:
+    if rs.mode == "go":
+        return "go"
+    if rs.mode == "pieces" or rs.pieces:
+        return "pieces"
+    return "classic"
+
+
+def _record_family(rec: dict[str, Any]) -> str:
+    rsd = rec.get("ruleset") or {}
+    if rsd.get("mode") == "go":
+        return "go"
+    if rsd.get("mode") == "pieces":
+        return "pieces"
+    return "classic"
 
 
 def parse_budget(text: str | float | int) -> float:
@@ -127,10 +150,13 @@ def run_search(
         key = descriptor(rec)
         bin_counts[key] = bin_counts.get(key, 0) + 1
     full_durations: list[float] = []
+    full_durations_by_family: dict[str, list[float]] = {}
     for rec in store.records(fidelity="full"):
         d = rec.get("duration_s")
         if d:
-            full_durations.append(float(d))
+            dur = float(d)
+            full_durations.append(dur)
+            full_durations_by_family.setdefault(_record_family(rec), []).append(dur)
 
     rng = np.random.default_rng(cfg.seed + 1009 * store.count())
     t_start = time.time()
@@ -138,10 +164,6 @@ def run_search(
     counters = {"proxy": 0, "full": 0, "promoted": 0, "cache_hits": 0}
     model_dir = os.path.join(out_dir, "models")
     cache = EvalCache(cfg.cache_path) if cfg.cache_path else None
-    fingerprints = {
-        "proxy": config_fingerprint(cfg.proxy_config),
-        "full": config_fingerprint(cfg.full_config),
-    }
     executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else SyncExecutor()
     inflight: dict[Future, dict[str, Any]] = {}
     pending: list[dict[str, Any]] = []
@@ -149,10 +171,27 @@ def run_search(
     def remaining() -> float:
         return deadline - time.time()
 
-    def est_full() -> float:
+    def est_full(family: str | None = None) -> float:
+        if family is not None:
+            ds = full_durations_by_family.get(family, [])
+            if ds:
+                return max(cfg.min_full_seconds, float(np.mean(ds[-5:])))
+            if family in ("go", "pieces"):
+                return min(90.0, max(25.0, cfg.initial_full_estimate * 4.0))
         if full_durations:
             return max(cfg.min_full_seconds, float(np.mean(full_durations[-5:])))
         return cfg.initial_full_estimate
+
+    def family_config(family: str, fidelity: str) -> EvalConfig:
+        if family == "go":
+            special = cfg.go_proxy_config if fidelity == "proxy" else cfg.go_full_config
+        elif family == "pieces":
+            special = cfg.piece_proxy_config if fidelity == "proxy" else cfg.piece_full_config
+        else:
+            special = None
+        if special is not None:
+            return special
+        return cfg.proxy_config if fidelity == "proxy" else cfg.full_config
 
     def log(msg: str) -> None:
         if progress is not None:
@@ -163,21 +202,25 @@ def run_search(
         h = task["hash"]
         fidelity = task["fidelity"]
         eval_cfg = task["config"]
+        fp = task["fingerprint"]
+        fam = task.get("family", "classic")
         if from_cache:
             counters["cache_hits"] += 1
             rec["cache_hit"] = True
             rec["duration_s"] = 0.0
             if fidelity == "full" and cache is not None:
-                cache.restore_models(fingerprints[fidelity], h, model_dir, eval_cfg.seeds)
+                cache.restore_models(fp, h, model_dir, eval_cfg.seeds)
             tag = "cached"
         else:
             tag = f"{rec.get('duration_s', 0.0)}s"
             if cache is not None:
-                cache.put(fingerprints[fidelity], h, rec)
+                cache.put(fp, h, rec)
                 if fidelity == "full":
-                    cache.store_models(fingerprints[fidelity], h, model_dir, eval_cfg.seeds)
+                    cache.store_models(fp, h, model_dir, eval_cfg.seeds)
             if fidelity == "full":
-                full_durations.append(float(rec.get("duration_s", 0.0)))
+                dur = float(rec.get("duration_s", 0.0))
+                full_durations.append(dur)
+                full_durations_by_family.setdefault(fam, []).append(dur)
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
         if rec.get("valid") and h not in counted_valid:
@@ -209,19 +252,23 @@ def run_search(
     ) -> tuple[Future, dict[str, Any]]:
         h = precomputed_hash or ruleset_hash(rs)
         known.add(h)
-        eval_cfg = cfg.proxy_config if fidelity == "proxy" else cfg.full_config
+        family = _ruleset_family(rs)
+        eval_cfg = family_config(family, fidelity)
+        fp = config_fingerprint(eval_cfg)
         rs_dict = ruleset_to_dict(rs)
         task = {
             "ruleset": rs_dict,
             "hash": h,
             "fidelity": fidelity,
+            "family": family,
+            "fingerprint": fp,
             "parent_hash": parent_hash,
             "mutation": mutation,
             "config": eval_cfg,
         }
         fut: Future | None = None
         if cache is not None:
-            cached = cache.get(fingerprints[fidelity], h, fidelity)
+            cached = cache.get(fp, h, fidelity)
             if cached is not None:
                 fut = Future()
                 fut.set_result({"record": cached, "from_cache": True})
@@ -357,17 +404,19 @@ def run_search(
                 break
 
             # promote the best pending proxy batch whenever a worker slot is free
-            if pending and len(inflight) < workers and remaining() >= est_full() * 0.7:
+            if pending and len(inflight) < workers:
                 best = max(pending, key=lambda r: r.get("score", 0.0))
                 ready = (
                     best.get("score", 0.0) >= cfg.promote_threshold
                     or len(pending) >= cfg.promote_batch
                 )
                 if ready:
-                    pending.clear()
-                    h = best["ruleset_hash"]
-                    if not store.has(h, "full"):
-                        submit(ruleset_from_dict(best["ruleset"]), "full", precomputed_hash=h)
+                    best_rs = ruleset_from_dict(best["ruleset"])
+                    if remaining() >= est_full(_ruleset_family(best_rs)) * 0.7:
+                        pending.clear()
+                        h = best["ruleset_hash"]
+                        if not store.has(h, "full"):
+                            submit(best_rs, "full", precomputed_hash=h)
 
             # fill free worker slots with fresh proxy candidates
             while (

@@ -278,18 +278,39 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
     )
 
 
+def _normalize_objective_fields(
+    win_type: str, k: int, directions: tuple[str, ...], group_diagonal: bool, misere: bool
+) -> tuple[int, tuple[str, ...], bool, bool]:
+    if win_type in ("majority", "area", "royal"):
+        k = 0
+        directions = ()
+        group_diagonal = False
+        if win_type in ("area", "royal"):
+            misere = False
+    elif win_type == "group":
+        directions = ()
+    elif win_type == "line":
+        directions = tuple(sorted(set(directions)))
+        group_diagonal = False
+    return k, directions, bool(group_diagonal), bool(misere)
+
+
 def normalize(rs: Ruleset) -> Ruleset:
     """Canonicalize irrelevant fields and sort collections."""
     blocked = tuple(sorted(set(rs.blocked)))
     if rs.mode == "go":
+        win_type = rs.win_type if rs.win_type in ("area", "line", "group", "majority") else "area"
+        k, dirs, gd, misere = _normalize_objective_fields(
+            win_type, rs.k, rs.directions, rs.group_diagonal, rs.misere
+        )
         return replace(
             rs,
             blocked=blocked,
-            win_type="area",
-            k=0,
-            directions=(),
-            group_diagonal=False,
-            misere=False,
+            win_type=win_type,
+            k=k,
+            directions=dirs,
+            group_diagonal=gd,
+            misere=misere,
             placement=None,
             movement=None,
             capture=None,
@@ -311,22 +332,32 @@ def normalize(rs: Ruleset) -> Ruleset:
             sorted((int(pl), int(cell), str(pid)) for pl, cell, pid in rs.initial_pieces)
         )
         if rs.mode == "pieces":
+            win_type = rs.win_type if rs.win_type in ("royal", "line", "group", "majority") else "royal"
+            k, dirs, gd, misere = _normalize_objective_fields(
+                win_type, rs.k, rs.directions, rs.group_diagonal, rs.misere
+            )
             return replace(
                 rs,
                 blocked=blocked,
-                win_type="royal",
-                k=0,
-                directions=(),
-                group_diagonal=False,
-                misere=False,
+                win_type=win_type,
+                k=k,
+                directions=dirs,
+                group_diagonal=gd,
+                misere=misere,
                 placement=None,
                 movement=None,
                 capture=None,
                 initial="none",
+                pie_rule=False,
                 p0_rules=None,
                 p1_rules=None,
                 pieces=pieces,
                 initial_pieces=initial_pieces,
+                repetition_limit=None,
+                komi=0.0,
+                ko_rule="simple",
+                allow_suicide=False,
+                passes_to_end=2,
             )
         return replace(rs, blocked=blocked, pieces=pieces, initial_pieces=initial_pieces)
     initial = rs.initial

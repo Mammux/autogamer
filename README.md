@@ -116,11 +116,16 @@ patterns instead of the single-stone movement module:
   orient offsets from player 0's forward direction (rotated 180° for player 1, e.g. pawns).
 - `initial_pieces` places stone types explicitly for each player; the board keeps per-player,
   per-piece-type bitboards.
-- Captures are by landing on an opponent piece. Capturing a `royal` piece wins immediately.
-  There are no check/checkmate restrictions (a king is simply a capturable royal piece).
-- Piece rulesets only support `win_type="royal"` and `mode="pieces"`, require `repetition_limit=None`,
-  and terminate on royal capture, no legal moves (that player loses — no stalemate draw), or
-  `max_turns` (the only draw). There is no full-board or repetition draw in piece mode.
+- Captures are by landing on an opponent piece. Capturing a `royal` piece wins immediately
+  whenever royal pieces are present (there are no check/checkmate restrictions; a king is simply
+  a capturable royal piece).
+- Piece rulesets support `win_type` in `royal`, `line`, `group` or `majority` (with normal `k`,
+  `directions`, `group_diagonal` and `misere` semantics, using any owned piece toward the
+  objective). `royal` requires exactly one royal piece per player in the starting layout; other
+  objectives may optionally include royal pieces as an extra capture win. Piece mode requires
+  `repetition_limit=None` and terminates on royal capture, objective completion, no legal moves
+  (that player loses — no stalemate draw), majority resolution at the move limit, or `max_turns`
+  (a draw for non-majority objectives). There is no full-board or repetition draw in piece mode.
 
 The built-in `simple_chess` is an 8×8 variant: standard starting layout and pieces, one-step pawns
 (no double-step), no castling, no en passant, no promotion, capturable kings, and a 200-ply move
@@ -131,7 +136,9 @@ and uses `2P + 3` input channels (per-type own/opponent planes plus blocked, emp
 search seeds and from the default benchmark (use `benchmark --include-pieces` to include them);
 the JS play page rejects piece rulesets with a clear message (use `replay`/reports instead).
 Go-mode rulesets follow the same integration pattern (`go_config`, solver skipped, report/replay
-support, search/benchmark exclusion, play-page rejection).
+support, benchmark exclusion, play-page rejection). Search can reach both piece and Go families
+through family-conversion mutations and uses the calibrated `piece_config`/`go_config` profiles
+for those candidates (see Search loop).
 
 ### Go-mode rulesets and `mini_go_7x7`
 
@@ -144,9 +151,12 @@ single-stone bitboards and action space:
 - `ko_rule` is `simple` (cannot immediately recreate the previous position), `superko`
   (positional superko: no repeated board+turn position in history) or `none`.
 - The spare action id is reused as a **pass** action; `passes_to_end` consecutive passes end the
-  game and resolve by **Chinese-style area scoring** (stones + empty regions bordered by only one
-  colour), with `komi` added to O's score. Reaching `max_turns` also resolves by area score.
-  There is no repetition or other draw rule; equal scores (integer komi) are draws.
+  game. `win_type="area"` resolves by **Chinese-style area scoring** (stones + empty regions
+  bordered by only one colour), with `komi` added to O's score. `win_type="line"` / `"group"`
+  additionally allow immediate pattern wins (with optional `misere`), falling back to area scoring
+  at pass/move-limit end; `win_type="majority"` resolves by stone count plus komi at the end.
+  Reaching `max_turns` always resolves by the selected end-scoring rule. There is no repetition
+  or other draw rule; equal scores (integer komi/ties) are draws.
 - `mini_go_7x7` is the built-in 7×7 variant: area scoring, komi 0.5, simple ko, suicide forbidden,
   two passes end, safety move limit 240. `eval mini_go_7x7` uses the reduced `go_config` profile
   (the same shape as piece rulesets, ~1 minute on the dev laptop), skips the exact solver, and
@@ -158,8 +168,9 @@ Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_
 `three_in_row_4x4`, `four_in_row_5x5`, `five_in_row_6x6`, `custodian_4x4`, `flip_4x4`,
 `place_or_move_4x4`, `race_5x5`, `checker_war_4x4`, `unequal_lines_5x5` (X needs 4, O needs 5),
 `directional_lines_5x5` (X needs horizontal, O vertical), `simple_chess` (fixed piece-mode
-variant), and `mini_go_7x7` (fixed Go-mode variant) — the last two are excluded from search seeds
-and from the default benchmark (`benchmark --include-pieces` includes special-rule builtins).
+variant), and `mini_go_7x7` (fixed Go-mode variant) — the last two are excluded from default
+search seeds and from the default benchmark (`benchmark --include-pieces` includes special-rule
+builtins), but search mutations can convert classic rulesets into piece and Go families.
 
 ## Learner
 
@@ -251,9 +262,21 @@ recalibrated if the learner changes.
 - **Parent selection**: with probability `exploration_prob` (0.3) pick a bin incumbent weighted by
   novelty (`1/sqrt(1 + existing evaluations in that bin)`); otherwise softmax over score with
   temperature 0.12. Random restarts remain possible (`restart_prob` 0.12).
-- Mutations change 1–3 fields (board size, k, directions, objective, placement, movement, capture,
-  mode, initial, pie, blockers, max turns, group adjacency, or one player's objective/capabilities)
-  and are canonicalized and deduplicated.
+- **Mutations cover every family and family conversion**: common operators resize (classic up to
+  6×6, piece/Go up to 8×8), change blockers/max turns, and convert between classic, Go and piece
+  families. Classic operators change mode/objective/k/directions/misère/placement/movement/capture/
+  initial/pie/group adjacency and per-player asymmetric rules. Go operators change objective
+  (`area`/`line`/`group`/`majority`), komi, ko rule, suicide, consecutive passes, board and move
+  limit. Piece operators add/remove/tweak piece types and move patterns (leaper offsets, slider
+  rays, ranges, `any`/`empty`/`capture` modes, relative directions, royal flags), add/remove/move/
+  retype starting pieces, and change piece objectives (`royal`/`line`/`group`/`majority`). Generated
+  piece layouts are checked to avoid immediate first-move wins before being proposed.
+- Candidates are canonicalized and deduplicated. Search selects calibrated `piece_config`/
+  `go_config` profiles for converted candidates (configurable via `piece_proxy_config`,
+  `piece_full_config`, `go_proxy_config`, `go_full_config`; CLI sets calibrated defaults,
+  programmatic `SearchConfig` falls back to the generic profiles when unset). Cache keys are
+  computed per candidate evaluation config, and full-evaluation duration estimates are tracked per
+  family.
 - A batch of proxy candidates is promoted when the best reaches `promote_threshold` (0.5) or after
   five candidates since the last full evaluation; time remaining is checked against measured full
   evaluation time before promoting.
@@ -319,8 +342,9 @@ move-limit draws on 8×8 `simple_chess`, Go liberty captures, suicide, simple/su
 area scoring/komi and move-limit scoring on 7×7 `mini_go_7x7`), the learner improving on
 tic-tac-toe and running on piece/Go rulesets, solver/ratings/metrics, parallel workers, shared
 cache reuse, verification/ranking reporting, HTML report generation, generic play-page generation
-(and special-ruleset rejection), and tiny end-to-end search/evaluation with resume, `show`, and
-`replay`. The embedded JavaScript engine
+(and special-ruleset rejection), tiny end-to-end search/evaluation with resume, `show`, and
+`replay`, plus mutation coverage across classic/Go/piece families, family conversions, combined
+piece/Go objectives and family-specific search profiles. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
 transitions) and the page UI was exercised with a DOM stub.
 
@@ -330,13 +354,13 @@ transitions) and the page UI was exercised with a DOM stub.
   model capacity, but a game that is deep beyond both capacities can still look shallow.
 - No chance elements or arbitrary graph/hex boards yet (the grammar is modular so these fit as new
   fields/modules).
-- Piece rulesets currently support capturable royals only (no check/checkmate legality, no
-  castling, en passant, promotion or move-count draw rules beyond `max_turns`), and piece
-  layouts/definitions are not yet mutated by search.
-- Go mode supports area scoring with simple/superko/no ko, optional suicide, pass + consecutive
-  pass ending and a move-limit score fallback; it does not model dead-stone removal, Japanese
-  territory scoring/seki, handicap placement, or 9×9/19×19 search, and Go pass timing is not yet
-  conditioned on board state beyond the shared network features.
+- Piece rulesets use capturable royals only (no check/checkmate legality, no castling, en passant,
+  promotion or move-count draw rules beyond `max_turns`); piece definitions/layouts are now mutated
+  by search, but there is no dedicated search profile tuning beyond the reduced `piece_config`.
+- Go mode supports area/line/group/majority objectives with simple/superko/no ko, optional suicide,
+  pass + consecutive pass ending and a move-limit score fallback; it does not model dead-stone
+  removal, Japanese territory scoring/seki, handicap placement, or 9×9/19×19 search, and Go pass
+  timing is not yet conditioned on board state beyond the shared network features.
 - Search parallelises across candidate evaluations on one machine; there is no distributed search.
 - The generic play page uses a small heuristic bot and does not support piece rulesets; playing
   against the actual trained checkpoint would need a local inference server or an exported model.

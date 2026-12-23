@@ -176,6 +176,10 @@ def _cmd_search(args: argparse.Namespace) -> int:
     cfg = SearchConfig(budget_seconds=budget, seed=args.seed)
     cfg.proxy_config.seed_base = args.seed
     cfg.full_config.seed_base = args.seed
+    cfg.go_proxy_config = go_config("proxy", seed_base=args.seed)
+    cfg.go_full_config = go_config("full", seed_base=args.seed)
+    cfg.piece_proxy_config = piece_config("proxy", seed_base=args.seed)
+    cfg.piece_full_config = piece_config("full", seed_base=args.seed)
     cfg.workers = max(1, int(args.workers))
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path

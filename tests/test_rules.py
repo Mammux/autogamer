@@ -226,7 +226,8 @@ def test_piece_grammar_validation():
     assert errs_of(base()) == []
     assert any("piece" in e for e in errs_of(Ruleset(width=4, height=4, mode="pieces", max_turns=32)))
     assert any("mode=pieces" in e for e in errs_of(base(mode="place")))
-    assert any("repetition_limit" in e for e in errs_of(base(repetition_limit=3)))
+    # piece mode normalizes away repetition draws rather than keeping a limit
+    assert normalize(base(repetition_limit=3)).repetition_limit is None
     assert any("royal" in e for e in errs_of(base(pieces=(PieceDef("Q", (MovePattern(rays=((1, 0),)),)),))))
     assert any("duplicate" in e for e in errs_of(base(pieces=(
         PieceDef("K", (MovePattern(steps=((1, 0),)),), royal=True),

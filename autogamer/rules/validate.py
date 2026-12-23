@@ -93,8 +93,16 @@ def structural_errors(rs: Ruleset) -> list[str]:
             errs.append("passes_to_end must be between 1 and 10")
         if not (n <= rs.max_turns <= 8 * n):
             errs.append(f"max_turns {rs.max_turns} should be between {n} and {8 * n}")
-        if rs.pieces or rs.initial_pieces:
-            errs.append("go rulesets cannot use pieces/initial_pieces")
+        if rs.win_type not in ("area", "line", "group", "majority"):
+            errs.append(f"unknown Go objective {rs.win_type!r}")
+        elif rs.win_type in ("line", "group"):
+            obj_spec = PlayerRules(
+                win_type=rs.win_type,
+                k=rs.k,
+                directions=rs.directions,
+                group_diagonal=rs.group_diagonal,
+            )
+            _eventual_windows_errs(rs, "Go", obj_spec, errs)
         return errs
 
     if rs.mode == "pieces" or rs.pieces:
@@ -102,12 +110,20 @@ def structural_errors(rs: Ruleset) -> list[str]:
             errs.append("mode=pieces needs at least one piece definition")
         if rs.mode != "pieces":
             errs.append("piece rulesets require mode=pieces")
-        if rs.win_type != "royal":
-            errs.append("piece rulesets require win_type=royal")
+        if rs.win_type not in ("royal", "line", "group", "majority"):
+            errs.append(f"unknown piece objective {rs.win_type!r}")
         if rs.pie_rule:
             errs.append("pie rule is not supported for piece rulesets")
         if rs.repetition_limit is not None:
             errs.append("piece rulesets only draw by max_turns; repetition_limit must be None")
+        obj_spec = PlayerRules(
+            win_type=rs.win_type,
+            k=rs.k,
+            directions=rs.directions,
+            group_diagonal=rs.group_diagonal,
+        )
+        if rs.win_type in ("line", "group"):
+            _eventual_windows_errs(rs, "piece", obj_spec, errs)
         ids: list[str] = []
         royal_ids: set[str] = set()
         for piece in rs.pieces:
@@ -137,15 +153,17 @@ def structural_errors(rs: Ruleset) -> list[str]:
                         errs.append(f"piece {piece.id!r}: zero ray direction")
                     elif abs(dx) > 1 or abs(dy) > 1:
                         errs.append(f"piece {piece.id!r}: ray directions must be unit vectors")
-        if not royal_ids:
-            errs.append("piece rulesets need at least one royal piece definition")
+        if rs.win_type == "royal" and not royal_ids:
+            errs.append("royal objective needs at least one royal piece definition")
         seen_cells: set[int] = set()
         royal_counts = [0, 0]
+        init_masks = [0, 0]
         id_to_piece = {p.id: p for p in rs.pieces}
         for pl, cell, pid in rs.initial_pieces:
             if pl not in (0, 1):
                 errs.append(f"initial piece has invalid player {pl}")
                 continue
+            init_masks[pl] |= 1 << cell
             if not (0 <= cell < n):
                 errs.append("initial piece cell out of range")
                 continue
@@ -159,10 +177,21 @@ def structural_errors(rs: Ruleset) -> list[str]:
                 errs.append(f"initial piece references unknown piece {pid!r}")
             elif piece.royal:
                 royal_counts[pl] += 1
-        if royal_counts[0] != 1:
-            errs.append("player X needs exactly one royal piece in the initial layout")
-        if royal_counts[1] != 1:
-            errs.append("player O needs exactly one royal piece in the initial layout")
+        if rs.win_type == "royal":
+            if royal_counts[0] != 1:
+                errs.append("player X needs exactly one royal piece in the initial layout")
+            if royal_counts[1] != 1:
+                errs.append("player O needs exactly one royal piece in the initial layout")
+        if not errs:
+            if rs.win_type == "line":
+                masks = line_window_masks(rs, obj_spec)
+                if has_line(init_masks[0], masks) or has_line(init_masks[1], masks):
+                    errs.append("initial piece layout already contains a winning line")
+            elif rs.win_type == "group":
+                if has_group(init_masks[0], rs.k, w, h, rs.group_diagonal) or has_group(
+                    init_masks[1], rs.k, w, h, rs.group_diagonal
+                ):
+                    errs.append("initial piece layout already contains a winning group")
         if not (n <= rs.max_turns <= 4 * n):
             errs.append(f"max_turns {rs.max_turns} should be between {n} and {4 * n}")
         return errs

@@ -568,6 +568,22 @@ def _go_area_result(compiled: CompiledRules, p0: int, p1: int) -> int:
     return DRAW
 
 
+def _go_end_result(compiled: CompiledRules, p0: int, p1: int) -> int:
+    """Resolve a Go game ended by passes or the move limit."""
+    if compiled.win_type == "majority":
+        c0 = p0.bit_count()
+        c1 = p1.bit_count() + compiled.komi
+        if c0 == c1:
+            return DRAW
+        winner = 0 if c0 > c1 else 1
+        if compiled.specs[0].misere:
+            winner = 1 - winner
+        return winner
+    # area scoring is the objective itself, and the fallback when a line/group
+    # goal was not completed before the game ended
+    return _go_area_result(compiled, p0, p1)
+
+
 def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
     if compiled.go_mode:
         return _go_legal_actions(compiled, state)
@@ -770,7 +786,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
             key = position_key(compiled, p0, p1, next_turn)
             history_new = state.history + (key,)
             if passes_new >= compiled.passes_to_end or ply_new >= compiled.max_turns:
-                result = _go_area_result(compiled, p0, p1)
+                result = _go_end_result(compiled, p0, p1)
             else:
                 result = ONGOING
             return State(
@@ -782,10 +798,17 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         p0, p1 = res
         key = position_key(compiled, p0, p1, next_turn)
         history_new = state.history + (key,)
-        if ply_new >= compiled.max_turns:
-            result = _go_area_result(compiled, p0, p1)
-        else:
-            result = ONGOING
+        mover_spec = compiled.specs[state.turn]
+        result: int | None = None
+        if mover_spec.win_type in ("line", "group"):
+            mover_board = p0 if state.turn == 0 else p1
+            if _has_win(compiled, mover_board, state.turn):
+                result = (1 - state.turn) if mover_spec.misere else state.turn
+        if result is None:
+            if ply_new >= compiled.max_turns:
+                result = _go_end_result(compiled, p0, p1)
+            else:
+                result = ONGOING
         return State(p0, p1, next_turn, ply_new, history_new, result, passes=0)
     if compiled.piece_mode:
         p0, p1, mover, _dest, captured_royal, pieces0, pieces1 = _apply_piece_move(
@@ -794,15 +817,35 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         next_turn = 1 - mover
         ply_new = state.ply + 1
         history_new = state.history
+        mover_spec = compiled.specs[mover]
+        result: int | None = None
         if captured_royal:
             result = mover
-        elif ply_new >= compiled.max_turns:
-            result = DRAW
-        else:
-            probe = State(
-                p0, p1, next_turn, ply_new, history_new, ONGOING, pieces0, pieces1
-            )
-            result = mover if not _compute_actions(compiled, probe) else ONGOING
+        elif mover_spec.win_type in ("line", "group"):
+            mover_board = p0 if mover == 0 else p1
+            if _has_win(compiled, mover_board, mover):
+                result = (1 - mover) if mover_spec.misere else mover
+        if result is None:
+            full = (p0 | p1) & compiled.unblocked_mask == compiled.unblocked_mask
+            if compiled.win_type == "majority":
+                if ply_new >= compiled.max_turns or full:
+                    result = _majority_winner(compiled, p0, p1)
+                else:
+                    probe = State(
+                        p0, p1, next_turn, ply_new, history_new, ONGOING, pieces0, pieces1
+                    )
+                    result = (
+                        _majority_winner(compiled, p0, p1)
+                        if not _compute_actions(compiled, probe)
+                        else ONGOING
+                    )
+            elif ply_new >= compiled.max_turns:
+                result = DRAW
+            else:
+                probe = State(
+                    p0, p1, next_turn, ply_new, history_new, ONGOING, pieces0, pieces1
+                )
+                result = mover if not _compute_actions(compiled, probe) else ONGOING
         return State(
             p0, p1, next_turn, ply_new, history_new, result, pieces0, pieces1
         )
