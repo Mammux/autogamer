@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .schema import DIRECTIONS, Ruleset, normalize
+from .schema import DIRECTIONS, PlayerRules, Ruleset, normalize, with_player_rules
 
 BUILTINS: dict[str, Ruleset] = {
     "tic_tac_toe": normalize(
@@ -93,6 +93,16 @@ BUILTINS: dict[str, Ruleset] = {
             initial="checker",
             max_turns=64,
         )
+    ),
+    "unequal_lines_5x5": with_player_rules(
+        Ruleset(width=5, height=5, mode="place", max_turns=50),
+        PlayerRules(k=4, directions=DIRECTIONS, placement="any"),
+        PlayerRules(k=5, directions=DIRECTIONS, placement="any"),
+    ),
+    "directional_lines_5x5": with_player_rules(
+        Ruleset(width=5, height=5, mode="place", max_turns=50),
+        PlayerRules(k=4, directions=("h",), placement="any"),
+        PlayerRules(k=4, directions=("v",), placement="any"),
     ),
 }
 

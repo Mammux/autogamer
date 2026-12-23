@@ -18,6 +18,14 @@ from autogamer.rules import (
 )
 from autogamer.rules.geometry import initial_bitboards, line_window_masks
 from autogamer.rules.validate import structural_errors as validate_structural
+from autogamer.rules.schema import summary
+from autogamer.rules import (
+    PlayerRules,
+    canonical_key as ckey,
+    effective_player_rules,
+    is_asymmetric,
+    with_player_rules,
+)
 
 
 def test_builtins_are_structurally_valid():
@@ -98,6 +106,84 @@ def test_random_rulesets() -> None:
     for _ in range(40):
         rs = random_ruleset(rng)
         assert structural_errors(rs) == []
+
+
+def test_asymmetric_rules_roundtrip_and_summary():
+    rs = BUILTINS["unequal_lines_5x5"]
+    assert is_asymmetric(rs)
+    assert rs.p0_rules is not None and rs.p1_rules is not None
+    assert rs.p0_rules.k == 4 and rs.p1_rules.k == 5
+    d = ruleset_to_dict(rs)
+    assert "p0_rules" in d and "p1_rules" in d
+    rs2 = ruleset_from_dict(d)
+    assert rs2 == rs
+    assert "asym:" in summary(rs) and "goal X=" in summary(rs)
+    # symmetric rulesets still omit the nested fields and keep their shape
+    ttt = ruleset_to_dict(BUILTINS["tic_tac_toe"])
+    assert "p0_rules" not in ttt and "p1_rules" not in ttt
+    assert effective_player_rules(rs, 1).k == 5
+
+
+def test_canonicalization_preserves_player_identity_and_setup():
+    # rotation maps X's horizontal goal to a vertical one for both players
+    a = with_player_rules(
+        Ruleset(width=4, height=4, mode="place", max_turns=32),
+        PlayerRules(k=3, directions=("h",), placement="any"),
+        PlayerRules(k=4, directions=("h",), placement="any"),
+    )
+    b = with_player_rules(
+        Ruleset(width=4, height=4, mode="place", max_turns=32),
+        PlayerRules(k=3, directions=("v",), placement="any"),
+        PlayerRules(k=4, directions=("v",), placement="any"),
+    )
+    assert ckey(a) == ckey(b)
+    # swapping which player has the easier goal is a different game
+    swapped = with_player_rules(
+        Ruleset(width=4, height=4, mode="place", max_turns=32),
+        PlayerRules(k=4, directions=("h",), placement="any"),
+        PlayerRules(k=3, directions=("h",), placement="any"),
+    )
+    assert ckey(a) != ckey(swapped)
+
+    # initial corners are labelled: a rotated blocker next to the other corner is different
+    c1 = Ruleset(
+        width=3, height=3, blocked=(1,), k=3, mode="both", movement="step",
+        initial="corners", max_turns=18,
+    )
+    c2 = Ruleset(
+        width=3, height=3, blocked=(7,), k=3, mode="both", movement="step",
+        initial="corners", max_turns=18,
+    )
+    assert ckey(c1) != ckey(c2)
+    # gravity orientation matters too: blocked at (1,0) vs its 90-degree rotation
+    g1 = Ruleset(
+        width=4, height=4, blocked=(1,), k=3, mode="place", placement="gravity", max_turns=32
+    )
+    g2 = Ruleset(
+        width=4, height=4, blocked=(7,), k=3, mode="place", placement="gravity", max_turns=32
+    )
+    assert ckey(g1) != ckey(g2)
+
+
+def test_asymmetric_mutation_and_random_sampling():
+    rng = np.random.default_rng(3)
+    base = BUILTINS["four_in_row_5x5"]
+    found_asym = False
+    for _ in range(150):
+        cand = propose_mutation(base, rng)
+        if cand is None:
+            continue
+        assert structural_errors(cand) == []
+        if is_asymmetric(cand):
+            found_asym = True
+    assert found_asym
+    asym_count = 0
+    for _ in range(80):
+        rs = random_ruleset(rng)
+        assert structural_errors(rs) == []
+        if is_asymmetric(rs):
+            asym_count += 1
+    assert asym_count > 0
 
 
 def test_line_window_masks_and_initial_stones():

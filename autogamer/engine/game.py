@@ -1,4 +1,4 @@
-"""Game engine for symmetric two-player rulesets on small rectangular boards.
+"""Game engine for two-player rulesets on small rectangular boards.
 
 Boards are two bitboards (one per player) over at most 36 cells.  Action ids are
 global per board size:
@@ -7,8 +7,10 @@ global per board size:
 * ``N .. N + N*N - 1``: move from ``(id - N) // N`` to ``(id - N) % N``
 * ``N + N*N``: pie-rule swap (swap ownership of all stones; turn still passes)
 
-``State.history`` stores the position keys visited so far (including the
-initial position) so that threefold repetition can be detected as a draw.
+Each player may have their own objective, placement, movement and capture rules
+(``Ruleset.p0_rules`` / ``p1_rules``).  ``State.history`` stores the position keys
+visited so far (including the initial position) so that threefold repetition can
+be detected as a draw.
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from autogamer.rules.geometry import (
-    DIR_VECTORS,
     has_group,
     has_line,
     initial_bitboards,
@@ -25,7 +26,13 @@ from autogamer.rules.geometry import (
     ortho_neighbors,
     ray_cells,
 )
-from autogamer.rules.schema import Ruleset, action_space_size, normalize
+from autogamer.rules.schema import (
+    PlayerRules,
+    Ruleset,
+    action_space_size,
+    effective_player_rules,
+    normalize,
+)
 
 ONGOING = -1
 DRAW = 2
@@ -62,24 +69,18 @@ class CompiledRules:
         "blocked_mask",
         "unblocked_mask",
         "cell_bits",
+        "specs",
         "line_masks",
         "win_type",
-        "k",
-        "misere",
-        "group_diagonal",
-        "placement",
-        "movement",
-        "capture",
         "mode",
         "pie_rule",
         "initial",
         "max_turns",
+        "has_movement",
         "ortho_nbrs",
         "king_nbrs",
         "king_nbr_masks",
-        "move_kind",
-        "move_nbrs",
-        "move_rays",
+        "move_tables",
         "capture_rays",
         "swap_action",
         "action_space",
@@ -97,18 +98,19 @@ class CompiledRules:
             self.blocked_mask |= 1 << c
         self.unblocked_mask = ((1 << n) - 1) & ~self.blocked_mask
         self.cell_bits = tuple(1 << c for c in range(n))
-        self.line_masks = line_window_masks(rs)
-        self.win_type = rs.win_type
-        self.k = rs.k
-        self.misere = rs.misere
-        self.group_diagonal = rs.group_diagonal
-        self.placement = rs.placement
-        self.movement = rs.movement
-        self.capture = rs.capture
+        spec0 = effective_player_rules(rs, 0)
+        spec1 = effective_player_rules(rs, 1)
+        self.specs: tuple[PlayerRules, PlayerRules] = (spec0, spec1)
+        self.line_masks = (
+            line_window_masks(rs, spec0) if spec0.win_type == "line" else (),
+            line_window_masks(rs, spec1) if spec1.win_type == "line" else (),
+        )
+        self.win_type = spec0.win_type
         self.mode = rs.mode
         self.pie_rule = rs.pie_rule
         self.initial = rs.initial
         self.max_turns = rs.max_turns
+        self.has_movement = any(spec.movement is not None for spec in self.specs)
 
         self.ortho_nbrs = tuple(tuple(ortho_neighbors(c, w, h)) for c in range(n))
         king_nbrs = []
@@ -132,25 +134,20 @@ class CompiledRules:
             kms.append(m)
         self.king_nbr_masks = tuple(kms)
 
-        mv = self.movement
-        if mv in ("step", "king"):
-            self.move_kind = "nbrs"
-            self.move_nbrs = self.ortho_nbrs if mv == "step" else self.king_nbrs
-            self.move_rays = ()
-        elif mv in ("slide", "queen"):
-            self.move_kind = "rays"
-            dirs = _ORTHO_DIRS if mv == "slide" else _KING_DIRS
-            self.move_rays = tuple(tuple(ray_cells(c, w, h, list(dirs))) for c in range(n))
-            self.move_nbrs = ()
-        elif mv == "any":
-            self.move_kind = "any"
-            self.move_nbrs = ()
-            self.move_rays = ()
-        else:
-            self.move_kind = "none"
-            self.move_nbrs = ()
-            self.move_rays = ()
-
+        self.move_tables: dict[str, tuple[str, object]] = {}
+        for spec in self.specs:
+            mv = spec.movement
+            if mv is None or mv in self.move_tables:
+                continue
+            if mv in ("step", "king"):
+                nbrs = self.ortho_nbrs if mv == "step" else self.king_nbrs
+                self.move_tables[mv] = ("nbrs", nbrs)
+            elif mv in ("slide", "queen"):
+                dirs = _ORTHO_DIRS if mv == "slide" else _KING_DIRS
+                rays = tuple(tuple(ray_cells(c, w, h, list(dirs))) for c in range(n))
+                self.move_tables[mv] = ("rays", rays)
+            elif mv == "any":
+                self.move_tables[mv] = ("any", None)
         self.capture_rays = tuple(
             tuple(ray_cells(c, w, h, list(_ORTHO_DIRS))) for c in range(n)
         )
@@ -213,11 +210,13 @@ def _boards(compiled: CompiledRules, state: State) -> tuple[int, int, int, int]:
     return own, opp, occupied, empty
 
 
-def _placement_targets(compiled: CompiledRules, own: int, opp: int, empty: int) -> int:
-    p = compiled.placement
+def _placement_targets(
+    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int
+) -> int:
+    p = spec.placement
     if p is None:
         return 0
-    replace = compiled.capture == "replacement"
+    replace = spec.capture == "replacement"
     if p == "any":
         return empty | (opp if replace else 0)
     if p in ("adjacent_own", "adjacent_stones"):
@@ -243,30 +242,35 @@ def _placement_targets(compiled: CompiledRules, own: int, opp: int, empty: int) 
     return 0
 
 
-def _placement_actions(compiled: CompiledRules, own: int, opp: int, empty: int) -> list[int]:
-    mask = _placement_targets(compiled, own, opp, empty)
+def _placement_actions(
+    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int
+) -> list[int]:
+    mask = _placement_targets(compiled, spec, own, opp, empty)
     return list(_iter_bits(mask))
 
 
-def _move_actions(compiled: CompiledRules, own: int, opp: int, empty: int) -> list[int]:
-    kind = compiled.move_kind
-    if kind == "none" or own == 0:
+def _move_actions(
+    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int
+) -> list[int]:
+    mv = spec.movement
+    if mv is None or own == 0:
         return []
+    kind, table = compiled.move_tables[mv]
     n = compiled.n
     blocked = compiled.blocked_mask
-    replace = compiled.capture == "replacement"
+    replace = spec.capture == "replacement"
     base = n
     tactical = empty | (opp if replace else 0)
     out: list[int] = []
     if kind == "nbrs":
-        nbrs = compiled.move_nbrs
+        nbrs = table
         for src in _iter_bits(own):
             for dst in nbrs[src]:
                 bit = 1 << dst
                 if tactical & bit:
                     out.append(base + src * n + dst)
     elif kind == "rays":
-        rays = compiled.move_rays
+        rays = table
         for src in _iter_bits(own):
             for ray in rays[src]:
                 for dst in ray:
@@ -290,20 +294,24 @@ def _move_actions(compiled: CompiledRules, own: int, opp: int, empty: int) -> li
 
 
 def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
+    spec = compiled.specs[state.turn]
     own, opp, occupied, empty = _boards(compiled, state)
     mode = compiled.mode
     actions: list[int] = []
     if mode == "place":
-        actions = _placement_actions(compiled, own, opp, empty)
+        actions = _placement_actions(compiled, spec, own, opp, empty)
     elif mode == "move":
-        actions = _move_actions(compiled, own, opp, empty)
+        actions = _move_actions(compiled, spec, own, opp, empty)
     elif mode == "both":
-        actions = _placement_actions(compiled, own, opp, empty)
-        actions += _move_actions(compiled, own, opp, empty)
+        if spec.placement is not None:
+            actions = _placement_actions(compiled, spec, own, opp, empty)
+        if spec.movement is not None:
+            actions += _move_actions(compiled, spec, own, opp, empty)
     elif mode == "place_then_move":
-        actions = _placement_actions(compiled, own, opp, empty)
-        if not actions:
-            actions = _move_actions(compiled, own, opp, empty)
+        if spec.placement is not None:
+            actions = _placement_actions(compiled, spec, own, opp, empty)
+        if not actions and spec.movement is not None:
+            actions = _move_actions(compiled, spec, own, opp, empty)
     if compiled.pie_rule and state.ply == 1 and state.turn == 1 and occupied.bit_count() == 1:
         actions = actions + [compiled.swap_action]
     return actions
@@ -313,10 +321,6 @@ def legal_actions(compiled: CompiledRules, state: State) -> list[int]:
     if state.result != ONGOING:
         return []
     return _compute_actions(compiled, state)
-
-
-def _opponent(compiled: CompiledRules, mover: int, p0: int, p1: int) -> tuple[int, int]:
-    return (p0, p1) if mover == 0 else (p1, p0)
 
 
 def _apply_capture(
@@ -356,7 +360,8 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
         own, opp = p0, p1
     else:
         own, opp = p1, p0
-    replace = compiled.capture == "replacement"
+    spec = compiled.specs[mover]
+    replace = spec.capture == "replacement"
     if action < n:
         dest = action
         bit = 1 << dest
@@ -372,8 +377,8 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
         if opp & dbit and replace:
             opp &= ~dbit
         own |= dbit
-    if compiled.capture in ("custodian", "flip"):
-        own, opp = _apply_capture(compiled, own, opp, dest, compiled.capture)
+    if spec.capture in ("custodian", "flip"):
+        own, opp = _apply_capture(compiled, own, opp, dest, spec.capture)
     if state.turn == 0:
         p0, p1 = own, opp
     else:
@@ -381,11 +386,12 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
     return p0, p1, mover, dest
 
 
-def _has_win(compiled: CompiledRules, board: int) -> bool:
-    if compiled.win_type == "line":
-        return has_line(board, compiled.line_masks)
-    if compiled.win_type == "group":
-        return has_group(board, compiled.k, compiled.w, compiled.h, compiled.group_diagonal)
+def _has_win(compiled: CompiledRules, board: int, player: int) -> bool:
+    spec = compiled.specs[player]
+    if spec.win_type == "line":
+        return has_line(board, compiled.line_masks[player])
+    if spec.win_type == "group":
+        return has_group(board, spec.k, compiled.w, compiled.h, spec.group_diagonal)
     return False
 
 
@@ -394,7 +400,7 @@ def _majority_winner(compiled: CompiledRules, p0: int, p1: int) -> int:
     if c0 == c1:
         return DRAW
     winner = 0 if c0 > c1 else 1
-    if compiled.misere:
+    if compiled.specs[0].misere:
         winner = 1 - winner
     return winner
 
@@ -409,7 +415,6 @@ def _make_result(
     mover: int,
     immediate_winner: int | None,
 ) -> int:
-    n = compiled.n
     if immediate_winner is not None:
         return immediate_winner
     full = (p0 | p1) & compiled.unblocked_mask == compiled.unblocked_mask
@@ -430,7 +435,7 @@ def _make_result(
         return DRAW
     probe = State(p0, p1, next_turn, ply_new, history_new, ONGOING)
     if not _compute_actions(compiled, probe):
-        if full and compiled.movement is None:
+        if full and not compiled.has_movement:
             return DRAW
         return mover
     return ONGOING
@@ -439,7 +444,6 @@ def _make_result(
 def step(compiled: CompiledRules, state: State, action: int) -> State:
     if state.result != ONGOING:
         raise ValueError("cannot step a finished game")
-    n = compiled.n
     p0, p1, mover, _dest = apply_action(compiled, state, action)
     next_turn = 1 - state.turn
     ply_new = state.ply + 1
@@ -447,10 +451,11 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
     history_new = state.history + (key,)
 
     immediate: int | None = None
-    if compiled.win_type in ("line", "group"):
+    mover_spec = compiled.specs[mover]
+    if mover_spec.win_type in ("line", "group"):
         mover_board = p0 if mover == 0 else p1
-        if _has_win(compiled, mover_board):
-            immediate = (1 - mover) if compiled.misere else mover
+        if _has_win(compiled, mover_board, mover):
+            immediate = (1 - mover) if mover_spec.misere else mover
 
     result = _make_result(
         compiled, p0, p1, next_turn, ply_new, history_new, mover, immediate
@@ -464,10 +469,10 @@ def initial_state(compiled: CompiledRules) -> State:
     st = State(p0, p1, 0, 0, (key0,), ONGOING)
     result = ONGOING
     if compiled.win_type in ("line", "group"):
-        if _has_win(compiled, p0):
-            result = 1 if compiled.misere else 0
-        elif _has_win(compiled, p1):
-            result = 0 if compiled.misere else 1
+        if _has_win(compiled, p0, 0):
+            result = 1 if compiled.specs[0].misere else 0
+        elif _has_win(compiled, p1, 1):
+            result = 0 if compiled.specs[1].misere else 1
     if result == ONGOING:
         full = (p0 | p1) == compiled.unblocked_mask
         if compiled.win_type == "majority" and full:
@@ -475,7 +480,7 @@ def initial_state(compiled: CompiledRules) -> State:
         elif not _compute_actions(compiled, st):
             if compiled.win_type == "majority":
                 result = _majority_winner(compiled, p0, p1)
-            elif full and compiled.movement is None:
+            elif full and not compiled.has_movement:
                 result = DRAW
             else:
                 result = 1  # player to move (P0) loses immediately

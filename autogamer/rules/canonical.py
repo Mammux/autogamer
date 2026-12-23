@@ -1,11 +1,11 @@
 """Canonical form under board symmetries.
 
 Two rulesets that differ only by a rotation, reflection or transposition describe
-the same game.  ``canonical_key`` picks the lexicographically smallest serialized
-form across all eight dihedral transforms; ``ruleset_hash`` hashes that key.
-Color relabeling is already implicit because every rule in the grammar treats
-both players symmetrically, and the initial patterns are invariant under
-symmetry up to relabeling.
+the same game, provided the transformation also preserves the labelled initial
+setup (X vs O stones), the gravity direction when gravity placement is used, and
+the identities of the two players (asymmetric rules are *not* swapped, because
+X always moves first).  ``canonical_key`` picks the lexicographically smallest
+serialized form across the valid transforms; ``ruleset_hash`` hashes that key.
 """
 
 from __future__ import annotations
@@ -14,7 +14,15 @@ import hashlib
 import json
 from typing import Any, Callable
 
-from .schema import DIRECTIONS, Ruleset, normalize, ruleset_from_dict, ruleset_to_dict
+from .geometry import initial_bitboards
+from .schema import (
+    DIRECTIONS,
+    PlayerRules,
+    Ruleset,
+    effective_player_rules,
+    normalize,
+    ruleset_to_dict,
+)
 
 _VECTORS = {"h": (1, 0), "v": (0, 1), "d1": (1, 1), "d2": (1, -1)}
 
@@ -31,7 +39,6 @@ def _name_vector(dx: int, dy: int) -> str:
     raise ValueError(f"unexpected direction vector {(dx, dy)}")
 
 
-# (name, coordinate fn, vector fn)
 _Transform = tuple[
     str,
     Callable[[int, int, int, int], tuple[int, int, int, int]],
@@ -83,47 +90,101 @@ _TRANSFORMS: tuple[_Transform, ...] = (
 )
 
 
-def _transform(rs: Ruleset, coord_fn, vec_fn) -> Ruleset:
-    w, h = rs.width, rs.height
-    coords = [coord_fn(c % w, c // w, w, h) for c in rs.blocked]
-    new_w = coords[0][2] if coords else _dims(rs, coord_fn)[0]
-    new_h = coords[0][3] if coords else _dims(rs, coord_fn)[1]
-    blocked = tuple(sorted(y * new_w + x for x, y, _, _ in coords))
-    dirs = []
-    for d in rs.directions:
-        dx, dy = _VECTORS[d]
-        ndx, ndy = vec_fn(dx, dy)
-        dirs.append(_name_vector(ndx, ndy))
-    return normalize(
-        Ruleset(
-            width=new_w,
-            height=new_h,
-            blocked=blocked,
-            win_type=rs.win_type,
-            k=rs.k,
-            directions=tuple(sorted(set(dirs))),
-            group_diagonal=rs.group_diagonal,
-            misere=rs.misere,
-            placement=rs.placement,
-            movement=rs.movement,
-            capture=rs.capture,
-            mode=rs.mode,
-            pie_rule=rs.pie_rule,
-            initial=rs.initial,
-            max_turns=rs.max_turns,
-        )
+def _transform_spec(spec: PlayerRules, vec_fn) -> PlayerRules:
+    dirs: list[str] = []
+    if spec.win_type == "line":
+        for d in spec.directions:
+            dx, dy = _VECTORS[d]
+            ndx, ndy = vec_fn(dx, dy)
+            dirs.append(_name_vector(ndx, ndy))
+    return PlayerRules(
+        win_type=spec.win_type,
+        k=spec.k,
+        directions=tuple(sorted(set(dirs))),
+        group_diagonal=spec.group_diagonal,
+        misere=spec.misere,
+        placement=spec.placement,
+        movement=spec.movement,
+        capture=spec.capture,
     )
 
 
-def _dims(rs: Ruleset, coord_fn) -> tuple[int, int]:
-    # A corner and the center-ish point suffice to recover the new dimensions.
-    _, _, nw, nh = coord_fn(0, 0, rs.width, rs.height)
-    return nw, nh
+def _map_bits(bits: int, coord_fn, w: int, h: int, nw: int) -> int:
+    out = 0
+    while bits:
+        lsb = bits & -bits
+        c = lsb.bit_length() - 1
+        x, y = c % w, c // w
+        nx, ny, _, _ = coord_fn(x, y, w, h)
+        out |= 1 << (ny * nw + nx)
+        bits ^= lsb
+    return out
+
+
+def _transform_candidate(
+    rs: Ruleset, spec0: PlayerRules, spec1: PlayerRules, name: str, coord_fn, vec_fn
+) -> Ruleset | None:
+    w, h = rs.width, rs.height
+    # Gravity is always "downwards" in the engine, so only axis-preserving
+    # left/right symmetries are valid when gravity placement is in play.
+    if (spec0.placement == "gravity" or spec1.placement == "gravity") and name not in (
+        "id",
+        "mirror_x",
+    ):
+        return None
+    _, _, nw, nh = coord_fn(0, 0, w, h)
+
+    def map_cell(c: int) -> int:
+        x, y = c % w, c // w
+        nx, ny, _, _ = coord_fn(x, y, w, h)
+        return ny * nw + nx
+
+    blocked = tuple(sorted(map_cell(c) for c in rs.blocked))
+    ns0 = _transform_spec(spec0, vec_fn)
+    ns1 = _transform_spec(spec1, vec_fn)
+
+    # The transformed starting stones must equal the standard starting setup for
+    # the transformed board (same player labels, same order).
+    p0, p1 = initial_bitboards(rs)
+    m0 = _map_bits(p0, coord_fn, w, h, nw)
+    m1 = _map_bits(p1, coord_fn, w, h, nw)
+    target = Ruleset(width=nw, height=nh, blocked=blocked, mode=rs.mode, initial=rs.initial)
+    tp0, tp1 = initial_bitboards(target)
+    if (m0, m1) != (tp0, tp1):
+        return None
+
+    cand = Ruleset(
+        width=nw,
+        height=nh,
+        blocked=blocked,
+        win_type=ns0.win_type,
+        k=ns0.k,
+        directions=ns0.directions,
+        group_diagonal=ns0.group_diagonal,
+        misere=ns0.misere,
+        placement=ns0.placement,
+        movement=ns0.movement,
+        capture=ns0.capture,
+        mode=rs.mode,
+        pie_rule=rs.pie_rule,
+        initial=rs.initial,
+        max_turns=rs.max_turns,
+        p0_rules=ns0,
+        p1_rules=ns1,
+    )
+    return normalize(cand)
 
 
 def all_symmetries(rs: Ruleset) -> list[Ruleset]:
     rs = normalize(rs)
-    return [rs] + [_transform(rs, c, v) for _, c, v in _TRANSFORMS[1:]]
+    spec0 = effective_player_rules(rs, 0)
+    spec1 = effective_player_rules(rs, 1)
+    out: list[Ruleset] = []
+    for name, coord_fn, vec_fn in _TRANSFORMS:
+        cand = _transform_candidate(rs, spec0, spec1, name, coord_fn, vec_fn)
+        if cand is not None:
+            out.append(cand)
+    return out
 
 
 def canonical_ruleset(rs: Ruleset) -> Ruleset:
@@ -151,5 +212,4 @@ __all__ = [
     "canonical_key",
     "canonical_ruleset",
     "ruleset_hash",
-    "ruleset_from_dict",
 ]

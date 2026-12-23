@@ -111,6 +111,27 @@ def test_evaluate_record_structure_and_artifacts(tmp_path):
     assert rec["descriptors"]["solver"]["solved"] is True
 
 
+def test_evaluate_asymmetric_ruleset():
+    cfg = EvalConfig(
+        fidelity="test",
+        rounds=2,
+        seeds=1,
+        games_anchor=4,
+        games_ladder=4,
+        games_gap=4,
+        games_strong=4,
+        playouts=6,
+        use_solver=False,
+        train_overrides={"games_per_round": 24, "updates_per_round": 3},
+    )
+    rec = evaluate_ruleset(BUILTINS["directional_lines_5x5"], cfg)
+    assert rec["valid"] is True
+    assert rec["descriptors"]["asymmetric"] is True
+    assert rec["ruleset"]["p0_rules"]["directions"] == ["h"]
+    assert rec["ruleset"]["p1_rules"]["directions"] == ["v"]
+    json.dumps(rec)
+
+
 def test_evaluate_invalid_ruleset():
     rs = normalize(
         Ruleset(

@@ -41,7 +41,7 @@ class PolicyValueNet(nn.Module):
         }
         self.action_space = self.n + self.n * self.n + 1
         self.encoder = nn.Sequential(
-            nn.Conv2d(4, channels, 3, padding=1),
+            nn.Conv2d(5, channels, 3, padding=1),
             nn.ReLU(),
             nn.Conv2d(channels, channels, 3, padding=1),
             nn.ReLU(),

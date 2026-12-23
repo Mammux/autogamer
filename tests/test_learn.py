@@ -12,21 +12,24 @@ def test_features_from_current_player_perspective():
     c = compile_rules(rs)
     from autogamer.engine import initial_state, step
 
-    st = initial_state(c)
-    st = step(c, st, 4)  # P0 center, now P1 to move
+    st0 = initial_state(c)
+    x0, _ = batch_features(c, [st0])
+    assert x0[0, 4].sum() == 9  # X (player 0) to move -> seat plane is all ones
+    st = step(c, st0, 4)  # P0 center, now P1 to move
     x, s = batch_features(c, [st])
-    assert x.shape == (1, 4, 3, 3)
+    assert x.shape == (1, 5, 3, 3)
     assert s.shape == (1, 3)
     # own stones channel is empty for P1, opponent has the center
     assert x[0, 0].sum() == 0
     assert x[0, 1, 1, 1] == 1
+    assert x[0, 4].sum() == 0  # O (player 1) to move -> seat plane is all zeros
     assert s[0, 0] == 0 and s[0, 1] == 1 / 9
 
 
 def test_model_scores_all_action_types():
     torch.manual_seed(0)
     model = PolicyValueNet(3, 3)
-    x = torch.zeros(2, 4, 3, 3)
+    x = torch.zeros(2, 5, 3, 3)
     s = torch.zeros(2, 3)
     q, v = model(x, s)
     assert q.shape == (2, 9 + 81 + 1)

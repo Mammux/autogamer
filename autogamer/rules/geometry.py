@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .schema import Ruleset
+from .schema import PlayerRules, Ruleset, effective_player_rules
 
 DIR_VECTORS = {"h": (1, 0), "v": (0, 1), "d1": (1, 1), "d2": (1, -1)}
 
@@ -49,14 +49,15 @@ def ray_cells(cell: int, w: int, h: int, directions: list[tuple[int, int]]) -> l
     return rays
 
 
-def line_window_masks(rs: Ruleset) -> tuple[int, ...]:
-    """All unblocked k-cell straight windows in the ruleset's directions."""
-    if rs.win_type != "line":
+def line_window_masks(rs: Ruleset, spec: PlayerRules | None = None) -> tuple[int, ...]:
+    """All unblocked k-cell straight windows for a player's line objective."""
+    spec = spec or effective_player_rules(rs, 0)
+    if spec.win_type != "line":
         return ()
     blocked = set(rs.blocked)
-    w, h, k = rs.width, rs.height, rs.k
+    w, h, k = rs.width, rs.height, spec.k
     masks: list[int] = []
-    for d in rs.directions:
+    for d in spec.directions:
         dx, dy = DIR_VECTORS[d]
         for y in range(h):
             for x in range(w):
@@ -80,13 +81,14 @@ def line_window_masks(rs: Ruleset) -> tuple[int, ...]:
     return tuple(sorted(set(masks)))
 
 
-def group_components(rs: Ruleset) -> list[list[int]]:
+def group_components(rs: Ruleset, spec: PlayerRules | None = None) -> list[list[int]]:
     """Connected components of unblocked cells (4- or 8-connected)."""
+    spec = spec or effective_player_rules(rs, 0)
     w, h = rs.width, rs.height
     blocked = set(rs.blocked)
     seen: set[int] = set()
     comps: list[list[int]] = []
-    nbr = (lambda c: king_neighbors(c, w, h)) if rs.group_diagonal else (lambda c: ortho_neighbors(c, w, h))
+    nbr = (lambda c: king_neighbors(c, w, h)) if spec.group_diagonal else (lambda c: ortho_neighbors(c, w, h))
     for c in range(w * h):
         if c in blocked or c in seen:
             continue

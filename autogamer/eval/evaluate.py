@@ -516,6 +516,11 @@ def evaluate_ruleset(
             "capture": rs_canon.capture,
             "pie_rule": rs_canon.pie_rule,
             "misere": rs_canon.misere,
+            "asymmetric": bool(
+                rs_canon.p0_rules is not None
+                and rs_canon.p1_rules is not None
+                and rs_canon.p0_rules != rs_canon.p1_rules
+            ),
             "max_turns": rs_canon.max_turns,
             "random": stats,
             "solver": {

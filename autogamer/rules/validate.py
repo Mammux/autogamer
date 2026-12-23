@@ -24,19 +24,48 @@ from .schema import (
     MOVEMENTS,
     PLACEMENTS,
     WIN_TYPES,
+    PlayerRules,
     Ruleset,
+    effective_player_rules,
     normalize,
 )
 
 # Engine imports are local to functions: the engine package imports the rules package.
 
 
+def _eventual_windows_errs(rs: Ruleset, label: str, spec: PlayerRules, errs: list[str]) -> None:
+    w, h, n = rs.width, rs.height, rs.width * rs.height
+    unblocked = n - len(rs.blocked)
+    if spec.win_type == "line":
+        if not spec.directions:
+            errs.append(f"{label}: line objective needs at least one direction")
+        if spec.k < 3:
+            errs.append(f"{label}: line k must be >= 3")
+        if spec.k > max(w, h):
+            errs.append(f"{label}: line k larger than the board")
+        if not errs and not line_window_masks(rs, spec):
+            errs.append(f"{label}: no unblocked line window exists")
+    elif spec.win_type == "group":
+        if spec.k < 3:
+            errs.append(f"{label}: group k must be >= 3")
+        if spec.k > unblocked:
+            errs.append(f"{label}: group k larger than available cells")
+        if spec.k <= unblocked and not any(len(c) >= spec.k for c in group_components(rs, spec)):
+            errs.append(f"{label}: no connected group of size k can exist")
+    elif spec.win_type == "majority":
+        if spec.k != 0 or spec.directions or spec.group_diagonal:
+            errs.append(f"{label}: majority objective should have k=0 and no directions")
+
+
 def structural_errors(rs: Ruleset) -> list[str]:
     rs = normalize(rs)
     errs: list[str] = []
-    w, h, n = rs.width, rs.height, rs.width * rs.height
-    if not (isinstance(w, int) and isinstance(h, int)) or not (MIN_SIZE <= w <= MAX_SIZE and MIN_SIZE <= h <= MAX_SIZE):
+    w, h = rs.width, rs.height
+    if not (isinstance(w, int) and isinstance(h, int)) or not (
+        MIN_SIZE <= w <= MAX_SIZE and MIN_SIZE <= h <= MAX_SIZE
+    ):
         return [f"board size {w}x{h} outside {MIN_SIZE}..{MAX_SIZE}"]
+    n = w * h
     if n > MAX_CELLS:
         errs.append(f"board has {n} cells; max is {MAX_CELLS}")
     if any(c < 0 or c >= n for c in rs.blocked):
@@ -45,65 +74,65 @@ def structural_errors(rs: Ruleset) -> list[str]:
         errs.append("duplicate blocked cells")
     if len(rs.blocked) > n - 4:
         errs.append("too many blocked cells")
-    if rs.win_type not in WIN_TYPES:
-        errs.append(f"unknown win_type {rs.win_type!r}")
     if rs.mode not in MODES:
         errs.append(f"unknown mode {rs.mode!r}")
     if rs.initial not in INITIALS:
         errs.append(f"unknown initial {rs.initial!r}")
-    if rs.capture is not None and rs.capture not in CAPTURES:
-        errs.append(f"unknown capture {rs.capture!r}")
-    if rs.placement is not None and rs.placement not in PLACEMENTS:
-        errs.append(f"unknown placement {rs.placement!r}")
-    if rs.movement is not None and rs.movement not in MOVEMENTS:
-        errs.append(f"unknown movement {rs.movement!r}")
-    if any(d not in DIRECTIONS for d in rs.directions):
-        errs.append(f"unknown direction in {rs.directions!r}")
     if errs:
         return errs
 
-    # action repertoire consistency
-    if rs.mode == "place":
-        if rs.placement is None:
-            errs.append("mode=place needs a placement rule")
-        if rs.movement is not None:
-            errs.append("mode=place cannot use movement")
-    elif rs.mode == "move":
-        if rs.movement is None:
-            errs.append("mode=move needs a movement rule")
-        if rs.placement is not None:
-            errs.append("mode=move cannot use placement")
-    else:
-        if rs.placement is None or rs.movement is None:
-            errs.append(f"mode={rs.mode} needs both placement and movement")
+    spec0 = effective_player_rules(rs, 0)
+    spec1 = effective_player_rules(rs, 1)
+    specs = (("X", spec0), ("O", spec1))
+    for label, spec in specs:
+        if spec.win_type not in WIN_TYPES:
+            errs.append(f"{label}: unknown win_type {spec.win_type!r}")
+        if spec.placement is not None and spec.placement not in PLACEMENTS:
+            errs.append(f"{label}: unknown placement {spec.placement!r}")
+        if spec.movement is not None and spec.movement not in MOVEMENTS:
+            errs.append(f"{label}: unknown movement {spec.movement!r}")
+        if spec.capture is not None and spec.capture not in CAPTURES:
+            errs.append(f"{label}: unknown capture {spec.capture!r}")
+        if any(d not in DIRECTIONS for d in spec.directions):
+            errs.append(f"{label}: unknown direction in {spec.directions!r}")
+    if errs:
+        return errs
+    if spec0.win_type != spec1.win_type:
+        errs.append("both players must share the same win_type (k, directions and misere may differ)")
+    if spec0.win_type == "majority" and spec0.misere != spec1.misere:
+        errs.append("majority objective needs the same misere setting for both players")
+
+    # action repertoire consistency (mode is shared, abilities may differ per player)
+    for label, spec in specs:
+        if rs.mode == "place":
+            if spec.placement is None:
+                errs.append(f"{label}: mode=place needs a placement rule")
+            if spec.movement is not None:
+                errs.append(f"{label}: mode=place cannot use movement")
+        elif rs.mode == "move":
+            if spec.movement is None:
+                errs.append(f"{label}: mode=move needs a movement rule")
+            if spec.placement is not None:
+                errs.append(f"{label}: mode=move cannot use placement")
+        else:
+            if spec.placement is None and spec.movement is None:
+                errs.append(f"{label}: has no available action type in mode={rs.mode}")
+            if rs.initial == "none" and spec.placement is None:
+                errs.append(f"{label}: has no stones to move and no placement in mode={rs.mode}")
+        if spec.capture == "replacement" and spec.placement == "gravity" and rs.mode != "move":
+            errs.append(f"{label}: replacement capture is not supported together with gravity placement")
     if rs.mode == "place" and rs.initial != "none":
         errs.append("mode=place requires initial=none")
     if rs.mode == "move" and rs.initial == "none":
         errs.append("mode=move needs initial stones")
-    if rs.capture == "replacement" and rs.placement == "gravity" and rs.placement is not None and rs.mode != "move":
-        errs.append("replacement capture is not supported together with gravity placement")
+    if errs:
+        return errs
 
-    # objective consistency
-    unblocked = n - len(rs.blocked)
-    if rs.win_type == "line":
-        if not rs.directions:
-            errs.append("line objective needs at least one direction")
-        if rs.k < 3:
-            errs.append("line k must be >= 3")
-        if rs.k > max(w, h):
-            errs.append("line k larger than the board")
-        if not errs and not line_window_masks(rs):
-            errs.append("no unblocked line window exists")
-    elif rs.win_type == "group":
-        if rs.k < 3:
-            errs.append("group k must be >= 3")
-        if rs.k > unblocked:
-            errs.append("group k larger than available cells")
-        if rs.k <= unblocked and not any(len(c) >= rs.k for c in group_components(rs)):
-            errs.append("no connected group of size k can exist")
-    elif rs.win_type == "majority":
-        if rs.k != 0 or rs.directions:
-            errs.append("majority objective should have k=0 and no directions")
+    # objective consistency per player
+    for label, spec in specs:
+        _eventual_windows_errs(rs, label, spec, errs)
+    if errs:
+        return errs
 
     # initial setup
     if rs.initial == "corners":
@@ -114,20 +143,21 @@ def structural_errors(rs: Ruleset) -> list[str]:
         if p0 == 0 or p1 == 0:
             errs.append("checker setup gives a player no stones")
     if rs.initial in ("corners", "checker") and not errs:
-        p0, p1 = initial_bitboards(rs)
-        if rs.win_type == "line":
-            masks = line_window_masks(rs)
-            if has_line(p0, masks) or has_line(p1, masks):
-                errs.append("initial setup already contains a winning line")
-        elif rs.win_type == "group":
-            if has_group(p0, rs.k, w, h, rs.group_diagonal) or has_group(p1, rs.k, w, h, rs.group_diagonal):
-                errs.append("initial setup already contains a winning group")
+        boards = (initial_bitboards(rs)[0], initial_bitboards(rs)[1])
+        for idx, (label, spec) in enumerate(specs):
+            board = boards[idx]
+            if spec.win_type == "line":
+                if has_line(board, line_window_masks(rs, spec)):
+                    errs.append(f"{label}: initial setup already contains a winning line")
+            elif spec.win_type == "group":
+                if has_group(board, spec.k, w, h, spec.group_diagonal):
+                    errs.append(f"{label}: initial setup already contains a winning group")
 
     # pie rule
     if rs.pie_rule:
         if rs.initial != "none":
             errs.append("pie rule requires initial=none")
-        if rs.placement is None or rs.mode == "move":
+        if rs.mode == "move" or spec0.placement is None:
             errs.append("pie rule requires placement to be possible on the first move")
 
     # termination bound

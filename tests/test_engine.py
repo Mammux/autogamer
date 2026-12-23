@@ -257,6 +257,113 @@ def test_majority_win_and_group_win():
     assert st2.result == 0
 
 
+def test_asymmetric_goal_lengths():
+    c = compile_rules(BUILTINS["unequal_lines_5x5"])
+    st = initial_state(c)
+    # X gets four in a row at 20,22,23,24 (not contiguous) while O builds 0,1,2,3
+    for a in [20, 0, 22, 1, 23, 2, 24, 3]:
+        st = step(c, st, a)
+    assert st.result == ONGOING  # O has four in a row but needs five
+    st = step(c, st, 14)  # X still no four-line
+    assert st.result == ONGOING
+    st = step(c, st, 4)  # O completes five in row 0
+    assert st.result == 1
+
+
+def test_asymmetric_directions():
+    c = compile_rules(BUILTINS["directional_lines_5x5"])
+    st = initial_state(c)
+    for a in [0, 5, 1, 10, 2, 15, 3]:  # X horizontal four -> wins
+        st = step(c, st, a)
+    assert st.result == 0
+    st = initial_state(c)
+    # X places scattered stones; O gets four vertical cells 0,5,10,15
+    for a in [2, 0, 4, 5, 6, 10, 8, 15]:
+        st = step(c, st, a)
+    assert st.result == 1
+
+
+def test_asymmetric_capture_and_movement_and_misere():
+    from autogamer.engine.game import State, position_key
+    from autogamer.rules import PlayerRules, with_player_rules
+
+    # X flips, O does not
+    rs = with_player_rules(
+        Ruleset(width=4, height=4, k=4, directions=("h", "v", "d1", "d2"), mode="place", max_turns=32),
+        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement="any", capture="flip"),
+        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement="any", capture=None),
+    )
+    c = compile_rules(rs)
+    # O to move: O at 0, X at 1, O places 2 -> no flip
+    key = position_key(c, 1 << 1, 1 << 0, 1)
+    st = State(1 << 1, 1 << 0, 1, 2, (key,), ONGOING)
+    nxt = step(c, st, 2)
+    assert nxt.p0 & (1 << 1) and not (nxt.p1 & (1 << 1))
+    # X to move: X at 0, O at 1, X places 2 -> flips 1
+    key = position_key(c, 1 << 0, 1 << 1, 0)
+    st = State(1 << 0, 1 << 1, 0, 2, (key,), ONGOING)
+    nxt = step(c, st, 2)
+    assert nxt.p0 & (1 << 1) and not (nxt.p1 & (1 << 1))
+
+    # X may only place; O may only move step-wise; initial corners one stone each
+    rs2 = with_player_rules(
+        Ruleset(
+            width=4, height=4, k=4, directions=("h", "v", "d1", "d2"),
+            mode="both", initial="corners", max_turns=32,
+        ),
+        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement="any", movement=None),
+        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement=None, movement="step"),
+    )
+    c2 = compile_rules(rs2)
+    st2 = initial_state(c2)
+    acts0 = legal_actions(c2, st2)
+    assert acts0 and all(a < c2.n for a in acts0)  # X placement only
+    st2 = step(c2, st2, 5)  # X places
+    acts1 = legal_actions(c2, st2)
+    assert len(acts1) == 2 and all(a >= c2.n and a < c2.swap_action for a in acts1)
+
+    # asymmetric misere: X completing a line loses, O completing one wins
+    rs3 = with_player_rules(
+        Ruleset(width=3, height=3, k=3, directions=("h", "v", "d1", "d2"), mode="place", max_turns=18),
+        PlayerRules(k=3, directions=("h", "v", "d1", "d2"), placement="any", misere=True),
+        PlayerRules(k=3, directions=("h", "v", "d1", "d2"), placement="any", misere=False),
+    )
+    c3 = compile_rules(rs3)
+    st3 = initial_state(c3)
+    for a in [0, 4, 1, 5, 2]:  # X completes row 0 -> loses
+        st3 = step(c3, st3, a)
+    assert st3.result == 1
+    st4 = initial_state(c3)
+    for a in [0, 3, 1, 4, 8, 5]:  # O completes row 1 -> wins
+        st4 = step(c3, st4, a)
+    assert st4.result == 1
+
+
+def test_validate_rejects_invalid_asymmetric_rulesets():
+    from autogamer.rules import PlayerRules, with_player_rules
+    from autogamer.rules.validate import structural_errors
+
+    base = Ruleset(width=4, height=4, mode="place", max_turns=32)
+    bad_place = with_player_rules(
+        base,
+        PlayerRules(k=3, directions=("h",), placement="any"),
+        PlayerRules(k=3, directions=("h",), placement=None),
+    )
+    assert any("placement" in e for e in structural_errors(bad_place))
+    bad_major = with_player_rules(
+        Ruleset(width=3, height=3, win_type="majority", mode="place", max_turns=18),
+        PlayerRules(win_type="majority", k=0, directions=(), placement="any", misere=True),
+        PlayerRules(win_type="majority", k=0, directions=(), placement="any", misere=False),
+    )
+    assert any("misere" in e for e in structural_errors(bad_major))
+    mixed_win = with_player_rules(
+        Ruleset(width=4, height=4, mode="place", max_turns=32),
+        PlayerRules(win_type="line", k=3, directions=("h",), placement="any"),
+        PlayerRules(win_type="group", k=3, directions=(), placement="any"),
+    )
+    assert any("win_type" in e for e in structural_errors(mixed_win))
+
+
 def test_validation_filters_trivial_and_degenerate():
     # immediate win: checkerboard 4x4 with k=3 h/v and replacement movement
     rs = normalize(
