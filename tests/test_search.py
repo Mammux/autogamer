@@ -89,6 +89,10 @@ def test_search_creates_archive_lineage_and_resumes(tmp_path):
     for lin in lineages:
         if lin and lin["parent_hash"]:
             assert lin["parent_hash"] in known
+    # record_for prefers the full record when both fidelities exist for a hash
+    for r in full:
+        best = store.record_for(r["ruleset_hash"])
+        assert best is not None and best.get("fidelity") == "full"
     # resume: cached seed is not re-evaluated and one more candidate is added
     before_proxy = store.count("proxy")
     before_full = store.count("full")

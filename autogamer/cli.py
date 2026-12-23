@@ -13,7 +13,7 @@ import torch
 
 from autogamer import __version__
 from autogamer.engine import compile_rules
-from autogamer.eval.evaluate import EvalConfig, evaluate_ruleset, full_config, proxy_config
+from autogamer.eval.evaluate import evaluate_ruleset, full_config, proxy_config
 from autogamer.report import format_game, format_record, format_show_table
 from autogamer.rules import (
     BUILTINS,
@@ -99,6 +99,31 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     else:
         print(format_record(rec, detailed=True))
         print(f"elapsed: {elapsed:.1f}s")
+    return 0
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    cfg = proxy_config() if args.fidelity == "proxy" else full_config()
+    cfg.seed_base = args.seed
+    records: list[dict[str, Any]] = []
+    for name, rs in BUILTINS.items():
+        t0 = time.time()
+        rec = evaluate_ruleset(rs, cfg, save_games=args.fidelity == "full")
+        rec["benchmark_name"] = name
+        records.append(rec)
+        print(
+            f"{name:22s} {time.time() - t0:5.1f}s score={rec['score']:.3f}",
+            file=sys.stderr,
+            flush=True,
+        )
+    records.sort(key=lambda r: r.get("score", 0.0), reverse=True)
+    print(format_show_table(records))
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+        path = os.path.join(args.out, f"benchmark-{args.fidelity}.json")
+        with open(path, "w") as f:
+            json.dump(records, f)
+        print(f"saved benchmark: {path}", file=sys.stderr)
     return 0
 
 
@@ -200,11 +225,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--games", type=int, default=None, help="override all arena game counts")
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--no-solver", action="store_true")
-    sp.add_argument("--save-games", action="store_true")
     sp.add_argument("--out", default=None, help="directory for report JSON and saved final models")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--verbose", action="store_true")
     sp.set_defaults(func=_cmd_eval)
+
+    sp = sub.add_parser("benchmark", help="evaluate all builtin rulesets and print a ranking table")
+    sp.add_argument("--fidelity", choices=["full", "proxy"], default="proxy")
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--out", default=None, help="directory for the benchmark JSON")
+    sp.set_defaults(func=_cmd_benchmark)
 
     sp = sub.add_parser("search", help="run a time-budgeted ruleset evolution search")
     sp.add_argument("--budget", default="5m", help="e.g. 90s, 10m, 2h")

@@ -141,9 +141,14 @@ class RunStore:
         recs = self.records(fidelity=fidelity, hash_=ruleset_hash)
         if not recs:
             return None
-        # prefer full over proxy if no fidelity was requested
         if fidelity is None:
-            recs.sort(key=lambda r: (1 if r.get("fidelity") == "full" else 0, r.get("score", 0.0)), reverse=True)
+            # prefer full over proxy if no fidelity was requested
+            recs.sort(
+                key=lambda r: (r.get("fidelity") == "full", r.get("score", 0.0)),
+                reverse=True,
+            )
+            return recs[0]
+        recs.sort(key=lambda r: r.get("score", 0.0))
         return recs[-1]
 
     def top(self, n: int = 10, fidelity: str = "full", valid_only: bool = True) -> list[dict[str, Any]]:
