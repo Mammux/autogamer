@@ -42,14 +42,16 @@ from .model import PolicyValueNet, default_model_config
 class TrainingConfig:
     rounds: int = 20
     games_per_round: int = 128
-    updates_per_round: int = 32
+    updates_per_round: int = 24
     batch_size: int = 256
     buffer_size: int = 16384
-    lr: float = 2e-3
+    lr: float = 1e-3
     gamma: float = 1.0
     epsilon_start: float = 0.3
     epsilon_end: float = 0.05
     target_sync_every: int = 1
+    target_tau: float = 0.05
+    bootstrap: bool = False
     value_coef: float = 0.1
     grad_clip: float = 1.0
     seed: int = 0
@@ -326,10 +328,14 @@ def _update(
         nss = torch.from_numpy(np.stack([e["ns"] for e in batch]))
         nmasks = torch.from_numpy(np.stack([e["nmask"] for e in batch]))
         rets = torch.tensor([e["ret"] for e in batch], dtype=torch.float32)
-        with torch.no_grad():
-            nq, _ = target(nxs, nss)
-            nq = nq.masked_fill(~nmasks, -1e9).max(dim=1).values
-            target_vals = torch.where(done > 0.5, rewards, rewards - cfg.gamma * nq)
+        if cfg.bootstrap:
+            with torch.no_grad():
+                nq, _ = target(nxs, nss)
+                nq = nq.masked_fill(~nmasks, -1e9).max(dim=1).values
+                target_vals = torch.where(done > 0.5, rewards, rewards - cfg.gamma * nq)
+        else:
+            # Monte Carlo targets: regress Q(s, a) on the eventual game outcome
+            target_vals = rets
         q, v = model(xs, ss)
         qa = q.gather(1, actions[:, None]).squeeze(1)
         q_loss = F.smooth_l1_loss(qa, target_vals)
@@ -339,6 +345,10 @@ def _update(
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         optimizer.step()
+        if cfg.target_tau > 0:
+            with torch.no_grad():
+                for tp, mp in zip(target.parameters(), model.parameters()):
+                    tp.mul_(1.0 - cfg.target_tau).add_(mp, alpha=cfg.target_tau)
         q_loss_sum += float(q_loss.item())
         v_loss_sum += float(v_loss.item())
     return {
@@ -379,7 +389,7 @@ def train(
         entries, stats = _rollout(model, compiled, cfg, rng, epsilon, past_model)
         buffer.extend(entries)
         losses = _update(model, target, optimizer, buffer, cfg, rng)
-        if r % max(1, cfg.target_sync_every) == 0:
+        if cfg.target_tau <= 0 and r % max(1, cfg.target_sync_every) == 0:
             _sync(target, model)
         stats.update(losses)
         stats["round"] = r
