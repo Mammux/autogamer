@@ -27,6 +27,7 @@ python3 -m venv .venv
 .venv/bin/autogamer eval tic_tac_toe --out runs/my-eval
 .venv/bin/autogamer search --budget 5m --out runs/demo
 .venv/bin/autogamer show runs/demo --top 10
+.venv/bin/autogamer report runs/demo --open
 .venv/bin/autogamer replay runs/demo <ruleset-hash>
 ```
 
@@ -165,8 +166,10 @@ runs/<name>/
   models/<hash>_s<seed>.pt final models with model_config + ruleset
 ```
 
-`show` reads the SQLite archive; `replay` steps through saved sample games with board diagrams.
-Reports from `eval`/`benchmark` are plain JSON.
+`show` reads the SQLite archive; `replay` steps through saved sample games with board diagrams;
+`report` writes a self-contained HTML leaderboard (default `<run_dir>/report.html`) with the top 10
+full evaluations, a criteria guide explaining each score, per-criterion bars, expandable details,
+learning-curve charts and lineage. Reports from `eval`/`benchmark` are plain JSON.
 
 ## CLI
 
@@ -179,6 +182,7 @@ autogamer benchmark [--fidelity full|proxy] [--out DIR]
 autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--promote-threshold X] [--max-candidates N] [--builtins a,b]
 autogamer show <run_dir> [--top 20] [--fidelity full|proxy|any] [--hash HASH] [--all]
+autogamer report <run_dir> [--out FILE] [--top 10] [--open]
 autogamer replay <run_dir> <hash> [--index 0] [--moves-only]
 ```
 

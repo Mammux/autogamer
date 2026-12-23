@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+import webbrowser
 from typing import Any
 
 import torch
@@ -14,6 +15,7 @@ import torch
 from autogamer import __version__
 from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import evaluate_ruleset, full_config, proxy_config
+from autogamer.html_report import generate_report
 from autogamer.report import format_game, format_record, format_show_table
 from autogamer.rules import (
     BUILTINS,
@@ -124,6 +126,18 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         with open(path, "w") as f:
             json.dump(records, f)
         print(f"saved benchmark: {path}", file=sys.stderr)
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    try:
+        path = generate_report(args.run_dir, out_path=args.out, top=args.top)
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(path)
+    if args.open:
+        webbrowser.open("file://" + os.path.abspath(path))
     return 0
 
 
@@ -245,6 +259,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-candidates", type=int, default=None)
     sp.add_argument("--builtins", default=None, help="comma-separated subset of builtin seed rulesets")
     sp.set_defaults(func=_cmd_search)
+
+    sp = sub.add_parser("report", help="generate a standalone HTML leaderboard page for a run")
+    sp.add_argument("run_dir")
+    sp.add_argument("--out", default=None, help="output HTML path (default: <run_dir>/report.html)")
+    sp.add_argument("--top", type=int, default=10, help="number of top full evaluations to show")
+    sp.add_argument("--open", action="store_true", help="open the generated report in the browser")
+    sp.set_defaults(func=_cmd_report)
 
     sp = sub.add_parser("show", help="show the archive of a search run")
     sp.add_argument("run_dir")
