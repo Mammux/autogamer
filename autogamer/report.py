@@ -9,6 +9,7 @@ from autogamer.engine.game import DRAW, ONGOING, CompiledRules, State, decode_ac
 
 def format_board(compiled: CompiledRules, state: State) -> str:
     lines: list[str] = []
+    piece_mode = bool(getattr(compiled, "piece_mode", False))
     for y in range(compiled.h):
         row = []
         for x in range(compiled.w):
@@ -16,6 +17,16 @@ def format_board(compiled: CompiledRules, state: State) -> str:
             bit = 1 << c
             if compiled.blocked_mask & bit:
                 row.append("#")
+            elif piece_mode:
+                token = "."
+                for t, pid in enumerate(compiled.piece_ids):
+                    if state.pieces0[t] & bit:
+                        token = pid
+                        break
+                    if state.pieces1[t] & bit:
+                        token = pid.lower() if len(pid) == 1 else pid
+                        break
+                row.append(token)
             elif state.p0 & bit:
                 row.append("X")
             elif state.p1 & bit:

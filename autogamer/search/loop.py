@@ -299,7 +299,11 @@ def run_search(
 
     try:
         # ---- seed with builtins -----------------------------------------
-        builtin_names = cfg.builtins if cfg.builtins is not None else list(BUILTINS)
+        builtin_names = (
+            cfg.builtins
+            if cfg.builtins is not None
+            else [name for name, rs in BUILTINS.items() if not rs.pieces]
+        )
         seed_records: list[dict[str, Any]] = []
         seed_futures: list[Future] = []
         for name in builtin_names:

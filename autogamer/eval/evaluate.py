@@ -124,6 +124,40 @@ def verify_config(**overrides: Any) -> EvalConfig:
     return EvalConfig(**base)
 
 
+def piece_config(fidelity: str = "full", **overrides: Any) -> EvalConfig:
+    """Reduced evaluation profile for piece/royal rulesets (longer games, more branching)."""
+    if fidelity == "proxy":
+        base = dict(
+            fidelity="proxy",
+            rounds=3,
+            seeds=1,
+            games_anchor=4,
+            games_ladder=6,
+            games_gap=6,
+            games_strong=6,
+            use_solver=True,
+            solver_max_states=0,
+            playouts=4,
+            train_overrides={"games_per_round": 16, "updates_per_round": 6, "lr": 1e-3},
+        )
+    else:
+        base = dict(
+            fidelity="full",
+            rounds=8,
+            seeds=2,
+            games_anchor=8,
+            games_ladder=10,
+            games_gap=10,
+            games_strong=12,
+            use_solver=True,
+            solver_max_states=0,
+            playouts=8,
+            train_overrides={"games_per_round": 32, "updates_per_round": 12, "lr": 1e-3},
+        )
+    base.update(overrides)
+    return EvalConfig(**base)
+
+
 def _mix(seed: int, *parts: int) -> int:
     x = int(seed) & 0x7FFFFFFF
     for p in parts:
@@ -245,8 +279,11 @@ def evaluate_ruleset(
     if progress:
         progress(f"[{r_hash}] {summary(rs_canon)}")
 
+    piece_mode = bool(getattr(compiled, "piece_mode", False))
     solver = SolveResult(False, None, 0, None, "disabled")
-    if cfg.use_solver:
+    if cfg.use_solver and piece_mode:
+        solver = SolveResult(False, None, 0, None, "exact solver not supported for piece rulesets")
+    elif cfg.use_solver:
         solver = solve(compiled, max_states=cfg.solver_max_states)
 
     # ---- training phase -------------------------------------------------
@@ -521,6 +558,10 @@ def evaluate_ruleset(
                 and rs_canon.p1_rules is not None
                 and rs_canon.p0_rules != rs_canon.p1_rules
             ),
+            "piece_mode": piece_mode,
+            "piece_types": [p.id for p in rs_canon.pieces] if piece_mode else [],
+            "initial_piece_count": len(rs_canon.initial_pieces) if piece_mode else 0,
+            "repetition_limit": rs_canon.repetition_limit,
             "max_turns": rs_canon.max_turns,
             "random": stats,
             "solver": {

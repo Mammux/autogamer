@@ -14,7 +14,13 @@ import torch
 
 from autogamer import __version__
 from autogamer.engine import compile_rules
-from autogamer.eval.evaluate import evaluate_ruleset, full_config, proxy_config, verify_config
+from autogamer.eval.evaluate import (
+    evaluate_ruleset,
+    full_config,
+    piece_config,
+    proxy_config,
+    verify_config,
+)
 from autogamer.html_report import generate_report
 from autogamer.play_page import generate_play_page
 from autogamer.report import (
@@ -73,7 +79,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_eval(args: argparse.Namespace) -> int:
     rs = _load_ruleset(args.ruleset)
-    if args.fidelity == "proxy":
+    if rs.pieces:
+        cfg = piece_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
+    elif args.fidelity == "proxy":
         cfg = proxy_config()
     else:
         cfg = full_config()
@@ -118,8 +126,14 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     cfg.seed_base = args.seed
     records: list[dict[str, Any]] = []
     for name, rs in BUILTINS.items():
+        if rs.pieces and not getattr(args, "include_pieces", False):
+            continue
         t0 = time.time()
-        rec = evaluate_ruleset(rs, cfg, save_games=args.fidelity == "full")
+        if rs.pieces:
+            pcfg = piece_config(fidelity=cfg.fidelity, seed_base=args.seed)
+            rec = evaluate_ruleset(rs, pcfg, save_games=args.fidelity == "full")
+        else:
+            rec = evaluate_ruleset(rs, cfg, save_games=args.fidelity == "full")
         rec["benchmark_name"] = name
         records.append(rec)
         print(
@@ -353,6 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--fidelity", choices=["full", "proxy"], default="proxy")
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--out", default=None, help="directory for the benchmark JSON")
+    sp.add_argument("--include-pieces", action="store_true", help="also benchmark 8x8 piece rulesets such as simple_chess")
     sp.set_defaults(func=_cmd_benchmark)
 
     sp = sub.add_parser("search", help="run a time-budgeted ruleset evolution search")

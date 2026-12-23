@@ -310,6 +310,9 @@ def _criteria_rows(rec: dict[str, Any], scores: dict[str, float], defs: list[dic
 def _solver_text(solver: dict[str, Any]) -> str:
     if not solver:
         return "not run"
+    reason = solver.get("reason")
+    if not solver.get("solved") and reason and "not supported" in str(reason):
+        return str(reason)
     states = solver.get("states")
     state_txt = f"{int(states):,} states" if isinstance(states, (int, float)) else "unknown states"
     if solver.get("solved"):
@@ -332,17 +335,31 @@ def _facts(rec: dict[str, Any], verified_rec: dict[str, Any] | None = None) -> s
     random_stats = d.get("random") or {}
     solver = d.get("solver") or {}
     k = d.get("k")
-    objective = f"{d.get('win_type', '?')}" + (f" k={k}" if k not in (None, 0) and d.get("win_type") != "majority" else "")
+    piece_mode = bool(d.get("piece_mode"))
+    if piece_mode:
+        objective = "royal capture"
+        mode_capture = "pieces / capture by landing"
+    else:
+        objective = f"{d.get('win_type', '?')}" + (f" k={k}" if k not in (None, 0) and d.get("win_type") != "majority" else "")
+        mode_capture = f"{d.get('mode', '?')} / {d.get('capture') or 'none'}"
     facts = [
         ("Board", str(d.get("board", "?"))),
         ("Objective", objective + (" · misère" if d.get("misere") else "")),
-        ("Mode / capture", f"{d.get('mode', '?')} / {d.get('capture') or 'none'}"),
+        ("Mode / capture", mode_capture),
         ("Solver", _solver_text(solver)),
         ("Strong-play length", f"{float(d.get('strong_mean_length') or 0.0):.1f} moves"),
         ("Random-play draw rate", _pct(random_stats.get("draw_rate", 0.0))),
         ("Training", f"{training.get('rounds', '?')} rounds × {training.get('seeds', '?')} seeds"),
         ("Fidelity", f"{rec.get('fidelity', '?')}" + (f" · {rec.get('duration_s')}s" if rec.get("duration_s") is not None else "")),
     ]
+    if piece_mode:
+        facts.append(
+            (
+                "Pieces",
+                f"{len(d.get('piece_types') or [])} types · {d.get('initial_piece_count', 0)} starting pieces · "
+                f"move limit {d.get('max_turns', '?')}",
+            )
+        )
     if verified_rec is not None:
         v = verified_rec.get("verification") or {}
         facts.append(

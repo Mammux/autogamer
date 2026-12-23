@@ -220,6 +220,8 @@ def generate_play_page(
         raise KeyError(f"no evaluation found for ruleset {ruleset_hash_value}")
     if not rec.get("valid", False):
         raise ValueError(f"ruleset {ruleset_hash_value} has an invalid evaluation; cannot build a game")
+    if rec.get("ruleset", {}).get("mode") == "pieces":
+        raise ValueError("piece rulesets are not supported by the generic play page yet; use replay or report instead")
     html_text = render_play_page(rec, run_name=os.path.basename(os.path.normpath(run_dir)))
     if out_path is None:
         out_path = os.path.join(run_dir, f"play-{ruleset_hash_value}.html")
