@@ -179,8 +179,9 @@ def all_symmetries(rs: Ruleset) -> list[Ruleset]:
     rs = normalize(rs)
     # Piece rulesets carry an explicit initial layout and relative piece
     # directions; keep their orientation so the starting position is displayed
-    # as authored and legacy-style symmetry dedupe is not applied.
-    if rs.mode == "pieces":
+    # as authored and legacy-style symmetry dedupe is not applied.  Go boards
+    # are likewise kept in their authored orientation.
+    if rs.mode in ("pieces", "go"):
         return [rs]
     out: list[Ruleset] = []
     spec0 = effective_player_rules(rs, 0)

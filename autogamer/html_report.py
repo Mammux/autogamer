@@ -336,7 +336,11 @@ def _facts(rec: dict[str, Any], verified_rec: dict[str, Any] | None = None) -> s
     solver = d.get("solver") or {}
     k = d.get("k")
     piece_mode = bool(d.get("piece_mode"))
-    if piece_mode:
+    go_mode = bool(d.get("go_mode"))
+    if go_mode:
+        objective = f"area score (komi {float(d.get('komi') or 0.0):g})"
+        mode_capture = "go / capture by liberties"
+    elif piece_mode:
         objective = "royal capture"
         mode_capture = "pieces / capture by landing"
     else:
@@ -358,6 +362,14 @@ def _facts(rec: dict[str, Any], verified_rec: dict[str, Any] | None = None) -> s
                 "Pieces",
                 f"{len(d.get('piece_types') or [])} types · {d.get('initial_piece_count', 0)} starting pieces · "
                 f"move limit {d.get('max_turns', '?')}",
+            )
+        )
+    if go_mode:
+        facts.append(
+            (
+                "Go rules",
+                f"ko={d.get('ko_rule')} · suicide={'allowed' if d.get('allow_suicide') else 'forbidden'} · "
+                f"{d.get('passes_to_end', 2)} passes end · move limit {d.get('max_turns', '?')}",
             )
         )
     if verified_rec is not None:

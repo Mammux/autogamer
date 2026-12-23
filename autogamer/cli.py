@@ -17,6 +17,7 @@ from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import (
     evaluate_ruleset,
     full_config,
+    go_config,
     piece_config,
     proxy_config,
     verify_config,
@@ -79,7 +80,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_eval(args: argparse.Namespace) -> int:
     rs = _load_ruleset(args.ruleset)
-    if rs.pieces:
+    if rs.mode == "go":
+        cfg = go_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
+    elif rs.pieces:
         cfg = piece_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
     elif args.fidelity == "proxy":
         cfg = proxy_config()
@@ -126,10 +129,13 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     cfg.seed_base = args.seed
     records: list[dict[str, Any]] = []
     for name, rs in BUILTINS.items():
-        if rs.pieces and not getattr(args, "include_pieces", False):
+        if (rs.pieces or rs.mode == "go") and not getattr(args, "include_pieces", False):
             continue
         t0 = time.time()
-        if rs.pieces:
+        if rs.mode == "go":
+            pcfg = go_config(fidelity=cfg.fidelity, seed_base=args.seed)
+            rec = evaluate_ruleset(rs, pcfg, save_games=args.fidelity == "full")
+        elif rs.pieces:
             pcfg = piece_config(fidelity=cfg.fidelity, seed_base=args.seed)
             rec = evaluate_ruleset(rs, pcfg, save_games=args.fidelity == "full")
         else:
@@ -367,7 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--fidelity", choices=["full", "proxy"], default="proxy")
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--out", default=None, help="directory for the benchmark JSON")
-    sp.add_argument("--include-pieces", action="store_true", help="also benchmark 8x8 piece rulesets such as simple_chess")
+    sp.add_argument("--include-pieces", action="store_true", help="also benchmark special-rule rulesets (piece and Go builtins)")
     sp.set_defaults(func=_cmd_benchmark)
 
     sp = sub.add_parser("search", help="run a time-budgeted ruleset evolution search")

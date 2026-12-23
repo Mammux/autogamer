@@ -33,6 +33,8 @@ class _Abort(Exception):
 
 
 def solve(compiled: CompiledRules, max_states: int = 20000) -> SolveResult:
+    if getattr(compiled, "piece_mode", False) or getattr(compiled, "go_mode", False):
+        return SolveResult(False, None, 0, None, "exact solver not supported for this ruleset mode")
     st0 = initial_state(compiled)
     if st0.result != ONGOING:
         val = 0 if st0.result == DRAW else (1 if st0.result == st0.turn else -1)

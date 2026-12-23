@@ -29,11 +29,12 @@ MAX_CELLS = 64
 MAX_CLASSIC_SIZE = 6
 
 DIRECTIONS = ("h", "v", "d1", "d2")
-WIN_TYPES = ("line", "group", "majority", "royal")
+WIN_TYPES = ("line", "group", "majority", "royal", "area")
+KO_RULES = ("simple", "superko", "none")
 PLACEMENTS = ("any", "adjacent_own", "adjacent_stones", "gravity")
 MOVEMENTS = ("step", "king", "slide", "queen", "any")
 CAPTURES = ("replacement", "custodian", "flip")
-MODES = ("place", "move", "both", "place_then_move", "pieces")
+MODES = ("place", "move", "both", "place_then_move", "pieces", "go")
 INITIALS = ("none", "corners", "checker")
 PATTERN_CAPTURES = ("any", "empty", "capture")
 
@@ -102,6 +103,11 @@ class Ruleset:
     pieces: tuple[PieceDef, ...] = ()
     initial_pieces: tuple[tuple[int, int, str], ...] = ()
     repetition_limit: int | None = 3
+    # go-mode options (only serialized when mode == "go")
+    komi: float = 0.0
+    ko_rule: str = "simple"
+    allow_suicide: bool = False
+    passes_to_end: int = 2
 
     @property
     def n_cells(self) -> int:
@@ -275,6 +281,30 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
 def normalize(rs: Ruleset) -> Ruleset:
     """Canonicalize irrelevant fields and sort collections."""
     blocked = tuple(sorted(set(rs.blocked)))
+    if rs.mode == "go":
+        return replace(
+            rs,
+            blocked=blocked,
+            win_type="area",
+            k=0,
+            directions=(),
+            group_diagonal=False,
+            misere=False,
+            placement=None,
+            movement=None,
+            capture=None,
+            initial="none",
+            pie_rule=False,
+            p0_rules=None,
+            p1_rules=None,
+            pieces=(),
+            initial_pieces=(),
+            repetition_limit=None,
+            komi=float(rs.komi),
+            ko_rule=str(rs.ko_rule),
+            allow_suicide=bool(rs.allow_suicide),
+            passes_to_end=int(rs.passes_to_end),
+        )
     if rs.mode == "pieces" or rs.pieces:
         pieces = tuple(sorted((_normalize_piece(p) for p in rs.pieces), key=lambda p: p.id))
         initial_pieces = tuple(
@@ -370,6 +400,11 @@ def ruleset_to_dict(rs: Ruleset) -> dict[str, Any]:
     if rs.pieces:
         d["pieces"] = [piece_def_to_dict(p) for p in rs.pieces]
         d["initial_pieces"] = [[pl, cell, pid] for pl, cell, pid in rs.initial_pieces]
+    if rs.mode == "go":
+        d["komi"] = rs.komi
+        d["ko_rule"] = rs.ko_rule
+        d["allow_suicide"] = rs.allow_suicide
+        d["passes_to_end"] = rs.passes_to_end
     return d
 
 
@@ -395,6 +430,10 @@ def ruleset_from_dict(d: dict[str, Any]) -> Ruleset:
         "pieces",
         "initial_pieces",
         "repetition_limit",
+        "komi",
+        "ko_rule",
+        "allow_suicide",
+        "passes_to_end",
     }
     unknown = set(d) - known
     if unknown:
@@ -429,6 +468,10 @@ def ruleset_from_dict(d: dict[str, Any]) -> Ruleset:
         pieces=pieces,
         initial_pieces=initial_pieces,
         repetition_limit=repetition_limit,
+        komi=float(d.get("komi", 0.0)),
+        ko_rule=str(d.get("ko_rule", "simple")),
+        allow_suicide=bool(d.get("allow_suicide", False)),
+        passes_to_end=int(d.get("passes_to_end", 2)),
     )
     return normalize(rs)
 
@@ -452,6 +495,12 @@ def _objective_label(spec: PlayerRules) -> str:
 
 def summary(rs: Ruleset) -> str:
     rs = normalize(rs)
+    if rs.mode == "go":
+        return (
+            f"{rs.width}x{rs.height} area-score-Go komi={rs.komi:g} ko={rs.ko_rule} "
+            f"suicide={'allowed' if rs.allow_suicide else 'forbidden'} "
+            f"passes={rs.passes_to_end} max_turns={rs.max_turns}"
+        )
     if rs.mode == "pieces":
         ids = ",".join(p.id for p in rs.pieces)
         royals = sum(1 for p in rs.pieces if p.royal)

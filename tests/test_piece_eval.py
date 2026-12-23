@@ -82,7 +82,7 @@ def test_evaluate_simple_chess_and_report(tmp_path):
     assert "piece" in html_text.lower()
 
     # the generic JS play page rejects piece rulesets cleanly
-    with pytest.raises(ValueError, match="piece rulesets"):
+    with pytest.raises(ValueError, match="not supported"):
         generate_play_page(run_dir, ruleset_hash(rs))
 
 
@@ -119,8 +119,10 @@ def test_search_default_builtins_exclude_piece_rulesets():
     from autogamer.search.loop import SearchConfig
     from autogamer.search import loop
 
-    names = [name for name, rs in BUILTINS.items() if not rs.pieces]
+    names = [name for name, rs in BUILTINS.items() if not rs.pieces and rs.mode != "go"]
     assert "simple_chess" not in names
+    assert "mini_go_7x7" not in names
     assert SearchConfig(builtins=None).builtins is None
-    # default search seeding filters piece builtins via the same predicate
+    # default search seeding filters special-rule builtins via the same predicate
     assert "simple_chess" in BUILTINS and BUILTINS["simple_chess"].pieces
+    assert "mini_go_7x7" in BUILTINS and BUILTINS["mini_go_7x7"].mode == "go"

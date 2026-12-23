@@ -60,6 +60,8 @@ def format_game(compiled: CompiledRules, game: dict[str, Any], show_boards: bool
             desc = f"{player} places at {_coord(compiled, x)}"
         elif kind == "move":
             desc = f"{player} moves {_coord(compiled, x)} -> {_coord(compiled, y)}"
+        elif kind == "pass":
+            desc = f"{player} passes"
         else:
             desc = f"{player} swaps sides (pie rule)"
         st = step(compiled, st, int(a))

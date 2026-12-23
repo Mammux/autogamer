@@ -63,6 +63,8 @@ class State:
     # per-piece-type bitboards for piece rulesets (empty for classic games)
     pieces0: tuple[int, ...] = ()
     pieces1: tuple[int, ...] = ()
+    # consecutive passes (go mode only)
+    passes: int = 0
 
 
 class CompiledRules:
@@ -95,6 +97,12 @@ class CompiledRules:
         "feature_channels",
         "piece_leapers",
         "piece_rays",
+        "go_mode",
+        "ko_rule",
+        "komi",
+        "allow_suicide",
+        "passes_to_end",
+        "pass_action",
     )
 
     def __init__(self, rs: Ruleset):
@@ -122,9 +130,14 @@ class CompiledRules:
         self.initial = rs.initial
         self.max_turns = rs.max_turns
         self.piece_mode = rs.mode == "pieces"
+        self.go_mode = rs.mode == "go"
         self.piece_ids = tuple(p.id for p in rs.pieces)
         self.piece_royal = tuple(bool(p.royal) for p in rs.pieces)
         self.feature_channels = (2 * len(rs.pieces) + 3) if self.piece_mode else 5
+        self.ko_rule = rs.ko_rule
+        self.komi = rs.komi
+        self.allow_suicide = rs.allow_suicide
+        self.passes_to_end = rs.passes_to_end
         self.has_movement = self.piece_mode or any(
             spec.movement is not None for spec in self.specs
         )
@@ -169,6 +182,8 @@ class CompiledRules:
             tuple(ray_cells(c, w, h, list(_ORTHO_DIRS))) for c in range(n)
         )
         self.swap_action = n + n * n
+        # Go reuses the spare swap slot as its pass action.
+        self.pass_action = self.swap_action if self.go_mode else -1
         self.action_space = action_space_size(n)
 
         self.piece_leapers: tuple[Any, ...] = ()
@@ -254,6 +269,8 @@ def decode_action(compiled: CompiledRules, action: int) -> tuple[str, int, int]:
     if action < compiled.swap_action:
         q = action - n
         return "move", q // n, q % n
+    if getattr(compiled, "go_mode", False):
+        return "pass", -1, -1
     return "swap", -1, -1
 
 
@@ -422,7 +439,138 @@ def _piece_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
     return acts
 
 
+def _go_group_liberties(
+    compiled: CompiledRules, stones: int, start_cell: int, blocked: int, occupied: int
+) -> tuple[int, int]:
+    seen = 0
+    group = 0
+    liberties = 0
+    stack = [start_cell]
+    while stack:
+        cell = stack.pop()
+        bit = 1 << cell
+        if seen & bit:
+            continue
+        seen |= bit
+        group |= bit
+        for nb in compiled.ortho_nbrs[cell]:
+            nbit = 1 << nb
+            if occupied & nbit:
+                if (stones & nbit) and not (seen & nbit):
+                    stack.append(nb)
+            elif not (blocked & nbit):
+                liberties |= nbit
+    return group, liberties
+
+
+def _go_place_result(
+    compiled: CompiledRules, state: State, cell: int, check_legal: bool
+) -> tuple[int, int] | None:
+    n = compiled.n
+    if cell < 0 or cell >= n:
+        return None
+    bit = 1 << cell
+    blocked = compiled.blocked_mask
+    if (blocked | state.p0 | state.p1) & bit:
+        return None
+    mover = state.turn
+    if mover == 0:
+        own, opp = state.p0 | bit, state.p1
+    else:
+        own, opp = state.p1 | bit, state.p0
+    captured = 0
+    occupied = own | opp
+    for nb in compiled.ortho_nbrs[cell]:
+        nbit = 1 << nb
+        if (opp & nbit) and not (captured & nbit):
+            group, libs = _go_group_liberties(compiled, opp, nb, blocked, occupied)
+            if libs == 0:
+                opp &= ~group
+                captured |= group
+    occupied = own | opp
+    group, libs = _go_group_liberties(compiled, own, cell, blocked, occupied)
+    if libs == 0:
+        if not compiled.allow_suicide:
+            return None
+        own &= ~group
+    if mover == 0:
+        new_p0, new_p1 = own, opp
+    else:
+        new_p0, new_p1 = opp, own
+    if check_legal:
+        next_turn = 1 - mover
+        new_key = position_key(compiled, new_p0, new_p1, next_turn)
+        if compiled.ko_rule == "simple":
+            if len(state.history) >= 2 and new_key == state.history[-2]:
+                return None
+        elif compiled.ko_rule == "superko":
+            if new_key in state.history:
+                return None
+    return new_p0, new_p1
+
+
+def _go_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
+    if state.result != ONGOING:
+        return []
+    occupied = compiled.blocked_mask | state.p0 | state.p1
+    acts: list[int] = []
+    for cell in range(compiled.n):
+        if occupied & (1 << cell):
+            continue
+        if _go_place_result(compiled, state, cell, True) is not None:
+            acts.append(cell)
+    acts.append(compiled.pass_action)
+    return acts
+
+
+def _go_area_scores(compiled: CompiledRules, p0: int, p1: int) -> tuple[int, int]:
+    empty = compiled.unblocked_mask & ~(p0 | p1)
+    score0 = p0.bit_count()
+    score1 = p1.bit_count()
+    remaining = empty
+    while remaining:
+        lsb = remaining & -remaining
+        start = lsb.bit_length() - 1
+        stack = [start]
+        region = 0
+        touches0 = False
+        touches1 = False
+        while stack:
+            cell = stack.pop()
+            bit = 1 << cell
+            if not (remaining & bit):
+                continue
+            remaining &= ~bit
+            region |= bit
+            for nb in compiled.ortho_nbrs[cell]:
+                nbit = 1 << nb
+                if p0 & nbit:
+                    touches0 = True
+                elif p1 & nbit:
+                    touches1 = True
+                elif remaining & nbit:
+                    stack.append(nb)
+        size = region.bit_count()
+        if touches0 and not touches1:
+            score0 += size
+        elif touches1 and not touches0:
+            score1 += size
+    return score0, score1
+
+
+def _go_area_result(compiled: CompiledRules, p0: int, p1: int) -> int:
+    s0, s1 = _go_area_scores(compiled, p0, p1)
+    score1 = s1 + compiled.komi
+    if s0 > score1:
+        return 0
+    if score1 > s0:
+        return 1
+    return DRAW
+
+
 def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
+    if compiled.go_mode:
+        return _go_legal_actions(compiled, state)
     if compiled.piece_mode:
         return _piece_legal_actions(compiled, state)
     spec = compiled.specs[state.turn]
@@ -613,6 +761,32 @@ def _make_result(
 def step(compiled: CompiledRules, state: State, action: int) -> State:
     if state.result != ONGOING:
         raise ValueError("cannot step a finished game")
+    if compiled.go_mode:
+        next_turn = 1 - state.turn
+        ply_new = state.ply + 1
+        if action == compiled.pass_action:
+            p0, p1 = state.p0, state.p1
+            passes_new = state.passes + 1
+            key = position_key(compiled, p0, p1, next_turn)
+            history_new = state.history + (key,)
+            if passes_new >= compiled.passes_to_end or ply_new >= compiled.max_turns:
+                result = _go_area_result(compiled, p0, p1)
+            else:
+                result = ONGOING
+            return State(
+                p0, p1, next_turn, ply_new, history_new, result, passes=passes_new
+            )
+        res = _go_place_result(compiled, state, action, False)
+        if res is None:
+            raise ValueError("illegal Go placement")
+        p0, p1 = res
+        key = position_key(compiled, p0, p1, next_turn)
+        history_new = state.history + (key,)
+        if ply_new >= compiled.max_turns:
+            result = _go_area_result(compiled, p0, p1)
+        else:
+            result = ONGOING
+        return State(p0, p1, next_turn, ply_new, history_new, result, passes=0)
     if compiled.piece_mode:
         p0, p1, mover, _dest, captured_royal, pieces0, pieces1 = _apply_piece_move(
             compiled, state, action
@@ -652,6 +826,9 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
 
 
 def initial_state(compiled: CompiledRules) -> State:
+    if compiled.go_mode:
+        key0 = position_key(compiled, 0, 0, 0)
+        return State(0, 0, 0, 0, (key0,), ONGOING, passes=0)
     if compiled.piece_mode:
         idx = {pid: i for i, pid in enumerate(compiled.piece_ids)}
         pieces0 = [0] * len(compiled.piece_ids)

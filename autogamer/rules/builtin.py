@@ -61,6 +61,23 @@ def _simple_chess() -> Ruleset:
         )
     )
 
+
+def _mini_go_7x7() -> Ruleset:
+    """7x7 mini-Go: area scoring, komi 0.5, simple ko, suicide forbidden, two passes end."""
+    return normalize(
+        Ruleset(
+            width=7,
+            height=7,
+            mode="go",
+            komi=0.5,
+            ko_rule="simple",
+            allow_suicide=False,
+            passes_to_end=2,
+            max_turns=240,
+            repetition_limit=None,
+        )
+    )
+
 BUILTINS: dict[str, Ruleset] = {
     "tic_tac_toe": normalize(
         Ruleset(width=3, height=3, win_type="line", k=3, directions=DIRECTIONS, mode="place", max_turns=18)
@@ -162,6 +179,7 @@ BUILTINS: dict[str, Ruleset] = {
         PlayerRules(k=4, directions=("v",), placement="any"),
     ),
     "simple_chess": _simple_chess(),
+    "mini_go_7x7": _mini_go_7x7(),
 }
 
 

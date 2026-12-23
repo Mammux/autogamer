@@ -26,6 +26,7 @@ python3 -m venv .venv
 .venv/bin/autogamer list-builtins
 .venv/bin/autogamer eval tic_tac_toe --out runs/my-eval
 .venv/bin/autogamer eval simple_chess --out runs/eval-simple-chess
+.venv/bin/autogamer eval mini_go_7x7 --out runs/eval-mini-go
 .venv/bin/autogamer search --budget 5m --out runs/demo
 .venv/bin/autogamer show runs/demo --top 10
 .venv/bin/autogamer report runs/demo --open
@@ -88,7 +89,8 @@ structural checks and random-playout filters before any training happens.
 | `p0_rules`, `p1_rules` | optional per-player `PlayerRules` | asymmetric objective/capabilities (stored when the two players differ) |
 | `pieces` | optional tuple of `PieceDef` | piece definitions for `mode=pieces` (movement patterns + `royal` flag) |
 | `initial_pieces` | optional `(player, cell, piece_id)` tuples | explicit starting layout in piece mode |
-| `repetition_limit` | int or `None` (default 3) | threefold-style repetition draw limit; piece rulesets require `None` |
+| `repetition_limit` | int or `None` (default 3) | threefold-style repetition draw limit; piece and Go rulesets require `None` |
+| `komi`, `ko_rule`, `allow_suicide`, `passes_to_end` | Go-mode options | area-scoring komi (added to O), `simple`/`superko`/`none` ko, suicide policy, consecutive passes that end the game |
 
 By default both players share the same rules. A ruleset can give X and O separate `PlayerRules`
 (`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`);
@@ -128,12 +130,36 @@ and uses `2P + 3` input channels (per-type own/opponent planes plus blocked, emp
 `eval simple_chess` picks this profile automatically. Piece rulesets are excluded from default
 search seeds and from the default benchmark (use `benchmark --include-pieces` to include them);
 the JS play page rejects piece rulesets with a clear message (use `replay`/reports instead).
+Go-mode rulesets follow the same integration pattern (`go_config`, solver skipped, report/replay
+support, search/benchmark exclusion, play-page rejection).
+
+### Go-mode rulesets and `mini_go_7x7`
+
+A ruleset with `mode="go"` is a two-colour placement game with Go mechanics, using the existing
+single-stone bitboards and action space:
+
+- Stones are placed on empty unblocked points (classic placement ids); captures remove every
+  connected opponent group with zero liberties after a placement. Own-group suicide is illegal
+  unless `allow_suicide=True` (then the own group is removed).
+- `ko_rule` is `simple` (cannot immediately recreate the previous position), `superko`
+  (positional superko: no repeated board+turn position in history) or `none`.
+- The spare action id is reused as a **pass** action; `passes_to_end` consecutive passes end the
+  game and resolve by **Chinese-style area scoring** (stones + empty regions bordered by only one
+  colour), with `komi` added to O's score. Reaching `max_turns` also resolves by area score.
+  There is no repetition or other draw rule; equal scores (integer komi) are draws.
+- `mini_go_7x7` is the built-in 7×7 variant: area scoring, komi 0.5, simple ko, suicide forbidden,
+  two passes end, safety move limit 240. `eval mini_go_7x7` uses the reduced `go_config` profile
+  (the same shape as piece rulesets, ~1 minute on the dev laptop), skips the exact solver, and
+  reports `go_mode`/komi/ko descriptors. The classic 5-channel feature layout is unchanged; the
+  network's spare swap logit scores the pass action. Piece and Go rulesets are rejected by the
+  generic JS play page (use `replay`/reports instead).
 
 Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_tic_tac_toe`,
 `three_in_row_4x4`, `four_in_row_5x5`, `five_in_row_6x6`, `custodian_4x4`, `flip_4x4`,
 `place_or_move_4x4`, `race_5x5`, `checker_war_4x4`, `unequal_lines_5x5` (X needs 4, O needs 5),
-`directional_lines_5x5` (X needs horizontal, O vertical), and `simple_chess` (fixed piece-mode
-variant, not a search seed).
+`directional_lines_5x5` (X needs horizontal, O vertical), `simple_chess` (fixed piece-mode
+variant), and `mini_go_7x7` (fixed Go-mode variant) — the last two are excluded from search seeds
+and from the default benchmark (`benchmark --include-pieces` includes special-rule builtins).
 
 ## Learner
 
@@ -289,10 +315,12 @@ autogamer replay <run_dir> <hash> [--index 0] [--moves-only]
 The suite covers ruleset canonicalization/mutation (including asymmetric rules, labelled setups and
 gravity orientation), engine rules (known tic-tac-toe counts, asymmetric goals/capture/movement/
 misère, pie rule, repetition, piece movement/captures, capturable royals, no-moves loss and
-move-limit draws on 8×8 `simple_chess`), the learner improving on tic-tac-toe and running on piece
-rulesets, solver/ratings/metrics, parallel workers, shared cache reuse, verification/ranking
-reporting, HTML report generation, generic play-page generation (and piece-ruleset rejection), and
-tiny end-to-end search/evaluation with resume, `show`, and `replay`. The embedded JavaScript engine
+move-limit draws on 8×8 `simple_chess`, Go liberty captures, suicide, simple/superko ko, passes,
+area scoring/komi and move-limit scoring on 7×7 `mini_go_7x7`), the learner improving on
+tic-tac-toe and running on piece/Go rulesets, solver/ratings/metrics, parallel workers, shared
+cache reuse, verification/ranking reporting, HTML report generation, generic play-page generation
+(and special-ruleset rejection), and tiny end-to-end search/evaluation with resume, `show`, and
+`replay`. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
 transitions) and the page UI was exercised with a DOM stub.
 
@@ -305,6 +333,10 @@ transitions) and the page UI was exercised with a DOM stub.
 - Piece rulesets currently support capturable royals only (no check/checkmate legality, no
   castling, en passant, promotion or move-count draw rules beyond `max_turns`), and piece
   layouts/definitions are not yet mutated by search.
+- Go mode supports area scoring with simple/superko/no ko, optional suicide, pass + consecutive
+  pass ending and a move-limit score fallback; it does not model dead-stone removal, Japanese
+  territory scoring/seki, handicap placement, or 9×9/19×19 search, and Go pass timing is not yet
+  conditioned on board state beyond the shared network features.
 - Search parallelises across candidate evaluations on one machine; there is no distributed search.
 - The generic play page uses a small heuristic bot and does not support piece rulesets; playing
   against the actual trained checkpoint would need a local inference server or an exported model.

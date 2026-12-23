@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -17,6 +18,7 @@ from .schema import (
     CAPTURES,
     DIRECTIONS,
     INITIALS,
+    KO_RULES,
     MAX_CELLS,
     MAX_SIZE,
     MIN_SIZE,
@@ -80,6 +82,19 @@ def structural_errors(rs: Ruleset) -> list[str]:
     if rs.initial not in INITIALS:
         errs.append(f"unknown initial {rs.initial!r}")
     if errs:
+        return errs
+
+    if rs.mode == "go":
+        if rs.ko_rule not in KO_RULES:
+            errs.append(f"unknown ko_rule {rs.ko_rule!r}")
+        if not math.isfinite(rs.komi):
+            errs.append("komi must be finite")
+        if not (1 <= rs.passes_to_end <= 10):
+            errs.append("passes_to_end must be between 1 and 10")
+        if not (n <= rs.max_turns <= 8 * n):
+            errs.append(f"max_turns {rs.max_turns} should be between {n} and {8 * n}")
+        if rs.pieces or rs.initial_pieces:
+            errs.append("go rulesets cannot use pieces/initial_pieces")
         return errs
 
     if rs.mode == "pieces" or rs.pieces:
@@ -171,8 +186,8 @@ def structural_errors(rs: Ruleset) -> list[str]:
             errs.append(f"{label}: unknown direction in {spec.directions!r}")
     if errs:
         return errs
-    if spec0.win_type == "royal" or spec1.win_type == "royal":
-        errs.append("win_type=royal requires a piece ruleset")
+    if spec0.win_type in ("royal", "area") or spec1.win_type in ("royal", "area"):
+        errs.append("win_type=royal/area requires a piece or go ruleset")
     if spec0.win_type != spec1.win_type:
         errs.append("both players must share the same win_type (k, directions and misere may differ)")
     if spec0.win_type == "majority" and spec0.misere != spec1.misere:
@@ -328,7 +343,8 @@ def validate_ruleset(
     stats = playout_stats(rs, playouts=playouts, seed=seed)
     if stats["mean_length"] < 2.0:
         return False, ["games end almost immediately"], stats
-    if not getattr(compiled, "piece_mode", False):
+    special_mode = getattr(compiled, "piece_mode", False) or getattr(compiled, "mode", "") == "go"
+    if not special_mode:
         if stats["hit_limit_rate"] >= 0.8:
             return False, ["most random playouts run to the limit without finishing"], stats
         if stats["draw_rate"] >= 1.0 and stats["mean_length"] >= 0.7 * compiled.max_turns:
