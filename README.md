@@ -28,11 +28,14 @@ python3 -m venv .venv
 .venv/bin/autogamer search --budget 5m --out runs/demo
 .venv/bin/autogamer show runs/demo --top 10
 .venv/bin/autogamer report runs/demo --open
+.venv/bin/autogamer verify runs/demo --top 3
+.venv/bin/autogamer play runs/demo <ruleset-hash> --open
 .venv/bin/autogamer replay runs/demo <ruleset-hash>
 ```
 
 `autogamer eval` accepts a builtin name or a path to a ruleset JSON file. `search` is resumable:
-running it again with the same `--out` reuses cached evaluations and adds the new budget.
+running it again with the same `--out` reuses cached evaluations and adds the new budget. Search
+uses parallel workers and a shared per-user evaluation cache by default; both are configurable.
 
 ### Play the discovered ruleset
 
@@ -50,6 +53,15 @@ It implements the same placement, orthogonal sandwich-flip and win rules as the 
 "Practice bot" (a small built-in heuristic, not the trained model) or "Two players", hover an
 empty square to preview which stones would flip, and use Undo/New game as needed. The board
 fills at 30 placements, so a full board without five in a row is a draw.
+
+### Play any evaluated ruleset
+
+`autogamer play <run_dir> <hash>` generates a standalone HTML page for any valid result in a run,
+using the same design and a generic JavaScript implementation of the full ruleset grammar. It
+supports placement, movement (click a stone, then a highlighted destination), replacement /
+custodian / flip capture, line/group/majority and misère objectives, pie-rule swaps, blocked cells,
+starting stones and per-player asymmetric rules. The page includes generated "How to play" bullets,
+move log, undo, scoreboard and two-player or heuristic-bot modes.
 
 ## Ruleset grammar
 
@@ -72,16 +84,26 @@ structural checks and random-playout filters before any training happens.
 | `initial` | `none`, `corners`, `checker` | optional starting stones |
 | `pie_rule` | bool | second player may swap sides after the first placement |
 | `max_turns` | between N and 4N plies | hard ply bound |
+| `p0_rules`, `p1_rules` | optional per-player `PlayerRules` | asymmetric objective/capabilities (stored when the two players differ) |
 
-Termination: an immediate win condition, a full board, threefold repetition (draw), `max_turns`
-(draw), or no legal move (that player loses, unless a pure-placement board filled up, which is a
-draw). Action ids are global per board size: `0..N-1` place, `N..N+N*N-1` move `src -> dst`, and
-`N+N*N` pie-rule swap. Rulesets are canonicalized under all eight board symmetries so duplicates
-collapse to one hash.
+By default both players share the same rules. A ruleset can give X and O separate `PlayerRules`
+(`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`);
+both players must share the objective family (`win_type`), while line length, directions, misère,
+capture and placement/movement abilities may differ. Symmetric rulesets omit the nested fields and
+keep their original serialized form.
+
+Termination: an immediate win condition (for the mover's own objective and misère setting), a full
+board, threefold repetition (draw), `max_turns` (draw), or no legal move (that player loses, unless
+a pure-placement board filled up, which is a draw). Action ids are global per board size: `0..N-1`
+place, `N..N+N*N-1` move `src -> dst`, and `N+N*N` pie-rule swap. Rulesets are canonicalized under
+the board symmetries that preserve player identity, the labelled starting setup and the gravity
+direction, so equivalent descriptions collapse to one hash. Asymmetric rulesets are not swapped
+between X and O because X always moves first.
 
 Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_tic_tac_toe`,
 `three_in_row_4x4`, `four_in_row_5x5`, `five_in_row_6x6`, `custodian_4x4`, `flip_4x4`,
-`place_or_move_4x4`, `race_5x5`, `checker_war_4x4`.
+`place_or_move_4x4`, `race_5x5`, `checker_war_4x4`, `unequal_lines_5x5` (X needs 4, O needs 5),
+`directional_lines_5x5` (X needs horizontal, O vertical).
 
 ## Learner
 
@@ -96,6 +118,9 @@ place / move / swap action scores. No search is used.
   An auxiliary value head is trained on the eventual outcome and used only for the tension metric.
 - Evaluation play is greedy argmax with randomized openings (0-2 plies) and alternating seats, so
   deterministic policies still produce varied games.
+- Board features are own stones, opponent stones, blocked cells, empty cells and a constant seat
+  plane (whether the player to move is X or O), so asymmetric rulesets are learnable by the same
+  network architecture.
 
 ## Criteria
 
@@ -148,28 +173,57 @@ command exists so the criteria can be recalibrated if the learner changes.
 - **Proxy** evaluation (default 8 rounds, 1 seed, 14–20 arena games, 5k solver cap, ~1–3 s) screens
   fresh mutations; **full** evaluation (16 rounds, 2 seeds, 28–40 arena games, 20k solver cap,
   ~8–20 s) runs for seed builtins and promoted candidates.
-- Parents are sampled from a quality-diversity archive (one incumbent per coarse descriptor bin:
-  board-size bucket, objective, mode, capture, initial, misère, pie; softmax over score with
-  temperature 0.12), with occasional random restarts.
+- **Parallel workers**: `--workers N` (CLI default: up to 4 CPU cores) evaluates proxy and full
+  candidates concurrently in a process pool; the main process owns the archive, run store and cache.
+  With `--workers 1` jobs run inline.
+- **Shared cache**: enabled by default for the CLI at
+  `~/.cache/autogamer/evaluations.sqlite` (override with `--cache PATH` or
+  `AUTOGAMER_CACHE_DIR`; disable with `--no-cache`). Entries are keyed by evaluation-config
+  fingerprint + ruleset hash + fidelity, so identical configurations are reused across runs,
+  resumes and repeated `verify` calls. Cached full/verified evaluations also restore their saved
+  model files; runtime errors are not cached.
+- **Diverse archive**: one incumbent per descriptor bin combining structural family (board-size
+  bucket, objective, mode, capture, initial, misère, pie, symmetric/asymmetric) with behavioural
+  buckets (strong-play length short/medium/long, draw rate low/mid/high). All bin incumbents are
+  eligible as parents, not only the global top list.
+- **Parent selection**: with probability `exploration_prob` (0.3) pick a bin incumbent weighted by
+  novelty (`1/sqrt(1 + existing evaluations in that bin)`); otherwise softmax over score with
+  temperature 0.12. Random restarts remain possible (`restart_prob` 0.12).
 - Mutations change 1–3 fields (board size, k, directions, objective, placement, movement, capture,
-  mode, initial, pie, blockers, max turns, group adjacency) and are canonicalized and deduplicated.
+  mode, initial, pie, blockers, max turns, group adjacency, or one player's objective/capabilities)
+  and are canonicalized and deduplicated.
 - A batch of proxy candidates is promoted when the best reaches `promote_threshold` (0.5) or after
   five candidates since the last full evaluation; time remaining is checked against measured full
   evaluation time before promoting.
 - Full evaluations save up to four strong-play sample games and the final model of each seed.
 
+### Finalist verification
+
+`autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH]` re-evaluates the run's top full
+results with a deeper, larger-model pass (`verify_config`): 24 rounds, 3 seeds, 32–56 arena games,
+a 50k solver-state cap and a 48-channel / 48-embedding network instead of 32. Verified records are
+stored with fidelity `verified` and annotated with the original full score/rank, new verified
+score/rank and delta; run metadata stores whether the tested ordering and top result hold. `show`
+marks verified rows with `✓` and prints a comparison table plus ranking summary; `report` adds
+`✓ Verified` chips, deeper-check facts and a ranking-holds panel. Verification uses the same
+parallel worker and shared-cache machinery as search.
+
 ### Run artifacts
 
 ```
 runs/<name>/
-  state.sqlite            rulesets, evaluations (cached by hash+fidelity), lineage, meta
-  models/<hash>_s<seed>.pt final models with model_config + ruleset
+  state.sqlite                 rulesets, evaluations (proxy/full/verified), lineage, meta
+  models/<hash>_s<seed>.pt     final models of full evaluations
+  models/verified/<hash>_s*.pt final models of verification runs
+  report.html, play-<hash>.html generated pages (when requested)
 ```
 
-`show` reads the SQLite archive; `replay` steps through saved sample games with board diagrams;
-`report` writes a self-contained HTML leaderboard (default `<run_dir>/report.html`) with the top 10
-full evaluations, a criteria guide explaining each score, per-criterion bars, expandable details,
-learning-curve charts and lineage. Reports from `eval`/`benchmark` are plain JSON.
+`show` reads the SQLite archive (including verified finalists and ranking comparison); `replay`
+steps through saved sample games with board diagrams; `report` writes a self-contained HTML
+leaderboard (default `<run_dir>/report.html`) with the top 10 full evaluations, a criteria guide
+explaining each score, per-criterion bars, expandable details, learning-curve charts, lineage and
+verification info; `play` writes a standalone playable page for any evaluated ruleset. Reports from
+`eval`/`benchmark` are plain JSON.
 
 ## CLI
 
@@ -181,8 +235,12 @@ autogamer eval <ruleset> [--fidelity full|proxy] [--rounds R] [--seeds S] [--gam
 autogamer benchmark [--fidelity full|proxy] [--out DIR]
 autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--promote-threshold X] [--max-candidates N] [--builtins a,b]
-autogamer show <run_dir> [--top 20] [--fidelity full|proxy|any] [--hash HASH] [--all]
+                [--workers N] [--cache PATH] [--no-cache]
+autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH] [--no-cache]
+                [--rounds R] [--seeds S] [--games G] [--seed 0]
+autogamer show <run_dir> [--top 20] [--fidelity full|proxy|verified|any] [--hash HASH] [--all]
 autogamer report <run_dir> [--out FILE] [--top 10] [--open]
+autogamer play <run_dir> <hash> [--out FILE] [--open]
 autogamer replay <run_dir> <hash> [--index 0] [--moves-only]
 ```
 
@@ -192,17 +250,22 @@ autogamer replay <run_dir> <hash> [--index 0] [--moves-only]
 .venv/bin/pytest
 ```
 
-The suite covers ruleset canonicalization/mutation, engine rules (including the known 255,168
-tic-tac-toe games and 5,478 states), the learner improving on tic-tac-toe, solver/ratings/metrics,
-and a tiny end-to-end search with resume, `show`, and `replay`.
+The suite covers ruleset canonicalization/mutation (including asymmetric rules, labelled setups and
+gravity orientation), engine rules (known tic-tac-toe counts, asymmetric goals/capture/movement/
+misère, pie rule, repetition), the learner improving on tic-tac-toe, solver/ratings/metrics,
+parallel workers, shared cache reuse, verification/ranking reporting, HTML report generation,
+generic play-page generation, and tiny end-to-end search with resume, `show`, and `replay`. The
+embedded JavaScript engine was also cross-checked against the Python engine on random games across
+26 rulesets (4,193 state transitions) and the page UI was exercised with a DOM stub.
 
 ## Current limits / next steps
 
-- Evaluations are relative to one fixed learner and capacity; a deeper game can look shallow if the
-  learner cannot exploit it yet. Finalists could be re-checked at a second capacity or with the
-  optional bootstrapped learner.
-- No chance elements, asymmetric goals, or arbitrary graph boards yet (the grammar is modular so
-  these fit as new fields/modules).
-- Search runs in one process; parallel workers over candidates are not implemented yet.
+- Evaluations are relative to the learner; finalists can be checked with `verify` at a larger
+  model capacity, but a game that is deep beyond both capacities can still look shallow.
+- No chance elements or arbitrary graph/hex boards yet (the grammar is modular so these fit as new
+  fields/modules).
+- Search parallelises across candidate evaluations on one machine; there is no distributed search.
+- The generic play page uses a small heuristic bot; playing against the actual trained checkpoint
+  would need a local inference server or an exported model.
 - AlphaZero-style lookahead search is deliberately deferred; the arena/agent interfaces are kept
   separate from the learner so a search agent can be added later.

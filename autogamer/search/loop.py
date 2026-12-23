@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from autogamer.eval.evaluate import EvalConfig, evaluate_ruleset
+from autogamer.eval.evaluate import EvalConfig
 from autogamer.eval.evaluate import full_config as make_full_config
 from autogamer.eval.evaluate import proxy_config as make_proxy_config
 from autogamer.rules import (
