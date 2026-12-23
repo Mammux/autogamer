@@ -33,6 +33,23 @@ python3 -m venv .venv
 `autogamer eval` accepts a builtin name or a path to a ruleset JSON file. `search` is resumable:
 running it again with the same `--out` reuses cached evaluations and adds the new budget.
 
+### Play the discovered ruleset
+
+`web/index.html` is a standalone page for the ruleset that scored best in a local 5-minute search:
+
+> `6x5 5-in-row[d1/d2/h/v] mode=place place=any capture=flip max_turns=50`
+
+Open it directly in a browser:
+
+```bash
+open web/index.html
+```
+
+It implements the same placement, orthogonal sandwich-flip and win rules as the engine. Pick
+"Practice bot" (a small built-in heuristic, not the trained model) or "Two players", hover an
+empty square to preview which stones would flip, and use Undo/New game as needed. The board
+fills at 30 placements, so a full board without five in a row is a draw.
+
 ## Ruleset grammar
 
 A ruleset is a JSON-serializable record. Malformed or degenerate rulesets are rejected by cheap
