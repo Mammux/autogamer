@@ -1,0 +1,131 @@
+import os
+
+import torch
+
+from autogamer.cli import main
+from autogamer.eval.evaluate import EvalConfig
+from autogamer.search import Archive, RunStore, SearchConfig, parse_budget, run_search
+from autogamer.search.archive import descriptor
+
+
+def _tiny(fidelity):
+    return EvalConfig(
+        fidelity=fidelity,
+        rounds=2,
+        seeds=1,
+        games_anchor=4,
+        games_ladder=4,
+        games_gap=4,
+        games_strong=4,
+        use_solver=False,
+        playouts=4,
+        train_overrides={"games_per_round": 16, "updates_per_round": 2},
+    )
+
+
+def _tiny_search(**kw):
+    base = dict(
+        budget_seconds=60.0,
+        seed=1,
+        builtins=["tic_tac_toe"],
+        seed_full_top=1,
+        max_candidates=4,
+        promote_threshold=0.0,
+        promote_batch=1,
+        min_full_seconds=0.0,
+        initial_full_estimate=0.2,
+        proxy_config=_tiny("proxy"),
+        full_config=_tiny("full"),
+    )
+    base.update(kw)
+    return SearchConfig(**base)
+
+
+def test_parse_budget():
+    assert parse_budget("90s") == 90
+    assert parse_budget("2m") == 120
+    assert parse_budget("1.5h") == 5400
+    assert parse_budget(30) == 30
+
+
+def test_descriptor_bins():
+    rec1 = {"ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place"}}
+    rec2 = {"ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place"}}
+    assert descriptor(rec1) == descriptor(rec2)
+    rec3 = {"ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place", "capture": "flip"}}
+    assert descriptor(rec1) != descriptor(rec3)
+
+
+def test_archive_keeps_best_per_bin():
+    arch = Archive()
+    base = {"valid": True, "ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place"}}
+    a = dict(base, score=0.4, ruleset_hash="a")
+    b = dict(base, score=0.6, ruleset_hash="b")
+    c = dict(base, score=0.5, ruleset_hash="c")
+    assert arch.add(a)
+    assert arch.add(b)
+    assert not arch.add(c)
+    assert [r["ruleset_hash"] for r in arch.entries()] == ["b"]
+
+
+def test_search_creates_archive_lineage_and_resumes(tmp_path):
+    run_dir = str(tmp_path / "run")
+    res = run_search(run_dir, _tiny_search())
+    assert res["total_proxy"] >= 3  # seed + mutated candidates
+    assert res["total_full"] >= 2
+    assert res["archive_bins"] >= 1
+    store = RunStore(run_dir)
+    full = store.records(fidelity="full", valid_only=True)
+    assert len(full) >= 2
+    # at least one mutated candidate has lineage pointing to an evaluated parent
+    lineages = [store.lineage(r["ruleset_hash"]) for r in full]
+    assert any(lin and lin["parent_hash"] for lin in lineages)
+    assert any(
+        lin and lin["mutation"].get("type") == "mutate" and lin["mutation"].get("changed")
+        for lin in lineages
+    )
+    # lineage parent is a known evaluated hash
+    known = store.known_hashes()
+    for lin in lineages:
+        if lin and lin["parent_hash"]:
+            assert lin["parent_hash"] in known
+    # record_for prefers the full record when both fidelities exist for a hash
+    for r in full:
+        best = store.record_for(r["ruleset_hash"])
+        assert best is not None and best.get("fidelity") == "full"
+    # resume: cached seed is not re-evaluated and one more candidate is added
+    before_proxy = store.count("proxy")
+    before_full = store.count("full")
+    store.close()
+    res2 = run_search(run_dir, _tiny_search(max_candidates=1, budget_seconds=60))
+    assert res2["new_evaluations"]["proxy"] == 1
+    store2 = RunStore(run_dir)
+    # seed proxy and full were cached
+    assert store2.count("proxy") == before_proxy + 1
+    assert store2.count("full") >= before_full
+    store2.close()
+
+
+def test_cli_show_and_replay(tmp_path, capsys):
+    run_dir = str(tmp_path / "run")
+    run_search(run_dir, _tiny_search(max_candidates=1))
+    store = RunStore(run_dir)
+    top = store.top(1, fidelity="full")
+    assert top
+    h = top[0]["ruleset_hash"]
+    store.close()
+
+    rc = main(["show", run_dir, "--top", "3"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "score" in out and h in out
+
+    rc = main(["show", run_dir, "--hash", h])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "criteria:" in out
+
+    rc = main(["replay", run_dir, h])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert ("sample game" in out) or ("no saved sample games" in out)

@@ -1,0 +1,313 @@
+import numpy as np
+
+from autogamer.engine import (
+    action_space_size,
+    compile_rules,
+    decode_action,
+    initial_state,
+    legal_actions,
+    step,
+)
+from autogamer.engine.game import DRAW, ONGOING
+from autogamer.rules import BUILTINS, Ruleset, normalize
+from autogamer.rules.validate import validate_ruleset
+
+
+def play_sequence(rs, actions):
+    c = compile_rules(rs)
+    st = initial_state(c)
+    for a in actions:
+        assert a in legal_actions(c, st), f"illegal action {a} in {decode_action(c, a)}"
+        st = step(c, st, a)
+    return c, st
+
+
+def test_tic_tac_toe_game_tree_counts():
+    c = compile_rules(BUILTINS["tic_tac_toe"])
+    st0 = initial_state(c)
+    terminal = 0
+    states = set()
+    stack = [st0]
+    while stack:
+        st = stack.pop()
+        key = (st.p0, st.p1, st.turn)
+        if key in states:
+            continue
+        states.add(key)
+        if st.result != ONGOING:
+            continue
+        for a in legal_actions(c, st):
+            stack.append(step(c, st, a))
+    assert len(states) == 5478
+    # count terminal game histories: path enumeration
+
+    def rec(st):
+        nonlocal terminal
+        if st.result != ONGOING:
+            terminal += 1
+            return
+        for a in legal_actions(c, st):
+            rec(step(c, st, a))
+
+    rec(st0)
+    assert terminal == 255168
+
+
+def test_row_win_and_draw():
+    rs = BUILTINS["tic_tac_toe"]
+    c, st = play_sequence(rs, [0, 3, 1, 4, 2])  # X: 0,1,2
+    assert st.result == 0
+    assert legal_actions(c, st) == []
+
+
+def test_misere_line_loses():
+    rs = BUILTINS["misere_tic_tac_toe"]
+    c, st = play_sequence(rs, [0, 3, 1, 4, 2])
+    assert st.result == 1
+
+
+def test_gravity_places_lowest_empty():
+    rs = normalize(
+        Ruleset(
+            width=3,
+            height=3,
+            k=3,
+            mode="place",
+            placement="gravity",
+            max_turns=18,
+        )
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    # bottom row cells are 6, 7, 8
+    assert legal_actions(c, st) == [6, 7, 8]
+    st = step(c, st, 8)  # P0 drops into column 2 bottom (cell 8)
+    assert st.p1 & (1 << 8) == 0 and st.p0 & (1 << 8)
+    acts = legal_actions(c, st)
+    assert 8 not in acts and 5 in acts
+
+
+def test_custodian_capture():
+    rs = normalize(
+        Ruleset(
+            width=4,
+            height=4,
+            k=3,
+            mode="place",
+            placement="gravity",
+            capture="custodian",
+            max_turns=32,
+        )
+    )
+    # custodian with gravity is allowed; build a row: P0 at 0, P1 at 1, P0 at 2 captures 1
+    c = compile_rules(rs)
+    st = initial_state(c)
+    # use a manual board via actions: gravity forces bottom row; use gravity off instead
+    rs = normalize(
+        Ruleset(width=4, height=4, k=3, mode="place", placement="any", capture="custodian", max_turns=32)
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    for a in [0, 1, 2]:
+        st = step(c, st, a)
+    # P1 placed at 1; P0 at 0 and 2 brackets it -> removed
+    assert st.p0 & (1 << 1) == 0 and st.p1 & (1 << 1) == 0
+    assert st.p0 & (1 << 0) and st.p0 & (1 << 2)
+
+
+def test_flip_capture():
+    rs = normalize(
+        Ruleset(
+            width=4, height=4, k=4, mode="place", placement="any", capture="flip", max_turns=32
+        )
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    # P0 at 0, P1 at 1, P0 at 2 -> cell 1 flips to P0
+    for a in [0, 1, 2]:
+        st = step(c, st, a)
+    assert st.p0 & (1 << 1) and not (st.p1 & (1 << 1))
+
+
+def test_replacement_and_move():
+    rs = normalize(
+        Ruleset(
+            width=4,
+            height=4,
+            win_type="group",
+            k=4,
+            mode="both",
+            placement="any",
+            movement="step",
+            capture="replacement",
+            max_turns=32,
+        )
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    st = step(c, st, 0)  # P0 at 0
+    st = step(c, st, 1)  # P1 at 1
+    # P0 can place on 1 (replacement) and move 0 -> 1
+    acts = legal_actions(c, st)
+    assert 1 in acts  # place-replace
+    assert c.n + 0 * c.n + 1 in acts  # move-replace
+    nxt = step(c, st, 1)
+    assert nxt.p0 & (1 << 1) and not (nxt.p1 & (1 << 1))
+
+
+def test_slide_movement_blocked_by_stones():
+    rs = normalize(
+        Ruleset(
+            width=4,
+            height=4,
+            win_type="group",
+            k=4,
+            mode="move",
+            movement="slide",
+            initial="corners",
+            max_turns=32,
+        )
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    acts = legal_actions(c, st)
+    # P0 at top-left (0): can slide right and down (3 + 3 destinations)
+    p0_moves = [a for a in acts if a < c.swap_action]
+    assert len(p0_moves) == 6
+    assert c.n + 0 * c.n + 3 in p0_moves
+
+
+def test_pie_rule_swap():
+    rs = normalize(
+        Ruleset(width=3, height=3, k=3, mode="place", pie_rule=True, max_turns=18)
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    st = step(c, st, 4)  # P0 center
+    acts = legal_actions(c, st)
+    assert c.swap_action in acts
+    swapped = step(c, st, c.swap_action)
+    # P1 now owns the center stone; P0 to move with no stones
+    assert swapped.p1 & (1 << 4) and not (swapped.p0 & (1 << 4))
+    assert swapped.turn == 0
+    # swap is no longer available
+    assert c.swap_action not in legal_actions(c, swapped)
+
+
+def test_threefold_repetition_is_draw():
+    rs = normalize(
+        Ruleset(
+            width=3,
+            height=3,
+            k=3,
+            mode="move",
+            movement="any",
+            initial="corners",
+            max_turns=36,
+        )
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    a = c.n + 0 * c.n + 1
+    b = c.n + 8 * c.n + 7
+    moves = [a, b, c.n + 1 * c.n + 0, c.n + 7 * c.n + 8]
+    for _ in range(2):
+        for m in moves:
+            assert st.result == ONGOING
+            st = step(c, st, m)
+    assert st.result == DRAW
+
+
+def test_max_turns_draw():
+    rs = normalize(
+        Ruleset(
+            width=3,
+            height=3,
+            k=3,
+            mode="place",
+            max_turns=9,
+        )
+    )
+    c = compile_rules(rs)
+    st = initial_state(c)
+    # draw board: X O X / X O O / O X X
+    st = step(c, st, 0)
+    # max_turns is checked before the final move can be considered terminal
+    seq = [1, 2, 4, 3, 5, 7, 6, 8]
+    for m in seq[:-1]:
+        st = step(c, st, m)
+    st = step(c, st, seq[-1])
+    assert st.result == DRAW
+
+
+def test_majority_win_and_group_win():
+    rs = normalize(
+        Ruleset(width=3, height=3, win_type="majority", mode="place", max_turns=18)
+    )
+    c, st = play_sequence(rs, [0, 3, 1, 4, 2])
+    # continue to a full board
+    for m in [5, 6, 7, 8]:
+        st = step(c, st, m)
+    assert st.result == 0
+    # group win: 3 connected orthogonally
+    rs2 = normalize(
+        Ruleset(width=4, height=4, win_type="group", k=3, mode="place", max_turns=32)
+    )
+    c2, st2 = play_sequence(rs2, [0, 10, 1, 11, 4])  # P0 cells 0,1,4 connected
+    assert st2.result == 0
+
+
+def test_validation_filters_trivial_and_degenerate():
+    # immediate win: checkerboard 4x4 with k=3 h/v and replacement movement
+    rs = normalize(
+        Ruleset(
+            width=4,
+            height=4,
+            k=3,
+            directions=("h", "v"),
+            mode="move",
+            movement="step",
+            capture="replacement",
+            initial="checker",
+            max_turns=64,
+        )
+    )
+    ok, errs, _ = validate_ruleset(rs, playouts=8, seed=0)
+    assert not ok and any("immediate" in e for e in errs)
+    # stalled movement game on an empty-ish board: random playouts run to limit
+    stall = normalize(
+        Ruleset(
+            width=3,
+            height=3,
+            win_type="group",
+            k=4,
+            directions=(),
+            mode="move",
+            movement="step",
+            initial="corners",
+            max_turns=12,
+        )
+    )
+    ok, errs, stats = validate_ruleset(stall, playouts=10, seed=0)
+    assert not ok or stats["hit_limit_rate"] < 0.8
+    # all builtins pass
+    for name, rs in BUILTINS.items():
+        ok, errs, _ = validate_ruleset(rs, playouts=12, seed=2)
+        assert ok, (name, errs)
+
+
+def test_random_rulesets_play_without_crashing():
+    from autogamer.rules import random_ruleset
+
+    rng = np.random.default_rng(7)
+    n = 0
+    for _ in range(40):
+        rs = random_ruleset(rng)
+        c = compile_rules(rs)
+        assert c.action_space == action_space_size(c.n)
+        st = initial_state(c)
+        ok, errs, stats = validate_ruleset(rs, playouts=6, seed=0)
+        # either rejected cleanly or random playouts terminate
+        assert isinstance(ok, bool)
+        n += 1
+    assert n == 40

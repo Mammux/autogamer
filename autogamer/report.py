@@ -1,0 +1,137 @@
+"""Human-readable formatting of evaluations, archive tables and game replays."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from autogamer.engine.game import DRAW, ONGOING, CompiledRules, State, decode_action, initial_state, step
+
+
+def format_board(compiled: CompiledRules, state: State) -> str:
+    lines: list[str] = []
+    for y in range(compiled.h):
+        row = []
+        for x in range(compiled.w):
+            c = y * compiled.w + x
+            bit = 1 << c
+            if compiled.blocked_mask & bit:
+                row.append("#")
+            elif state.p0 & bit:
+                row.append("X")
+            elif state.p1 & bit:
+                row.append("O")
+            else:
+                row.append(".")
+        lines.append(" ".join(row))
+    if state.result == DRAW:
+        res = "draw"
+    elif state.result == 0:
+        res = "X wins"
+    elif state.result == 1:
+        res = "O wins"
+    else:
+        res = "ongoing"
+    lines.append(f"turn={'X' if state.turn == 0 else 'O'} ply={state.ply} result={res}")
+    return "\n".join(lines)
+
+
+def _coord(compiled: CompiledRules, cell: int) -> str:
+    return f"({cell % compiled.w},{cell // compiled.w})"
+
+
+def format_game(compiled: CompiledRules, game: dict[str, Any], show_boards: bool = True) -> str:
+    st = initial_state(compiled)
+    out = [format_board(compiled, st)] if show_boards else []
+    for i, a in enumerate(game.get("actions", []), start=1):
+        kind, x, y = decode_action(compiled, int(a))
+        player = "X" if st.turn == 0 else "O"
+        if kind == "place":
+            desc = f"{player} places at {_coord(compiled, x)}"
+        elif kind == "move":
+            desc = f"{player} moves {_coord(compiled, x)} -> {_coord(compiled, y)}"
+        else:
+            desc = f"{player} swaps sides (pie rule)"
+        st = step(compiled, st, int(a))
+        out.append(f"{i:2d}. {desc}")
+        if show_boards:
+            out.append(format_board(compiled, st))
+    if not show_boards:
+        out.append(f"result: {format_board(compiled, st).splitlines()[-1]}")
+    return "\n".join(out)
+
+
+def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
+    lines: list[str] = []
+    lines.append(f"{rec.get('summary', '')}  [{rec.get('ruleset_hash', '')}]")
+    lines.append(
+        f"fidelity={rec.get('fidelity')} valid={rec.get('valid')} "
+        f"score={rec.get('score', 0.0):.3f} interesting={rec.get('interesting', False)}"
+    )
+    if not rec.get("valid"):
+        for e in rec.get("errors", []):
+            lines.append(f"  invalid: {e}")
+        return "\n".join(lines)
+    c = rec["criteria"]
+    d = rec["descriptors"]
+    depth = c["depth"]
+    skill = c["skill"]
+    bal = c["balance"]
+    lines.append("criteria:")
+    lines.append(
+        f"  depth        score={depth['score']:.2f}  improving_rounds={depth['count']:.1f} "
+        f"of {rec['training']['rounds'] - 1}  (per-seed {depth['per_seed_counts']}, "
+        f"solved_factor={depth['solved_factor']})"
+    )
+    lines.append(
+        f"  skill        score={skill['band_score']:.2f}  stronger wins {skill['win_rate']*100:.1f}% "
+        f"(W{skill['wins']}/L{skill['losses']}/D{skill['draws']}, band 70-90%)"
+    )
+    lines.append(
+        f"  balance      score={bal['score']:.2f}  strong-play X={bal['p0_win_rate']:.2f} "
+        f"O={bal['p1_win_rate']:.2f} draw={bal['draw_rate']:.2f} forced_win={bal['solver_forced_win']}"
+    )
+    lines.append(f"  decisiveness score={c['decisiveness']['score']:.2f}  draw_rate={c['decisiveness']['draw_rate']:.2f}")
+    lines.append(
+        f"  tension      score={c['tension']['score']:.2f}  (traced games {c['tension']['games_with_trace']})"
+    )
+    div = c["diversity"]
+    lines.append(
+        f"  diversity    score={div['score']:.2f}  viable_openings={div['viable_fraction']:.2f} "
+        f"solver_optimal={div['solver_optimal_fraction']}"
+    )
+    if detailed:
+        curve = depth["mean_curve"]
+        lines.append("learning curve (mean Elo, random=0):")
+        lines.append("  " + " ".join(f"{x:.0f}" for x in curve))
+        sv = d["solver"]
+        lines.append(
+            f"solver: solved={sv['solved']} value={sv['value']} states={sv['states']} "
+            f"optimal_actions={sv['optimal_actions']}"
+        )
+        rnd = d.get("random", {})
+        lines.append(
+            f"random playouts: mean_len={rnd.get('mean_length', 0):.1f} draw={rnd.get('draw_rate', 0):.2f} "
+            f"branching={rnd.get('mean_branching', 0):.1f} hit_limit={rnd.get('hit_limit_rate', 0):.2f}"
+        )
+        lines.append(f"strong-play mean length: {d.get('strong_mean_length', 0):.1f}")
+    return "\n".join(lines)
+
+
+def format_show_table(records: list[dict[str, Any]]) -> str:
+    header = (
+        f"{'rank':>4} {'score':>6} {'depth':>5} {'skillW':>6} {'balance':>7} "
+        f"{'dec':>5} {'ten':>5} {'div':>5} {'hash':<12} summary"
+    )
+    lines = [header, "-" * len(header)]
+    for i, rec in enumerate(records, start=1):
+        if not rec.get("valid"):
+            lines.append(f"{i:>4} {'0.000':>6}  invalid       {rec.get('ruleset_hash',''):<12} {rec.get('summary','')}")
+            continue
+        c = rec["criteria"]
+        lines.append(
+            f"{i:>4} {rec.get('score', 0.0):>6.3f} {c['depth']['count']:>5.1f} "
+            f"{c['skill']['win_rate']:>6.2f} {c['balance']['score']:>7.2f} "
+            f"{c['decisiveness']['score']:>5.2f} {c['tension']['score']:>5.2f} "
+            f"{c['diversity']['score']:>5.2f} {rec.get('ruleset_hash',''):<12} {rec.get('summary','')}"
+        )
+    return "\n".join(lines)
