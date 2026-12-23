@@ -1,0 +1,1351 @@
+"""Generate a standalone playable HTML page for any evaluated ruleset.
+
+The page embeds a small generic JavaScript implementation of the ruleset
+grammar (placement, movement, replacement/custodian/flip capture, line/group/
+majority objectives, misere, pie rule, initial setups, blocked cells and
+per-player rules).  It can be played hot-seat or against a small heuristic bot.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+from typing import Any
+
+from autogamer.rules import (
+    Ruleset,
+    effective_player_rules,
+    normalize,
+    ruleset_from_dict,
+    ruleset_hash,
+    ruleset_to_dict,
+)
+from autogamer.rules.schema import PlayerRules, summary
+from autogamer.search.store import RunStore
+
+
+def _esc(value: Any) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _dirs_label(spec: PlayerRules) -> str:
+    names = {"h": "horizontal", "v": "vertical", "d1": "diagonal ↘", "d2": "diagonal ↗"}
+    return ", ".join(names.get(d, d) for d in spec.directions)
+
+
+def _goal_text(spec: PlayerRules) -> str:
+    if spec.win_type == "line":
+        text = f"get {spec.k} of your stones in a row ({_dirs_label(spec)})"
+    elif spec.win_type == "group":
+        conn = "8-connected" if spec.group_diagonal else "4-connected"
+        text = f"connect a group of at least {spec.k} of your stones ({conn})"
+    else:
+        text = "have more stones than your opponent when the game ends"
+    if spec.misere:
+        text += " — but completing that objective loses (misère)"
+    return text
+
+
+def _placement_text(spec: PlayerRules) -> str:
+    p = spec.placement
+    if p is None:
+        return "cannot place stones"
+    if p == "any":
+        return "place a stone on any empty square"
+    if p == "adjacent_own":
+        return "place a stone next to one of your stones (anywhere on the first placement)"
+    if p == "adjacent_stones":
+        return "place a stone next to an existing stone (anywhere on the first placement)"
+    if p == "gravity":
+        return "drop a stone into the lowest empty square of a column"
+    return f"place using {p}"
+
+
+def _movement_text(spec: PlayerRules) -> str:
+    m = spec.movement
+    if m is None:
+        return "cannot move stones"
+    if m == "step":
+        return "move one of your stones one step orthogonally"
+    if m == "king":
+        return "move one of your stones one step in any direction"
+    if m == "slide":
+        return "slide one of your stones any distance along a row or column (no jumping)"
+    if m == "queen":
+        return "slide one of your stones any distance in any straight direction (no jumping)"
+    if m == "any":
+        return "move one of your stones to any other square"
+    return f"move using {m}"
+
+
+def _capture_text(spec: PlayerRules) -> str:
+    c = spec.capture
+    if c == "replacement":
+        return "landing on an opponent stone replaces it"
+    if c == "custodian":
+        return (
+            "a new stone that brackets a run of opponent stones orthogonally between itself and "
+            "another of your stones removes the bracketed stones"
+        )
+    if c == "flip":
+        return (
+            "a new stone that brackets a run of opponent stones orthogonally between itself and "
+            "another of your stones flips the bracketed stones to your colour"
+        )
+    return "no capture"
+
+
+def _rules_bullets(rs: Ruleset) -> list[str]:
+    rs = normalize(rs)
+    s0 = effective_player_rules(rs, 0)
+    s1 = effective_player_rules(rs, 1)
+    same = s0 == s1
+    bullets: list[str] = []
+
+    if same:
+        bullets.append(f"<strong>Goal:</strong> {_esc(_goal_text(s0))}.")
+    else:
+        bullets.append(
+            f"<strong>Goal:</strong> X needs to {_esc(_goal_text(s0))}; "
+            f"O needs to {_esc(_goal_text(s1))}."
+        )
+
+    mode = rs.mode
+    if same:
+        if mode == "place":
+            moves = _placement_text(s0)
+        elif mode == "move":
+            moves = _movement_text(s0)
+        elif mode == "both":
+            moves = f"{_placement_text(s0)}, or {_movement_text(s0)}"
+        else:
+            moves = f"{_placement_text(s0)} while possible, then {_movement_text(s0)}"
+        bullets.append(f"<strong>Moves:</strong> On your turn, {_esc(moves)}.")
+    else:
+        parts = []
+        for label, spec in (("X", s0), ("O", s1)):
+            if mode == "place":
+                txt = _placement_text(spec)
+            elif mode == "move":
+                txt = _movement_text(spec)
+            elif mode == "both":
+                txt = f"{_placement_text(spec)} or {_movement_text(spec)}"
+            else:
+                txt = f"{_placement_text(spec)} while possible, then {_movement_text(spec)}"
+            parts.append(f"{label}: {_esc(txt)}")
+        bullets.append(f"<strong>Moves</strong> ({_esc(mode)}): " + "; ".join(parts) + ".")
+
+    if same:
+        if s0.capture:
+            bullets.append(f"<strong>Capture:</strong> {_esc(_capture_text(s0))}.")
+    else:
+        if s0.capture != s1.capture:
+            bullets.append(
+                f"<strong>Capture:</strong> X — {_esc(_capture_text(s0))}; "
+                f"O — {_esc(_capture_text(s1))}."
+            )
+        elif s0.capture:
+            bullets.append(f"<strong>Capture:</strong> {_esc(_capture_text(s0))}.")
+
+    extra: list[str] = []
+    if rs.initial == "corners":
+        extra.append("X starts in the top-left corner and O in the bottom-right")
+    elif rs.initial == "checker":
+        extra.append("the board starts with a checkerboard of stones, X on even squares")
+    if rs.blocked:
+        extra.append(f"{len(rs.blocked)} blocked square" + ("s" if len(rs.blocked) != 1 else ""))
+    if rs.pie_rule:
+        extra.append("after X's first placement, O may use the pie rule to swap sides instead of moving")
+    if extra:
+        bullets.append("<strong>Setup:</strong> " + _esc("; ".join(extra)) + ".")
+    bullets.append(
+        "<strong>How a game ends:</strong> completing a line or group wins immediately (unless "
+        "misère); a full board without a win is a draw; threefold repetition or reaching the "
+        f"{rs.max_turns}-ply limit is a draw."
+    )
+    if rs.pie_rule:
+        bullets.append(
+            "<strong>Pie rule:</strong> when the Swap button appears on O's first turn, O can take "
+            "over X's position instead of playing a move."
+        )
+    return bullets
+
+
+def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
+    rs_dict = record["ruleset"]
+    rs = ruleset_from_dict(rs_dict)
+    h = record.get("ruleset_hash") or ruleset_hash(rs)
+    title = f"Play · {record.get('summary', summary(rs))}"
+    rules_html = "".join(f"<li>{b}</li>" for b in _rules_bullets(rs))
+    ruleset_json = json.dumps(ruleset_to_dict(rs), sort_keys=True).replace("</", "<\\/")
+    page = _TEMPLATE
+    replacements = {
+        "__TITLE__": _esc(title),
+        "__RUN_NAME__": _esc(run_name),
+        "__HASH__": _esc(h),
+        "__SUMMARY__": _esc(record.get("summary", summary(rs))),
+        "__RULES_HTML__": rules_html,
+        "__RULESET_JSON__": ruleset_json,
+        "__CSS__": _CSS,
+        "__ENGINE_JS__": PLAY_ENGINE_JS,
+        "__APP_JS__": PLAY_APP_JS,
+    }
+    for key, value in replacements.items():
+        page = page.replace(key, value)
+    return page
+
+
+def generate_play_page(
+    run_dir: str,
+    ruleset_hash_value: str,
+    out_path: str | None = None,
+) -> str:
+    """Write a standalone playable HTML page for ``ruleset_hash_value`` from a run."""
+    if not os.path.isdir(run_dir):
+        raise FileNotFoundError(f"run directory not found: {run_dir}")
+    store = RunStore(run_dir)
+    try:
+        rec = None
+        for fidelity in ("full", "verified", "proxy"):
+            if store.has(ruleset_hash_value, fidelity):
+                rec = store.record_for(ruleset_hash_value, fidelity)
+                if rec is not None:
+                    break
+        if rec is None:
+            rec = store.record_for(ruleset_hash_value)
+    finally:
+        store.close()
+    if rec is None:
+        raise KeyError(f"no evaluation found for ruleset {ruleset_hash_value}")
+    if not rec.get("valid", False):
+        raise ValueError(f"ruleset {ruleset_hash_value} has an invalid evaluation; cannot build a game")
+    html_text = render_play_page(rec, run_name=os.path.basename(os.path.normpath(run_dir)))
+    if out_path is None:
+        out_path = os.path.join(run_dir, f"play-{ruleset_hash_value}.html")
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(html_text)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Generic JavaScript engine (no DOM dependencies; mirrors engine/game.py)
+# ---------------------------------------------------------------------------
+
+PLAY_ENGINE_JS = r"""
+(function (root) {
+  "use strict";
+
+  var DIR_VECTORS = { h: [1, 0], v: [0, 1], d1: [1, 1], d2: [1, -1] };
+  var ORTHO = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  var KING = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  var SHAPE = [0, 1, 5, 25, 150, 1000, 8000];
+
+  function sharedSpec(rs) {
+    return {
+      win_type: rs.win_type,
+      k: rs.k,
+      directions: rs.directions || [],
+      group_diagonal: !!rs.group_diagonal,
+      misere: !!rs.misere,
+      placement: rs.placement === undefined ? null : rs.placement,
+      movement: rs.movement === undefined ? null : rs.movement,
+      capture: rs.capture === undefined ? null : rs.capture
+    };
+  }
+
+  function effectiveSpec(rs, player) {
+    if (rs.p0_rules || rs.p1_rules) {
+      var s = player === 0 ? rs.p0_rules : rs.p1_rules;
+      if (s) {
+        return {
+          win_type: s.win_type,
+          k: s.k,
+          directions: s.directions || [],
+          group_diagonal: !!s.group_diagonal,
+          misere: !!s.misere,
+          placement: s.placement === undefined ? null : s.placement,
+          movement: s.movement === undefined ? null : s.movement,
+          capture: s.capture === undefined ? null : s.capture
+        };
+      }
+    }
+    return sharedSpec(rs);
+  }
+
+  function makeWindows(game, spec) {
+    var out = [];
+    if (spec.win_type !== "line") return out;
+    for (var di = 0; di < spec.directions.length; di++) {
+      var vec = DIR_VECTORS[spec.directions[di]];
+      if (!vec) continue;
+      var dx = vec[0], dy = vec[1];
+      for (var y0 = 0; y0 < game.H; y0++) {
+        for (var x0 = 0; x0 < game.W; x0++) {
+          var cells = [], ok = true;
+          for (var i = 0; i < spec.k; i++) {
+            var x = x0 + i * dx, y = y0 + i * dy;
+            if (x < 0 || x >= game.W || y < 0 || y >= game.H) { ok = false; break; }
+            var c = y * game.W + x;
+            if (game.blocked[c]) { ok = false; break; }
+            cells.push(c);
+          }
+          if (ok) out.push(cells);
+        }
+      }
+    }
+    return out;
+  }
+
+  function createGame(rs) {
+    var W = rs.width, H = rs.height, N = W * H;
+    var game = {
+      rs: rs, W: W, H: H, N: N,
+      specs: [effectiveSpec(rs, 0), effectiveSpec(rs, 1)],
+      blocked: new Array(N).fill(false),
+      swapAction: N + N * N,
+      maxTurns: rs.max_turns,
+      ortho: [], king: [], windows: [[], []],
+      hasMovement: false
+    };
+    for (var bi = 0; bi < rs.blocked.length; bi++) game.blocked[rs.blocked[bi]] = true;
+    game.hasMovement = !!(game.specs[0].movement || game.specs[1].movement);
+    game.windows[0] = makeWindows(game, game.specs[0]);
+    game.windows[1] = makeWindows(game, game.specs[1]);
+    for (var c = 0; c < N; c++) {
+      var x = c % W, y = Math.floor(c / W);
+      var on = [], kn = [];
+      for (var d = 0; d < ORTHO.length; d++) {
+        var nx = x + ORTHO[d][0], ny = y + ORTHO[d][1];
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) on.push(ny * W + nx);
+      }
+      for (var k = 0; k < KING.length; k++) {
+        var kx = x + KING[k][0], ky = y + KING[k][1];
+        if (kx >= 0 && kx < W && ky >= 0 && ky < H) kn.push(ky * W + kx);
+      }
+      game.ortho.push(on);
+      game.king.push(kn);
+    }
+    return game;
+  }
+
+  function cellName(game, cell) {
+    return "ABCDEF"[cell % game.W] + String(Math.floor(cell / game.W) + 1);
+  }
+
+  function positionKey(board, turn) {
+    return board.join("") + "|" + turn;
+  }
+
+  function countOccurrences(arr, value) {
+    var n = 0;
+    for (var i = 0; i < arr.length; i++) if (arr[i] === value) n++;
+    return n;
+  }
+
+  function initialBoard(game) {
+    var b = new Array(game.N).fill(0);
+    var init = game.rs.initial || "none";
+    if (init === "corners") {
+      b[0] = 1;
+      b[game.N - 1] = 2;
+    } else if (init === "checker") {
+      for (var c = 0; c < game.N; c++) {
+        if (game.blocked[c]) continue;
+        var x = c % game.W, y = Math.floor(c / game.W);
+        b[c] = ((x + y) % 2 === 0) ? 1 : 2;
+      }
+    }
+    return b;
+  }
+
+  function hasWin(game, board, player) {
+    var spec = game.specs[player];
+    var stone = player + 1;
+    if (spec.win_type === "line") {
+      var wins = game.windows[player];
+      for (var i = 0; i < wins.length; i++) {
+        var win = wins[i], all = true;
+        for (var j = 0; j < win.length; j++) if (board[win[j]] !== stone) { all = false; break; }
+        if (all) return true;
+      }
+      return false;
+    }
+    if (spec.win_type === "group") {
+      var seen = {};
+      var nbrs = spec.group_diagonal ? game.king : game.ortho;
+      for (var c = 0; c < game.N; c++) {
+        if (board[c] !== stone || seen[c]) continue;
+        var stack = [c], size = 0;
+        seen[c] = true;
+        while (stack.length) {
+          var cur = stack.pop();
+          size++;
+          if (size >= spec.k) return true;
+          var nn = nbrs[cur];
+          for (var t = 0; t < nn.length; t++) {
+            if (board[nn[t]] === stone && !seen[nn[t]]) { seen[nn[t]] = true; stack.push(nn[t]); }
+          }
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function winningCells(game, board, player) {
+    var spec = game.specs[player];
+    var stone = player + 1;
+    if (spec.win_type === "line") {
+      var wins = game.windows[player];
+      for (var i = 0; i < wins.length; i++) {
+        var win = wins[i], all = true;
+        for (var j = 0; j < win.length; j++) if (board[win[j]] !== stone) { all = false; break; }
+        if (all) return win.slice();
+      }
+    } else if (spec.win_type === "group") {
+      var seen = {};
+      var nbrs = spec.group_diagonal ? game.king : game.ortho;
+      for (var c = 0; c < game.N; c++) {
+        if (board[c] !== stone || seen[c]) continue;
+        var comp = [], stack = [c];
+        seen[c] = true;
+        while (stack.length) {
+          var cur = stack.pop();
+          comp.push(cur);
+          var nn = nbrs[cur];
+          for (var t = 0; t < nn.length; t++) {
+            if (board[nn[t]] === stone && !seen[nn[t]]) { seen[nn[t]] = true; stack.push(nn[t]); }
+          }
+        }
+        if (comp.length >= spec.k) return comp;
+      }
+    }
+    return [];
+  }
+
+  function isFull(game, board) {
+    for (var c = 0; c < game.N; c++) if (!game.blocked[c] && board[c] === 0) return false;
+    return true;
+  }
+
+  function majorityWinner(game, board) {
+    var c1 = 0, c2 = 0;
+    for (var c = 0; c < game.N; c++) { if (board[c] === 1) c1++; else if (board[c] === 2) c2++; }
+    if (c1 === c2) return "draw";
+    var winner = c1 > c2 ? 0 : 1;
+    if (game.specs[0].misere) winner = 1 - winner;
+    return winner;
+  }
+
+  function placementTargets(game, spec, state) {
+    var p = spec.placement;
+    if (p === null || p === undefined) return [];
+    var b = state.board, N = game.N, W = game.W, H = game.H;
+    var mine = state.turn + 1, opp = 2 - state.turn;
+    var replace = spec.capture === "replacement";
+    var out = [];
+    var c;
+    if (p === "any") {
+      for (c = 0; c < N; c++) {
+        if (game.blocked[c]) continue;
+        if (b[c] === 0 || (replace && b[c] === opp)) out.push(c);
+      }
+      return out;
+    }
+    if (p === "adjacent_own" || p === "adjacent_stones") {
+      var base = [];
+      for (c = 0; c < N; c++) {
+        if (b[c] === mine || (p === "adjacent_stones" && b[c] === opp)) base.push(c);
+      }
+      var allowed = new Array(N).fill(false);
+      if (base.length === 0) {
+        for (c = 0; c < N; c++) if (!game.blocked[c]) allowed[c] = true;
+      } else {
+        for (var bi = 0; bi < base.length; bi++) {
+          var nn = game.king[base[bi]];
+          for (var ni = 0; ni < nn.length; ni++) if (!game.blocked[nn[ni]]) allowed[nn[ni]] = true;
+        }
+      }
+      for (c = 0; c < N; c++) {
+        if (game.blocked[c] || !allowed[c]) continue;
+        if (b[c] === 0 || (replace && b[c] === opp)) out.push(c);
+      }
+      return out;
+    }
+    if (p === "gravity") {
+      for (var x = 0; x < W; x++) {
+        for (var y = H - 1; y >= 0; y--) {
+          c = y * W + x;
+          if (game.blocked[c]) continue;
+          if (b[c] === 0) { out.push(c); break; }
+        }
+      }
+      out.sort(function (a, c2) { return a - c2; });
+      return out;
+    }
+    return out;
+  }
+
+  function moveActions(game, spec, state) {
+    var mv = spec.movement;
+    if (mv === null || mv === undefined) return [];
+    var b = state.board, N = game.N, W = game.W, H = game.H;
+    var mine = state.turn + 1, opp = 2 - state.turn;
+    var replace = spec.capture === "replacement";
+    var out = [];
+    for (var src = 0; src < N; src++) {
+      if (b[src] !== mine) continue;
+      var base = N + src * N;
+      if (mv === "step" || mv === "king") {
+        var nbrs = mv === "step" ? game.ortho[src] : game.king[src];
+        for (var i = 0; i < nbrs.length; i++) {
+          var dst = nbrs[i];
+          if (game.blocked[dst]) continue;
+          if (b[dst] === 0 || (replace && b[dst] === opp)) out.push(base + dst);
+        }
+      } else if (mv === "slide" || mv === "queen") {
+        var dirs = mv === "slide" ? ORTHO : KING;
+        var x0 = src % W, y0 = Math.floor(src / W);
+        for (var d = 0; d < dirs.length; d++) {
+          var x = x0 + dirs[d][0], y = y0 + dirs[d][1];
+          while (x >= 0 && x < W && y >= 0 && y < H) {
+            var dd = y * W + x;
+            if (game.blocked[dd] || b[dd] === mine) break;
+            if (b[dd] === 0) {
+              out.push(base + dd);
+            } else if (b[dd] === opp) {
+              if (replace) out.push(base + dd);
+              break;
+            }
+            x += dirs[d][0];
+            y += dirs[d][1];
+          }
+        }
+      } else if (mv === "any") {
+        for (var t = 0; t < N; t++) {
+          if (t === src || game.blocked[t]) continue;
+          if (b[t] === 0 || (replace && b[t] === opp)) out.push(base + t);
+        }
+      }
+    }
+    return out;
+  }
+
+  function legalActions(game, state) {
+    if (state.result !== null) return [];
+    var spec = game.specs[state.turn];
+    var acts = [];
+    var mode = game.rs.mode;
+    if (mode === "place") {
+      acts = placementTargets(game, spec, state);
+    } else if (mode === "move") {
+      acts = moveActions(game, spec, state);
+    } else if (mode === "both") {
+      if (spec.placement !== null && spec.placement !== undefined) acts = placementTargets(game, spec, state);
+      if (spec.movement !== null && spec.movement !== undefined) acts = acts.concat(moveActions(game, spec, state));
+    } else if (mode === "place_then_move") {
+      if (spec.placement !== null && spec.placement !== undefined) acts = placementTargets(game, spec, state);
+      if (acts.length === 0 && spec.movement !== null && spec.movement !== undefined) acts = moveActions(game, spec, state);
+    }
+    if (game.rs.pie_rule && state.ply === 1 && state.turn === 1) {
+      var stones = 0;
+      for (var c = 0; c < game.N; c++) if (state.board[c] !== 0) stones++;
+      if (stones === 1) acts = acts.concat([game.swapAction]);
+    }
+    return acts;
+  }
+
+  function decodeAction(game, action) {
+    var N = game.N;
+    if (action === game.swapAction) return { kind: "swap", cell: -1, from: -1, to: -1 };
+    if (action < N) return { kind: "place", cell: action, from: -1, to: -1 };
+    var q = action - N;
+    return { kind: "move", cell: -1, from: Math.floor(q / N), to: q % N };
+  }
+
+  function createState(game) {
+    var board = initialBoard(game);
+    var state = {
+      board: board, turn: 0, ply: 0, result: null,
+      history: [positionKey(board, 0)],
+      lastMove: null, lastAction: null, lastAffected: [],
+      lastFlips: 0, lastRemoved: 0, winningCells: []
+    };
+    if (game.rs.win_type === "line" || game.rs.win_type === "group") {
+      if (hasWin(game, board, 0)) state.result = game.specs[0].misere ? 1 : 0;
+      else if (hasWin(game, board, 1)) state.result = game.specs[1].misere ? 0 : 1;
+    }
+    if (state.result === null) {
+      var full = isFull(game, board);
+      if (game.rs.win_type === "majority" && full) {
+        state.result = majorityWinner(game, board);
+      } else if (legalActions(game, state).length === 0) {
+        if (game.rs.win_type === "majority") state.result = majorityWinner(game, board);
+        else if (full && !game.hasMovement) state.result = "draw";
+        else state.result = 1;
+      }
+    }
+    return state;
+  }
+
+  function applyAction(game, state, action) {
+    if (state.result !== null) throw new Error("game is over");
+    var N = game.N, W = game.W, H = game.H;
+    var b = state.board.slice();
+    var mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
+    var spec = game.specs[mover];
+    var affected = [], flips = 0, removed = 0, dest = -1;
+    if (action === game.swapAction) {
+      for (var s = 0; s < N; s++) {
+        if (b[s] === 1) b[s] = 2;
+        else if (b[s] === 2) b[s] = 1;
+      }
+    } else if (action < N) {
+      dest = action;
+      if (b[dest] !== 0 && !(b[dest] === oppStone && spec.capture === "replacement")) {
+        throw new Error("illegal placement");
+      }
+      b[dest] = mine;
+    } else {
+      var q = action - N;
+      var src = Math.floor(q / N), dst = q % N;
+      if (b[src] !== mine) throw new Error("illegal move source");
+      b[src] = 0;
+      if (b[dst] !== 0 && !(b[dst] === oppStone && spec.capture === "replacement")) {
+        throw new Error("illegal move destination");
+      }
+      b[dst] = mine;
+      dest = dst;
+    }
+    if (action !== game.swapAction && (spec.capture === "custodian" || spec.capture === "flip")) {
+      var captured = [];
+      var x0 = dest % W, y0 = Math.floor(dest / W);
+      for (var d = 0; d < ORTHO.length; d++) {
+        var run = [];
+        var x = x0 + ORTHO[d][0], y = y0 + ORTHO[d][1];
+        while (x >= 0 && x < W && y >= 0 && y < H) {
+          var cc = y * W + x;
+          if (b[cc] === oppStone) {
+            run.push(cc);
+            x += ORTHO[d][0];
+            y += ORTHO[d][1];
+          } else {
+            if (b[cc] === mine && run.length > 0) {
+              for (var r = 0; r < run.length; r++) captured.push(run[r]);
+            }
+            break;
+          }
+        }
+      }
+      for (var ci = 0; ci < captured.length; ci++) {
+        var cell = captured[ci];
+        if (spec.capture === "flip") { b[cell] = mine; flips++; }
+        else { b[cell] = 0; removed++; }
+        affected.push(cell);
+      }
+    }
+
+    var ply = state.ply + 1;
+    var nextTurn = 1 - mover;
+    var history = state.history.concat([positionKey(b, nextTurn)]);
+    var result = null;
+    var winCells = [];
+    if (spec.win_type === "line" || spec.win_type === "group") {
+      if (hasWin(game, b, mover)) {
+        result = spec.misere ? opp : mover;
+        winCells = winningCells(game, b, mover);
+      }
+    }
+    if (result === null) {
+      var full = isFull(game, b);
+      var key = history[history.length - 1];
+      var rep = countOccurrences(history, key) >= 3;
+      if (game.rs.win_type === "majority") {
+        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history };
+        if (full || ply >= game.maxTurns || rep || legalActions(game, probeM).length === 0) {
+          result = majorityWinner(game, b);
+        }
+      } else {
+        if (ply >= game.maxTurns || rep) {
+          result = "draw";
+        } else {
+          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history };
+          if (legalActions(game, probe).length === 0) {
+            if (full && !game.hasMovement) result = "draw";
+            else result = mover;
+          }
+        }
+      }
+    }
+    return {
+      board: b, turn: nextTurn, ply: ply, result: result, history: history,
+      lastMove: action === game.swapAction ? null : dest,
+      lastAction: action, lastAffected: affected,
+      lastFlips: flips, lastRemoved: removed,
+      winningCells: winCells
+    };
+  }
+
+  // ---- small generic heuristic bot ---------------------------------------
+
+  function evalForPlayer(game, b, player, captureBonus) {
+    var spec = game.specs[player], opp = 1 - player;
+    var mine = player + 1, theirs = opp + 1;
+    var score = 0;
+    if (spec.win_type === "line") {
+      var ownWins = game.windows[player];
+      for (var i = 0; i < ownWins.length; i++) {
+        var own = 0, other = 0;
+        for (var j = 0; j < ownWins[i].length; j++) {
+          if (b[ownWins[i][j]] === mine) own++;
+          else if (b[ownWins[i][j]] === theirs) other++;
+        }
+        if (other === 0) score += SHAPE[own] || 0;
+        else if (own > 0) score += 0.2 * (own - other);
+      }
+      var oppWins = game.windows[opp];
+      for (var k = 0; k < oppWins.length; k++) {
+        var o2 = 0, t2 = 0;
+        for (var m = 0; m < oppWins[k].length; m++) {
+          if (b[oppWins[k][m]] === theirs) o2++;
+          else if (b[oppWins[k][m]] === mine) t2++;
+        }
+        if (t2 === 0) score -= (SHAPE[o2] || 0) * 1.05;
+        else if (o2 > 0) score -= 0.2 * (o2 - t2);
+      }
+    } else {
+      var cMine = 0, cTheirs = 0;
+      for (var c = 0; c < game.N; c++) {
+        if (b[c] === mine) cMine++;
+        else if (b[c] === theirs) cTheirs++;
+      }
+      score += (cMine - cTheirs) * (spec.win_type === "majority" ? 30 : 2);
+    }
+    return score + captureBonus * 3;
+  }
+
+  function chooseBotMove(game, state) {
+    if (state.result !== null) return null;
+    var actions = legalActions(game, state);
+    if (actions.length === 0) return null;
+    if (actions.length === 1) return actions[0];
+    var root = state.turn, opp = 1 - root;
+    if (actions.length > 220) {
+      // keep huge action spaces responsive: sample a subset
+      actions = actions.slice();
+      for (var si = actions.length - 1; si > 0; si--) {
+        var sj = Math.floor(Math.random() * (si + 1));
+        var tmp = actions[si]; actions[si] = actions[sj]; actions[sj] = tmp;
+      }
+      actions = actions.slice(0, 160);
+    }
+    var best = actions[0], bestScore = -Infinity;
+    for (var i = 0; i < actions.length; i++) {
+      var a = actions[i];
+      var ns = applyAction(game, state, a);
+      var score;
+      if (ns.result === root) score = 1e9;
+      else if (ns.result === "draw") score = 0;
+      else if (ns.result === opp) score = -1e9;
+      else {
+        var oppActions = legalActions(game, ns);
+        var oppCanWin = false;
+        if (oppActions.length <= 220) {
+          for (var oi = 0; oi < oppActions.length; oi++) {
+            var ons = applyAction(game, ns, oppActions[oi]);
+            if (ons.result === opp) { oppCanWin = true; break; }
+          }
+        }
+        if (oppCanWin) {
+          score = -1e6;
+        } else {
+          score = evalForPlayer(game, ns.board, root, ns.lastFlips + ns.lastRemoved);
+        }
+      }
+      score += (Math.random() - 0.5) * 0.02;
+      if (score > bestScore) { bestScore = score; best = a; }
+      if (bestScore >= 1e9 - 1) break;
+    }
+    return best;
+  }
+
+  root.AutogamerPlay = {
+    createGame: createGame,
+    createState: createState,
+    legalActions: legalActions,
+    applyAction: applyAction,
+    decodeAction: decodeAction,
+    chooseBotMove: chooseBotMove,
+    cellName: cellName
+  };
+})(typeof window !== "undefined" ? window : globalThis);
+"""
+
+
+PLAY_APP_JS = r"""
+(function () {
+  "use strict";
+  var P = window.AutogamerPlay;
+  var RULESET = window.__RULESET_DATA__;
+  var RULESET_HASH = document.getElementById("rulesetHash").textContent;
+  var game = P.createGame(RULESET);
+  var HUMAN = 0, BOT = 1;
+  var STORAGE_KEY = "autogamer-play-scores:" + RULESET_HASH;
+
+  var els = {
+    board: document.getElementById("board"),
+    turnBadge: document.getElementById("turnBadge"),
+    turnDisc: document.getElementById("turnDisc"),
+    turnText: document.getElementById("turnText"),
+    moveCount: document.getElementById("moveCount"),
+    newGameBtn: document.getElementById("newGameBtn"),
+    undoBtn: document.getElementById("undoBtn"),
+    swapBtn: document.getElementById("swapBtn"),
+    modeSelect: document.getElementById("modeSelect"),
+    modeNote: document.getElementById("modeNote"),
+    scoreX: document.getElementById("scoreX"),
+    scoreO: document.getElementById("scoreO"),
+    scoreD: document.getElementById("scoreD"),
+    moveLog: document.getElementById("moveLog"),
+    emptyLog: document.getElementById("emptyLog")
+  };
+
+  var mode = "bot";
+  var state = P.createState(game);
+  var history = [];
+  var moves = [];
+  var scores = loadScores();
+  var resultRecorded = false;
+  var botThinking = false;
+  var botTimer = null;
+  var botToken = 0;
+  var selected = null;
+  var cells = [];
+  var NOTE_BOT = "You play X. The bot plays O with a small built-in heuristic — not the trained model. Click a highlighted stone to see where it can move.";
+  var NOTE_HUMAN = "Pass and play: X and O take turns on this device. Select one of your stones to move it, or click a highlighted square to place.";
+
+  function loadScores() {
+    try {
+      var raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        var o = JSON.parse(raw);
+        if (o && Number.isFinite(o.x) && o.x >= 0 && Number.isFinite(o.o) && o.o >= 0 && Number.isFinite(o.draws) && o.draws >= 0) {
+          return { x: Math.floor(o.x), o: Math.floor(o.o), draws: Math.floor(o.draws) };
+        }
+      }
+    } catch (e) { /* file:// localStorage may be unavailable */ }
+    return { x: 0, o: 0, draws: 0 };
+  }
+
+  function persistScores() {
+    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(scores)); } catch (e) { /* ignore */ }
+  }
+
+  function buildBoard() {
+    els.board.innerHTML = "";
+    els.board.style.gridTemplateColumns = "repeat(" + game.W + ", minmax(0, 1fr))";
+    cells = [];
+    for (var i = 0; i < game.N; i++) {
+      (function (cell) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cell";
+        btn.dataset.cell = String(cell);
+        btn.setAttribute("role", "gridcell");
+        btn.addEventListener("click", function () { onCellClick(cell); });
+        els.board.appendChild(btn);
+        cells.push(btn);
+      })(i);
+    }
+  }
+
+  function recordResult(result) {
+    if (result === 0) scores.x += 1;
+    else if (result === 1) scores.o += 1;
+    else scores.draws += 1;
+    persistScores();
+  }
+
+  function unrecordResult(result) {
+    if (result === 0) scores.x = Math.max(0, scores.x - 1);
+    else if (result === 1) scores.o = Math.max(0, scores.o - 1);
+    else scores.draws = Math.max(0, scores.draws - 1);
+    persistScores();
+  }
+
+  function movesFrom(cell, legal) {
+    var out = [];
+    for (var i = 0; i < legal.length; i++) {
+      var a = legal[i];
+      if (a >= game.N && a < game.swapAction) {
+        if (Math.floor((a - game.N) / game.N) === cell) out.push(a);
+      }
+    }
+    return out;
+  }
+
+  function render() {
+    var locked = state.result !== null || botThinking || (mode === "bot" && state.turn === BOT && state.result === null);
+    var legal = state.result === null ? P.legalActions(game, state) : [];
+    var legalSet = {};
+    for (var li = 0; li < legal.length; li++) legalSet[legal[li]] = true;
+
+    els.board.classList.toggle("locked", locked);
+    els.board.classList.toggle("turn-x", state.result === null && state.turn === 0 && !botThinking);
+    els.board.classList.toggle("turn-o", state.result === null && state.turn === 1 && !botThinking);
+
+    var affectedSet = {};
+    for (var af = 0; af < state.lastAffected.length; af++) affectedSet[state.lastAffected[af]] = true;
+    var winSet = {};
+    for (var wi = 0; wi < state.winningCells.length; wi++) winSet[state.winningCells[wi]] = true;
+
+    for (var i = 0; i < game.N; i++) {
+      var cell = cells[i];
+      var v = state.board[i];
+      cell.className = "cell";
+      var label = P.cellName(game, i);
+      if (game.blocked[i]) {
+        cell.classList.add("blocked");
+        label += ", blocked";
+      } else if (v === 1) {
+        cell.classList.add("filled", "x");
+        label += ", X";
+      } else if (v === 2) {
+        cell.classList.add("filled", "o");
+        label += ", O";
+      } else {
+        cell.classList.add("empty");
+        label += ", empty";
+      }
+      if (i === state.lastMove) cell.classList.add("last-move");
+      if (winSet[i]) cell.classList.add("win");
+      if (affectedSet[i]) cell.classList.add("affected");
+      if (!locked && !game.blocked[i]) {
+        if (legalSet[i]) cell.classList.add("placeable");
+        if (v === state.turn + 1 && movesFrom(i, legal).length > 0) cell.classList.add("movable");
+        if (i === selected) cell.classList.add("selected");
+        if (selected !== null && legalSet[game.N + selected * game.N + i]) cell.classList.add("target");
+      }
+      cell.disabled = locked || game.blocked[i];
+      cell.setAttribute("aria-label", label);
+      cell.textContent = "";
+      if (v === 1 || v === 2) {
+        var disc = document.createElement("span");
+        disc.className = "disc " + (v === 1 ? "x" : "o") + (affectedSet[i] ? " flipped" : "");
+        cell.appendChild(disc);
+      }
+    }
+
+    var discClass, text;
+    var finished = state.result !== null;
+    if (state.result === 0) { discClass = "x"; text = "X wins!"; }
+    else if (state.result === 1) { discClass = "o"; text = "O wins!"; }
+    else if (state.result === "draw") { discClass = "draw"; text = "Draw"; }
+    else if (botThinking) { discClass = "o"; text = "O is thinking…"; }
+    else {
+      discClass = state.turn === 0 ? "x" : "o";
+      text = (state.turn === 0 ? "X" : "O") + " to move";
+      if (selected !== null) text += " · choose a destination";
+    }
+    els.turnDisc.className = "disc small " + discClass;
+    els.turnText.textContent = text;
+    els.turnBadge.classList.toggle("win", finished && state.result !== "draw");
+    els.turnBadge.classList.toggle("draw", state.result === "draw");
+    els.moveCount.textContent = "Move " + state.ply + " / " + game.maxTurns;
+
+    var swapLegal = state.result === null && !locked && !!legalSet[game.swapAction];
+    els.swapBtn.hidden = !swapLegal;
+    els.undoBtn.disabled = botThinking || history.length === 0;
+    els.scoreX.textContent = String(scores.x);
+    els.scoreO.textContent = String(scores.o);
+    els.scoreD.textContent = String(scores.draws);
+    renderMoveLog();
+  }
+
+  function renderMoveLog() {
+    els.moveLog.textContent = "";
+    els.emptyLog.hidden = moves.length > 0;
+    for (var i = 0; i < moves.length; i++) {
+      var m = moves[i];
+      var li = document.createElement("li");
+      var num = document.createElement("span");
+      num.className = "num";
+      num.textContent = String(i + 1).padStart(2, "0");
+      var disc = document.createElement("span");
+      disc.className = "disc tiny " + (m.player === 0 ? "x" : "o");
+      var desc = document.createElement("span");
+      desc.className = "coord";
+      var d = P.decodeAction(game, m.action);
+      if (d.kind === "place") desc.textContent = P.cellName(game, d.cell);
+      else if (d.kind === "move") desc.textContent = P.cellName(game, d.from) + "→" + P.cellName(game, d.to);
+      else desc.textContent = "swap";
+      li.appendChild(num);
+      li.appendChild(disc);
+      li.appendChild(desc);
+      if (m.flips > 0 || m.removed > 0) {
+        var extra = document.createElement("span");
+        extra.className = "flips";
+        extra.textContent = m.flips > 0 ? "flip " + m.flips : "remove " + m.removed;
+        li.appendChild(extra);
+      }
+      els.moveLog.appendChild(li);
+    }
+    if (moves.length > 0) els.moveLog.scrollTop = els.moveLog.scrollHeight;
+  }
+
+  function scheduleBot() {
+    botThinking = true;
+    var token = ++botToken;
+    botTimer = window.setTimeout(function () {
+      if (token !== botToken) return;
+      botTimer = null;
+      botThinking = false;
+      var action;
+      try {
+        action = P.chooseBotMove(game, state);
+      } catch (e) {
+        action = null;
+      }
+      if (action === null) { render(); return; }
+      makeMove(action);
+    }, 420);
+  }
+
+  function clearBotTimer() {
+    botToken++;
+    botThinking = false;
+    if (botTimer !== null) {
+      window.clearTimeout(botTimer);
+      botTimer = null;
+    }
+  }
+
+  function makeMove(action) {
+    history.push(state);
+    var mover = state.turn;
+    var next = P.applyAction(game, state, action);
+    moves.push({ action: action, player: mover, flips: next.lastFlips, removed: next.lastRemoved });
+    state = next;
+    selected = null;
+    if (state.result !== null && !resultRecorded) {
+      recordResult(state.result);
+      resultRecorded = true;
+    }
+    if (state.result === null && mode === "bot" && state.turn === BOT) scheduleBot();
+    render();
+  }
+
+  function onCellClick(cell) {
+    if (state.result !== null || botThinking) return;
+    if (mode === "bot" && state.turn !== HUMAN) return;
+    var legal = P.legalActions(game, state);
+    if (selected !== null) {
+      var moveAction = game.N + selected * game.N + cell;
+      if (legal.indexOf(moveAction) !== -1) { makeMove(moveAction); return; }
+    }
+    if (legal.indexOf(cell) !== -1) { makeMove(cell); return; }
+    if (movesFrom(cell, legal).length > 0) {
+      selected = cell;
+      render();
+      return;
+    }
+    if (selected !== null) { selected = null; render(); }
+  }
+
+  function onSwapClick() {
+    if (state.result !== null || botThinking) return;
+    if (mode === "bot" && state.turn !== HUMAN) return;
+    var legal = P.legalActions(game, state);
+    if (legal.indexOf(game.swapAction) !== -1) makeMove(game.swapAction);
+  }
+
+  function undo() {
+    if (botThinking || history.length === 0) return;
+    if (state.result !== null && resultRecorded) {
+      unrecordResult(state.result);
+      resultRecorded = false;
+    }
+    if (mode === "human") {
+      state = history.pop();
+      moves.pop();
+    } else {
+      while (history.length > 0) {
+        var prev = history.pop();
+        moves.pop();
+        state = prev;
+        if (state.turn === HUMAN) break;
+      }
+    }
+    selected = null;
+    render();
+  }
+
+  function newGame() {
+    clearBotTimer();
+    state = P.createState(game);
+    history = [];
+    moves = [];
+    resultRecorded = false;
+    selected = null;
+    render();
+  }
+
+  function onModeChange() {
+    mode = els.modeSelect.value;
+    els.modeNote.textContent = mode === "bot" ? NOTE_BOT : NOTE_HUMAN;
+    newGame();
+  }
+
+  buildBoard();
+  els.newGameBtn.addEventListener("click", newGame);
+  els.undoBtn.addEventListener("click", undo);
+  els.swapBtn.addEventListener("click", onSwapClick);
+  els.modeSelect.addEventListener("change", onModeChange);
+  els.modeNote.textContent = NOTE_BOT;
+  render();
+})();
+"""
+
+
+_CSS = r"""
+:root {
+  --bg: #0a1120;
+  --panel: rgba(16, 27, 47, 0.82);
+  --panel-2: rgba(255, 255, 255, 0.035);
+  --line: rgba(148, 163, 184, 0.16);
+  --line-strong: rgba(148, 163, 184, 0.28);
+  --text: #e9eff9;
+  --muted: #94a6c0;
+  --faint: #6e809b;
+  --x: #ff7b6c;
+  --x-2: #cf463b;
+  --o: #58cfff;
+  --o-2: #2185c4;
+  --gold: #ffd166;
+  --green: #6ee7a8;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { min-height: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  background:
+    radial-gradient(1100px 700px at 8% -10%, rgba(42, 82, 148, 0.55) 0%, transparent 58%),
+    radial-gradient(900px 700px at 100% 0%, rgba(93, 46, 128, 0.34) 0%, transparent 55%),
+    radial-gradient(900px 600px at 50% 120%, rgba(20, 90, 95, 0.25) 0%, transparent 60%),
+    var(--bg);
+}
+.shell { max-width: 1120px; margin: 0 auto; padding: 28px 22px 34px; }
+.topbar { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+h1 { margin: 0; font-size: clamp(1.85rem, 4vw, 2.7rem); line-height: 1.05; letter-spacing: -0.035em; font-weight: 800; }
+h1 .accent { background: linear-gradient(90deg, var(--x) 10%, var(--gold) 90%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.subtitle { margin: 7px 0 0; color: var(--muted); font-size: 0.95rem; }
+.ruleset-chip { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); padding: 7px 11px; border-radius: 999px; max-width: 100%; overflow-wrap: anywhere; }
+.layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, 0.85fr); gap: 22px; align-items: start; }
+.board-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 22px; padding: 18px; box-shadow: 0 26px 60px rgba(0, 0, 0, 0.36); backdrop-filter: blur(12px); }
+.status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; min-height: 38px; flex-wrap: wrap; }
+.turn-badge { display: inline-flex; align-items: center; gap: 10px; padding: 7px 13px 7px 9px; border-radius: 999px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); font-weight: 650; letter-spacing: -0.01em; transition: border-color 0.2s, background 0.2s; }
+.turn-badge.win { border-color: rgba(255, 209, 102, 0.55); background: rgba(255, 209, 102, 0.09); color: #fff2cf; }
+.turn-badge.draw { border-color: var(--line-strong); color: var(--muted); }
+.move-count { font-family: var(--mono); font-size: 0.78rem; color: var(--faint); white-space: nowrap; }
+.board {
+  display: grid;
+  gap: clamp(6px, 1.1vw, 11px);
+  padding: clamp(8px, 1.4vw, 14px);
+  border-radius: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: radial-gradient(120% 100% at 20% 0%, rgba(255, 255, 255, 0.06) 0%, transparent 45%), linear-gradient(160deg, #172845 0%, #0e1a30 60%, #0b1528 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 -10px 30px rgba(0, 0, 0, 0.25);
+  --ghost: rgba(255, 255, 255, 0.2);
+}
+.board.turn-x { --ghost: rgba(255, 123, 108, 0.75); }
+.board.turn-o { --ghost: rgba(88, 207, 255, 0.75); }
+.cell {
+  position: relative; display: flex; align-items: center; justify-content: center;
+  aspect-ratio: 1 / 1; width: 100%; min-width: 0; padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.055); border-radius: clamp(10px, 1.8vw, 16px);
+  background: rgba(255, 255, 255, 0.035); color: inherit; font: inherit; appearance: none;
+  cursor: pointer; transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease, box-shadow 0.16s ease;
+}
+.cell.filled { cursor: default; background: rgba(255, 255, 255, 0.045); }
+.cell.blocked { background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.045) 0 6px, rgba(255, 255, 255, 0.015) 6px 12px); cursor: default; border-color: rgba(255, 255, 255, 0.04); }
+.cell.empty.placeable:hover, .cell.movable:hover { background: rgba(255, 255, 255, 0.085); border-color: rgba(255, 255, 255, 0.16); }
+.board:not(.locked) .cell.placeable:active { transform: scale(0.97); }
+.cell:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.cell:disabled { cursor: default; opacity: 1; }
+.cell.empty.placeable::after {
+  content: ""; position: absolute; width: 64%; aspect-ratio: 1 / 1; border-radius: 50%;
+  background: var(--ghost); opacity: 0; transform: scale(0.85);
+  transition: opacity 0.14s ease, transform 0.14s ease; pointer-events: none;
+}
+.board:not(.locked) .cell.empty.placeable:hover::after { opacity: 0.28; transform: scale(1); }
+.cell.movable { box-shadow: inset 0 0 0 2px rgba(255, 209, 102, 0.28); }
+.cell.selected { background: rgba(255, 209, 102, 0.13); box-shadow: inset 0 0 0 2px rgba(255, 209, 102, 0.75); }
+.cell.target { background: rgba(110, 231, 168, 0.12); box-shadow: inset 0 0 0 2px rgba(110, 231, 168, 0.65); }
+.disc { position: relative; display: block; width: 66%; aspect-ratio: 1 / 1; border-radius: 50%; flex: none; box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.45), inset 0 -4px 7px rgba(0, 0, 0, 0.32), 0 5px 10px rgba(0, 0, 0, 0.42); }
+.disc.x { background: radial-gradient(circle at 35% 28%, #ffc0b6 0%, var(--x) 42%, var(--x-2) 100%); }
+.disc.o { background: radial-gradient(circle at 35% 28%, #c4f1ff 0%, var(--o) 42%, var(--o-2) 100%); }
+.disc.draw { background: radial-gradient(circle at 35% 28%, #dbe6f5 0%, #8fa2bd 50%, #55677f 100%); }
+.disc.small { width: 18px; height: 18px; box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.4), 0 1px 3px rgba(0, 0, 0, 0.4); }
+.disc.tiny { width: 12px; height: 12px; box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.35), 0 1px 2px rgba(0, 0, 0, 0.35); }
+.cell.last-move .disc { box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.4), inset 0 1px 1px rgba(255, 255, 255, 0.45), inset 0 -4px 7px rgba(0, 0, 0, 0.32), 0 5px 10px rgba(0, 0, 0, 0.42); }
+.cell.affected .disc { animation: flipIn 0.5s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.cell.affected.empty { background: rgba(255, 209, 102, 0.09); }
+.cell.win .disc { animation: winPulse 1.15s ease-in-out infinite alternate; box-shadow: 0 0 0 3px var(--gold), 0 0 26px rgba(255, 209, 102, 0.62), inset 0 1px 1px rgba(255, 255, 255, 0.45), inset 0 -4px 7px rgba(0, 0, 0, 0.32); }
+@keyframes winPulse { from { transform: scale(1); } to { transform: scale(1.07); } }
+@keyframes flipIn { 0% { transform: rotateY(180deg) scale(0.55); filter: brightness(1.8); } 60% { transform: rotateY(0deg) scale(1.08); } 100% { transform: rotateY(0deg) scale(1); filter: brightness(1); } }
+.controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+.btn { appearance: none; border: 1px solid var(--line-strong); background: rgba(255, 255, 255, 0.05); color: var(--text); font: inherit; font-weight: 600; font-size: 0.88rem; padding: 9px 15px; border-radius: 11px; cursor: pointer; transition: background 0.15s, border-color 0.15s, transform 0.1s, opacity 0.15s; }
+.btn:hover { background: rgba(255, 255, 255, 0.09); border-color: rgba(148, 163, 184, 0.45); }
+.btn:active { transform: translateY(1px); }
+.btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.btn.primary { border-color: rgba(255, 123, 108, 0.55); background: linear-gradient(180deg, rgba(255, 123, 108, 0.28), rgba(255, 123, 108, 0.14)); }
+.btn.primary:hover { background: linear-gradient(180deg, rgba(255, 123, 108, 0.38), rgba(255, 123, 108, 0.2)); }
+.btn:disabled { opacity: 0.38; cursor: default; transform: none; }
+.btn[hidden] { display: none; }
+.mode-select { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; color: var(--muted); font-size: 0.82rem; }
+select { appearance: none; border: 1px solid var(--line-strong); background-color: rgba(12, 22, 40, 0.95); color: var(--text); font: inherit; font-size: 0.84rem; font-weight: 600; padding: 8px 28px 8px 11px; border-radius: 10px; cursor: pointer; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%; background-size: 5px 5px, 5px 5px; background-repeat: no-repeat; }
+select:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.mode-note { margin: 11px 2px 0; color: var(--faint); font-size: 0.79rem; line-height: 1.45; }
+.sidebar { display: flex; flex-direction: column; gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 15px 16px; backdrop-filter: blur(12px); }
+.card h2 { margin: 0 0 11px; font-size: 0.7rem; letter-spacing: 0.13em; text-transform: uppercase; color: var(--faint); font-weight: 700; }
+.scores { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.score { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 6px 9px; border-radius: 12px; background: var(--panel-2); border: 1px solid rgba(255, 255, 255, 0.045); font-size: 0.7rem; color: var(--faint); }
+.score strong { font-size: 1.35rem; line-height: 1.1; color: var(--text); font-variant-numeric: tabular-nums; }
+.score.x strong { color: #ffb1a7; }
+.score.o strong { color: #a5e6ff; }
+.rules { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 9px; }
+.rules li { color: var(--muted); font-size: 0.82rem; line-height: 1.5; padding-left: 13px; position: relative; }
+.rules li::before { content: ""; position: absolute; left: 0; top: 0.55em; width: 5px; height: 5px; border-radius: 50%; background: var(--faint); }
+.rules strong { color: var(--text); font-weight: 650; }
+.move-log { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; max-height: 168px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(148, 163, 184, 0.3) transparent; }
+.move-log li { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 0.76rem; color: var(--muted); padding: 4px 6px; border-radius: 7px; }
+.move-log li:last-child { background: rgba(255, 255, 255, 0.045); color: var(--text); }
+.move-log .num { color: var(--faint); width: 2.1em; text-align: right; }
+.move-log .coord { color: var(--text); font-weight: 650; }
+.move-log .flips { margin-left: auto; color: var(--gold); font-size: 0.7rem; }
+.empty-log { margin: 0; color: var(--faint); font-size: 0.8rem; }
+.empty-log[hidden] { display: none; }
+.footer { margin-top: 20px; color: var(--faint); font-size: 0.74rem; line-height: 1.6; text-align: center; }
+.footer code { font-family: var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.footer .hash { font-family: var(--mono); }
+.ruleset-block { margin-top: 12px; }
+.ruleset-block summary { cursor: pointer; color: var(--faint); font-size: 0.74rem; }
+.ruleset-block pre { margin: 8px 0 0; padding: 10px; background: rgba(8, 15, 28, 0.6); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; font-family: var(--mono); font-size: 0.68rem; line-height: 1.45; color: var(--muted); }
+@media (max-width: 880px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); align-items: start; }
+}
+@media (max-width: 560px) {
+  .shell { padding: 20px 12px 28px; }
+  .board-panel { padding: 12px; border-radius: 18px; }
+  .board { border-radius: 16px; gap: 6px; padding: 7px; }
+  .cell { border-radius: 10px; }
+  .status-row { margin-bottom: 10px; }
+  .mode-select { margin-left: 0; width: 100%; justify-content: space-between; }
+  .topbar { margin-bottom: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+"""
+
+
+_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>__TITLE__</title>
+  <style>
+__CSS__
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <h1>Play <span class="accent">Ruleset</span></h1>
+        <p class="subtitle">A playable page for a ruleset from the autogamer run <strong>__RUN_NAME__</strong></p>
+      </div>
+      <div class="ruleset-chip" title="Ruleset summary">__SUMMARY__</div>
+    </header>
+
+    <section class="layout">
+      <div class="board-panel">
+        <div class="status-row">
+          <div class="turn-badge" id="turnBadge" aria-live="polite">
+            <span class="disc small x" id="turnDisc"></span>
+            <span id="turnText">X to move</span>
+          </div>
+          <div class="move-count" id="moveCount">Move 0</div>
+        </div>
+
+        <div class="board turn-x" id="board" role="grid" aria-label="Game board"></div>
+
+        <div class="controls">
+          <button type="button" class="btn primary" id="newGameBtn">New game</button>
+          <button type="button" class="btn" id="undoBtn" disabled>Undo</button>
+          <button type="button" class="btn" id="swapBtn" hidden>Swap sides (pie rule)</button>
+          <label class="mode-select" for="modeSelect">
+            Opponent
+            <select id="modeSelect">
+              <option value="bot">Practice bot</option>
+              <option value="human">Two players</option>
+            </select>
+          </label>
+        </div>
+        <p class="mode-note" id="modeNote">You play X. The bot plays O with a small built-in heuristic — not the trained model.</p>
+      </div>
+
+      <aside class="sidebar">
+        <div class="card">
+          <h2>Score</h2>
+          <div class="scores">
+            <div class="score x"><span class="disc tiny x"></span><strong id="scoreX">0</strong><span>X wins</span></div>
+            <div class="score o"><span class="disc tiny o"></span><strong id="scoreO">0</strong><span>O wins</span></div>
+            <div class="score d"><span class="disc tiny draw"></span><strong id="scoreD">0</strong><span>draws</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>How to play</h2>
+          <ul class="rules">__RULES_HTML__</ul>
+          <details class="ruleset-block">
+            <summary>Ruleset details</summary>
+            <pre>__RULESET_JSON__</pre>
+          </details>
+        </div>
+
+        <div class="card">
+          <h2>Moves</h2>
+          <ol class="move-log" id="moveLog"></ol>
+          <p class="empty-log" id="emptyLog">No moves yet.</p>
+        </div>
+      </aside>
+    </section>
+
+    <footer class="footer">
+      Autogamer · ruleset <span class="hash" id="rulesetHash">__HASH__</span> · <code>__SUMMARY__</code>
+    </footer>
+  </main>
+  <script>window.__RULESET_DATA__ = __RULESET_JSON__;</script>
+  <script>
+__ENGINE_JS__
+  </script>
+  <script>
+__APP_JS__
+  </script>
+</body>
+</html>
+"""

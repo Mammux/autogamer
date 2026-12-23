@@ -16,6 +16,7 @@ from autogamer import __version__
 from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import evaluate_ruleset, full_config, proxy_config, verify_config
 from autogamer.html_report import generate_report
+from autogamer.play_page import generate_play_page
 from autogamer.report import (
     format_game,
     format_record,
@@ -281,6 +282,24 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_play(args: argparse.Namespace) -> int:
+    try:
+        path = generate_play_page(args.run_dir, args.hash, out_path=args.out)
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except KeyError as exc:
+        print(str(exc).strip("'"), file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(path)
+    if args.open:
+        webbrowser.open("file://" + os.path.abspath(path))
+    return 0
+
+
 def _cmd_replay(args: argparse.Namespace) -> int:
     store = RunStore(args.run_dir)
     rec = store.record_for(args.hash)
@@ -375,6 +394,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--hash", default=None, help="also print full details for this ruleset hash")
     sp.add_argument("--all", dest="valid_only", action="store_false", help="include invalid records")
     sp.set_defaults(func=_cmd_show)
+
+    sp = sub.add_parser("play", help="generate a standalone playable HTML page for any evaluated ruleset")
+    sp.add_argument("run_dir")
+    sp.add_argument("hash", help="ruleset hash from show")
+    sp.add_argument("--out", default=None, help="output HTML path (default: <run_dir>/play-<hash>.html)")
+    sp.add_argument("--open", action="store_true", help="open the generated page in the browser")
+    sp.set_defaults(func=_cmd_play)
 
     sp = sub.add_parser("replay", help="replay a saved sample game from a run")
     sp.add_argument("run_dir")
