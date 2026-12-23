@@ -68,6 +68,44 @@ def test_archive_keeps_best_per_bin():
     assert [r["ruleset_hash"] for r in arch.entries()] == ["b"]
 
 
+def test_descriptor_behavior_buckets_and_archive_keeps_all_bins():
+    rs = {"width": 4, "height": 4, "win_type": "line", "k": 3, "mode": "place"}
+    short = {
+        "valid": True, "ruleset": rs, "score": 0.5, "ruleset_hash": "s",
+        "descriptors": {"strong_mean_length": 5.0},
+        "criteria": {"balance": {"draw_rate": 0.0}},
+    }
+    long_high = {
+        "valid": True, "ruleset": rs, "score": 0.55, "ruleset_hash": "l",
+        "descriptors": {"strong_mean_length": 20.0},
+        "criteria": {"balance": {"draw_rate": 0.8}},
+    }
+    assert descriptor(short) != descriptor(long_high)
+    assert descriptor(short).endswith("|short|lowdraw")
+    assert descriptor(long_high).endswith("|long|highdraw")
+    arch = Archive(top_n=2)
+    assert arch.add(short)
+    assert arch.add(long_high)
+    # a third distinct behavioral bin beyond top_n is still kept for parent sampling
+    third = {
+        "valid": True,
+        "ruleset": {"width": 4, "height": 4, "win_type": "line", "k": 3, "mode": "place", "capture": "flip"},
+        "score": 0.2, "ruleset_hash": "t",
+        "descriptors": {"strong_mean_length": 10.0},
+        "criteria": {"balance": {"draw_rate": 0.2}},
+    }
+    assert arch.add(third)
+    assert len(arch.entries()) == 3
+    assert len(arch.top) == 2
+
+
+def test_search_with_full_exploration(tmp_path):
+    run_dir = str(tmp_path / "explore")
+    res = run_search(run_dir, _tiny_search(max_candidates=2, exploration_prob=1.0))
+    assert res["total_proxy"] >= 3
+    assert res["archive_bins"] >= 1
+
+
 def test_search_creates_archive_lineage_and_resumes(tmp_path):
     run_dir = str(tmp_path / "run")
     res = run_search(run_dir, _tiny_search())

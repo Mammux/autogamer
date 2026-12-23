@@ -1,4 +1,9 @@
-"""Quality-diversity archive of full evaluations."""
+"""Quality-diversity archive of full evaluations.
+
+Bins combine structural family descriptors with coarse behavioural descriptors
+(strong-play game length and draw rate), so the search keeps incumbents from
+several styles of game instead of only the highest-scoring family.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +23,34 @@ def descriptor(record: dict[str, Any]) -> str:
     initial = rs.get("initial", "none")
     misere = "misere" if rs.get("misere") else "normal"
     pie = "pie" if rs.get("pie_rule") else "nopie"
-    return f"{size}|{win_type}{k}|{mode}|{has_movement}|cap={capture}|init={initial}|{misere}|{pie}"
+    asymmetric = "asym" if (
+        rs.get("p0_rules") is not None and rs.get("p1_rules") is not None
+    ) else "sym"
+
+    d = record.get("descriptors") or {}
+    length = d.get("strong_mean_length")
+    try:
+        length = float(length)
+    except (TypeError, ValueError):
+        length_bucket = "len=?"
+    else:
+        length_bucket = "short" if length < 8 else ("medium" if length < 16 else "long")
+
+    criteria = record.get("criteria") or {}
+    draw = ((criteria.get("balance") or {}).get("draw_rate"))
+    if draw is None:
+        draw = ((criteria.get("decisiveness") or {}).get("draw_rate"))
+    try:
+        draw = float(draw)
+    except (TypeError, ValueError):
+        draw_bucket = "draw=?"
+    else:
+        draw_bucket = "lowdraw" if draw < 0.15 else ("middraw" if draw < 0.5 else "highdraw")
+
+    return (
+        f"{size}|{win_type}{k}|{mode}|{has_movement}|cap={capture}|init={initial}|"
+        f"{misere}|{pie}|{asymmetric}|{length_bucket}|{draw_bucket}"
+    )
 
 
 class Archive:
@@ -38,13 +70,13 @@ class Archive:
         if cur is not None and cur.get("score", 0.0) >= record.get("score", 0.0):
             return False
         self.bins[key] = record
-        # rebuild top list from bins (unique by hash)
         by_hash = {r["ruleset_hash"]: r for r in self.bins.values()}
         self.top = sorted(by_hash.values(), key=lambda r: r.get("score", 0.0), reverse=True)[: self.top_n]
         return True
 
     def entries(self) -> list[dict[str, Any]]:
-        return list(self.top)
+        """All bin incumbents (not just the global top list)."""
+        return sorted(self.bins.values(), key=lambda r: r.get("score", 0.0), reverse=True)
 
     def __len__(self) -> int:
         return len(self.bins)

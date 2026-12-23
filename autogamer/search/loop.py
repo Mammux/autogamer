@@ -7,6 +7,7 @@ shared cache; workers only run evaluations and return records.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
@@ -28,7 +29,7 @@ from autogamer.rules import (
     ruleset_hash,
     ruleset_to_dict,
 )
-from .archive import Archive
+from .archive import Archive, descriptor
 from .cache import EvalCache, config_fingerprint
 from .store import RunStore
 from .worker import error_record, evaluate_worker
@@ -64,6 +65,7 @@ class SearchConfig:
     min_full_seconds: float = 6.0
     initial_full_estimate: float = 14.0
     parent_temperature: float = 0.12
+    exploration_prob: float = 0.3
     workers: int = 1
     cache_path: str | None = None
 
@@ -115,6 +117,15 @@ def run_search(
     proxy_by_hash: dict[str, dict[str, Any]] = {
         r["ruleset_hash"]: r for r in store.records(fidelity="proxy", valid_only=True)
     }
+    bin_counts: dict[str, int] = {}
+    counted_valid: set[str] = set()
+    for rec in store.records(valid_only=True):
+        rh = rec.get("ruleset_hash", "")
+        if rh in counted_valid:
+            continue
+        counted_valid.add(rh)
+        key = descriptor(rec)
+        bin_counts[key] = bin_counts.get(key, 0) + 1
     full_durations: list[float] = []
     for rec in store.records(fidelity="full"):
         d = rec.get("duration_s")
@@ -169,6 +180,10 @@ def run_search(
                 full_durations.append(float(rec.get("duration_s", 0.0)))
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
+        if rec.get("valid") and h not in counted_valid:
+            counted_valid.add(h)
+            bkey = descriptor(rec)
+            bin_counts[bkey] = bin_counts.get(bkey, 0) + 1
         if fidelity == "proxy":
             counters["proxy"] += 1
             if rec.get("valid"):
@@ -236,19 +251,34 @@ def run_search(
 
     def propose_candidate() -> tuple[Ruleset, str, str | None, dict[str, Any]] | None:
         for _ in range(25):
-            entries = archive.entries()
-            if not entries:
-                entries = sorted(
-                    proxy_by_hash.values(), key=lambda r: r.get("score", 0.0), reverse=True
-                )[:20]
+            archive_entries = archive.entries()
+            entries = archive_entries if archive_entries else list(proxy_by_hash.values())
             do_restart = (not entries) or rng.random() < cfg.restart_prob
             parent_rec: dict[str, Any] | None = None
             if not do_restart:
-                scores = np.array([e.get("score", 0.0) for e in entries], dtype=float)
-                z = (scores - scores.max()) / max(1e-6, cfg.parent_temperature)
-                probs = np.exp(z)
-                probs /= probs.sum()
-                parent_rec = entries[int(rng.choice(len(entries), p=probs))]
+                if rng.random() < cfg.exploration_prob:
+                    # novelty-weighted pick across all archive bins (or the proxy pool
+                    # before full incumbents exist): rarer behavioral bins are favoured.
+                    weights = np.array(
+                        [
+                            1.0 / math.sqrt(1.0 + bin_counts.get(descriptor(e), 0))
+                            for e in entries
+                        ],
+                        dtype=float,
+                    )
+                    probs = weights / weights.sum()
+                    parent_rec = entries[int(rng.choice(len(entries), p=probs))]
+                else:
+                    exploit_entries = entries
+                    if not archive_entries:
+                        exploit_entries = sorted(
+                            entries, key=lambda r: r.get("score", 0.0), reverse=True
+                        )[:20]
+                    scores = np.array([e.get("score", 0.0) for e in exploit_entries], dtype=float)
+                    z = (scores - scores.max()) / max(1e-6, cfg.parent_temperature)
+                    probs = np.exp(z)
+                    probs /= probs.sum()
+                    parent_rec = exploit_entries[int(rng.choice(len(exploit_entries), p=probs))]
             if parent_rec is None:
                 cand = random_ruleset(rng)
                 ph: str | None = None
