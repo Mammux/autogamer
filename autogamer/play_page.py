@@ -97,16 +97,33 @@ def _capture_text(spec: PlayerRules) -> str:
 
 
 def _move_text(spec: PlayerRules, mode: str) -> str:
+    has_place = spec.placement is not None
+    has_move = spec.movement is not None
     if mode == "place":
-        return f"on your turn, {_placement_text(spec)}"
+        return f"on your turn, {_placement_text(spec)}" if has_place else "you have no legal moves"
     if mode == "move":
-        return f"on your turn, {_movement_text(spec)}"
+        return f"on your turn, {_movement_text(spec)}" if has_move else "you have no legal moves"
     if mode == "both":
-        return f"on your turn, either {_placement_text(spec)} or {_movement_text(spec)}"
-    return (
-        f"while any legal placement exists, {_placement_text(spec)}; once no placement is possible, "
-        f"on each turn {_movement_text(spec)} instead"
-    )
+        if has_place and has_move:
+            return f"on your turn, either {_placement_text(spec)} or {_movement_text(spec)}"
+        if has_place:
+            return f"on your turn, {_placement_text(spec)}"
+        if has_move:
+            return f"on your turn, {_movement_text(spec)}"
+        return "you have no legal moves"
+    if has_place and has_move:
+        return (
+            f"while any legal placement exists, {_placement_text(spec)}; once no placement is possible, "
+            f"on each turn {_movement_text(spec)} instead"
+        )
+    if has_place:
+        return (
+            f"while any legal placement exists, {_placement_text(spec)}; "
+            f"once no placement is possible, you have no legal moves"
+        )
+    if has_move:
+        return f"on your turn, {_movement_text(spec)} (placement is not available)"
+    return "you have no legal moves"
 
 
 def _rules_bullets(rs: Ruleset) -> list[str]:
@@ -125,18 +142,28 @@ def _rules_bullets(rs: Ruleset) -> list[str]:
         )
 
     mode = rs.mode
-    if same:
-        moves = _move_text(s0, mode)
-        bullets.append(f"<strong>Moves:</strong> {_esc(moves[0].upper() + moves[1:])}.")
+    t0 = _move_text(s0, mode)
+    t1 = _move_text(s1, mode)
+    if same or t0 == t1:
+        bullets.append(f"<strong>Moves:</strong> {_esc(t0[0].upper() + t0[1:])}.")
     else:
-        parts = [f"{label}: {_esc(_move_text(spec, mode))}" for label, spec in (("X", s0), ("O", s1))]
-        bullets.append(f"<strong>Moves</strong> ({_esc(mode)}): " + "; ".join(parts) + ".")
-    if mode == "place_then_move":
         bullets.append(
-            "<strong>Turn phases:</strong> placement comes first. Movement only becomes available "
-            "after no legal placement exists for the player to move (with unrestricted placement "
-            "that means a full board); a game may end before that happens."
+            f"<strong>Moves</strong> ({_esc(mode)}): X — {_esc(t0)}; O — {_esc(t1)}."
         )
+    any_movement = s0.movement is not None or s1.movement is not None
+    if mode == "place_then_move":
+        if any_movement:
+            bullets.append(
+                "<strong>Turn phases:</strong> placement comes first. Movement only becomes available "
+                "after no legal placement exists for the player to move (with unrestricted placement "
+                "that means a full board); a game may end before that happens. A player without a "
+                "movement rule has no legal moves once placement is no longer possible."
+            )
+        else:
+            bullets.append(
+                "<strong>Turn phases:</strong> placement comes first; when no legal placement exists, "
+                "the player to move has no legal moves."
+            )
 
     if same:
         if s0.capture:
@@ -164,7 +191,7 @@ def _rules_bullets(rs: Ruleset) -> list[str]:
     end_bits: list[str] = []
     if rs.win_type in ("line", "group"):
         end_bits.append("completing the line or group wins immediately (unless misère, where completing it loses)")
-        if mode == "place":
+        if not any_movement:
             end_bits.append("a full board without a winner is a draw")
         else:
             end_bits.append("a player with no legal moves loses")

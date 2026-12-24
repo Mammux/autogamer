@@ -102,6 +102,22 @@ def test_place_then_move_rules_wording_and_phase_indicator():
     assert "Completing a line or group wins immediately" in text or "completing the line or group wins immediately" in text
 
 
+def test_both_mode_without_movement_reads_cleanly():
+    from autogamer.rules import PlayerRules, Ruleset, with_player_rules
+
+    rs = with_player_rules(
+        Ruleset(width=5, height=5, mode="both", placement="any", movement=None, max_turns=50),
+        PlayerRules(k=4, directions=("h",), placement="any", movement=None),
+        PlayerRules(k=4, directions=("v",), placement="any", movement=None),
+    )
+    text = render_play_page(_record(rs, summary="both asymmetric"), run_name="demo")
+    assert "either place a stone" not in text
+    assert "cannot move stones" not in text
+    assert "Moves:" in text and "place a stone on any empty square" in text
+    # identical move text for both players is only stated once
+    assert "Moves (both)" not in text
+
+
 def test_play_cli(tmp_path, capsys):
     run_dir = str(tmp_path / "run")
     store = RunStore(run_dir)
