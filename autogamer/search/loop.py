@@ -23,13 +23,22 @@ from autogamer.rules import (
     BUILTINS,
     Ruleset,
     canonical_ruleset,
-    propose_mutation_named,
     random_ruleset,
-    ruleset_from_dict,
-    ruleset_hash,
     ruleset_to_dict,
 )
 from autogamer.rules.complexity import rule_complexity
+from autogamer.rules.program import (
+    canonical_program,
+    program_from_ruleset,
+    program_hash,
+    ruleset_from_program,
+)
+from autogamer.rules.search_mutate import (
+    canonicalize_program_for_search,
+    program_family,
+    program_from_record,
+    propose_program_mutation,
+)
 from .archive import Archive, archive_key
 from .cache import EvalCache, config_fingerprint
 from .store import RunStore
@@ -93,6 +102,15 @@ def _ruleset_family(rs: Ruleset) -> str:
     return "classic"
 
 
+def record_key(rec: dict[str, Any]) -> str:
+    """Primary search identity of an evaluation record."""
+    return str(rec.get("program_hash") or rec.get("ruleset_hash") or "")
+
+
+def builtin_program(rs: Ruleset) -> dict[str, Any]:
+    return canonicalize_program_for_search(program_from_ruleset(canonical_ruleset(rs)))
+
+
 def _record_family(rec: dict[str, Any]) -> str:
     rsd = rec.get("ruleset") or {}
     if rsd.get("mode") == "go":
@@ -145,14 +163,16 @@ def run_search(
     known = store.known_hashes()
     archive = Archive()
     for rec in store.records(fidelity="full", valid_only=True):
+        known.add(record_key(rec))
         archive.add(rec)
-    proxy_by_hash: dict[str, dict[str, Any]] = {
-        r["ruleset_hash"]: r for r in store.records(fidelity="proxy", valid_only=True)
-    }
+    proxy_by_hash: dict[str, dict[str, Any]] = {}
+    for rec in store.records(fidelity="proxy", valid_only=True):
+        known.add(record_key(rec))
+        proxy_by_hash[record_key(rec)] = rec
     bin_counts: dict[str, int] = {}
     counted_valid: set[str] = set()
     for rec in store.records(valid_only=True):
-        rh = rec.get("ruleset_hash", "")
+        rh = record_key(rec)
         if rh in counted_valid:
             continue
         counted_valid.add(rh)
@@ -235,6 +255,9 @@ def run_search(
                 dur = float(rec.get("duration_s", 0.0))
                 full_durations.append(dur)
                 full_durations_by_family.setdefault(fam, []).append(dur)
+        if not rec.get("program_hash") or not rec.get("ruleset_hash"):
+            rec["program_hash"] = h
+            rec["ruleset_hash"] = h
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
         # Adaptive operator weights: reward operators behind successful full
@@ -278,19 +301,22 @@ def run_search(
         return rec
 
     def submit(
-        rs: Ruleset,
+        program: dict[str, Any],
         fidelity: str,
         parent_hash: str | None = None,
         mutation: dict[str, Any] | None = None,
         precomputed_hash: str | None = None,
     ) -> tuple[Future, dict[str, Any]]:
-        h = precomputed_hash or ruleset_hash(rs)
+        prog = canonical_program(program)
+        h = precomputed_hash or program_hash(prog)
         known.add(h)
-        family = _ruleset_family(rs)
+        family = program_family(prog)
         eval_cfg = family_config(family, fidelity)
         fp = config_fingerprint(eval_cfg)
+        rs = ruleset_from_program(prog)
         rs_dict = ruleset_to_dict(rs)
         task = {
+            "program": prog,
             "ruleset": rs_dict,
             "hash": h,
             "fidelity": fidelity,
@@ -308,6 +334,7 @@ def run_search(
                 fut.set_result({"record": cached, "from_cache": True})
         if fut is None:
             payload = {
+                "program": prog,
                 "ruleset": rs_dict,
                 "config": eval_cfg.to_dict(),
                 "model_dir": model_dir if fidelity in ("full", "verified") else None,
@@ -327,12 +354,14 @@ def run_search(
             else:
                 raw, from_cache = out, False
         except BaseException as exc:
-            raw = error_record(task["ruleset"], task["config"].to_dict(), exc)
+            raw = error_record(
+                task.get("ruleset"), task["config"].to_dict(), exc, program=task.get("program")
+            )
             raw["duration_s"] = 0.0
             from_cache = False
         return handle_result(task, raw, from_cache)
 
-    def propose_candidate() -> tuple[Ruleset, str, str | None, dict[str, Any]] | None:
+    def propose_candidate() -> tuple[dict[str, Any], str, str | None, dict[str, Any]] | None:
         for _ in range(25):
             archive_entries = archive.entries()
             entries = archive_entries if archive_entries else list(proxy_by_hash.values())
@@ -379,34 +408,39 @@ def run_search(
                     probs /= probs.sum()
                     parent_rec = exploit_entries[int(rng.choice(len(exploit_entries), p=probs))]
             if parent_rec is None:
-                cand = random_ruleset(rng)
+                cand_rs = random_ruleset(rng)
+                cand_prog = canonicalize_program_for_search(
+                    program_from_ruleset(canonical_ruleset(cand_rs))
+                )
+                if cfg.max_complexity_score is not None and cfg.max_complexity_score >= 0:
+                    if rule_complexity(ruleset_from_program(cand_prog))["score"] > cfg.max_complexity_score:
+                        continue
                 ph: str | None = None
                 mut: dict[str, Any] = {"type": "random"}
             else:
-                parent_rs = ruleset_from_dict(parent_rec["ruleset"])
-                res = propose_mutation_named(
-                    parent_rs,
+                parent_prog = program_from_record(parent_rec)
+                res = propose_program_mutation(
+                    parent_prog,
                     rng,
                     operator_weights=operator_weights if cfg.adapt_operators else None,
                     n_ops=1 if local else None,
+                    max_complexity_score=cfg.max_complexity_score,
                 )
                 if res is None:
                     continue
-                cand, ops_used = res
-                ph = parent_rec["ruleset_hash"]
+                cand_prog, ops_used = res
+                parent_rs = ruleset_from_program(parent_prog)
+                cand_rs = ruleset_from_program(cand_prog)
+                ph = record_key(parent_rec)
                 mut = {
                     "type": "refine" if local else "mutate",
                     "ops": ops_used,
-                    "changed": _diff_rulesets(parent_rs, cand),
+                    "changed": _diff_rulesets(parent_rs, cand_rs),
                 }
-            cand = canonical_ruleset(cand)
-            if cfg.max_complexity_score is not None and cfg.max_complexity_score >= 0:
-                if rule_complexity(cand)["score"] > cfg.max_complexity_score:
-                    continue
-            h = ruleset_hash(cand)
+            h = program_hash(cand_prog)
             if h in known:
                 continue
-            return cand, h, ph, mut
+            return cand_prog, h, ph, mut
         return None
 
     try:
@@ -422,13 +456,14 @@ def run_search(
             if remaining() <= 0 and (seed_records or seed_futures):
                 break
             rs = BUILTINS[name]
-            h = ruleset_hash(rs)
+            prog = builtin_program(rs)
+            h = program_hash(prog)
             if store.has(h, "proxy"):
                 rec = store.record_for(h, "proxy")
                 if rec is not None:
                     seed_records.append(rec)
                 continue
-            fut, _task = submit(rs, "proxy")
+            fut, _task = submit(prog, "proxy", mutation={"type": "seed"})
             seed_futures.append(fut)
         if seed_futures:
             wait(seed_futures, return_when=ALL_COMPLETED)
@@ -448,13 +483,13 @@ def run_search(
         for rec in valid_seeds[: cfg.seed_full_top]:
             if remaining() < est_full() * 0.7:
                 break
-            h = rec["ruleset_hash"]
+            h = record_key(rec)
             if store.has(h, "full"):
                 cached_full = store.record_for(h, "full")
                 if cached_full is not None:
                     archive.add(cached_full)
                 continue
-            submit(ruleset_from_dict(rec["ruleset"]), "full", precomputed_hash=h)
+            submit(program_from_record(rec), "full", precomputed_hash=h, mutation={"type": "seed"})
         if inflight:
             wait(list(inflight.keys()), return_when=ALL_COMPLETED)
             for fut in list(inflight.keys()):
@@ -476,14 +511,14 @@ def run_search(
                     or len(pending) >= cfg.promote_batch
                 )
                 if ready:
-                    best_rs = ruleset_from_dict(best["ruleset"])
-                    if remaining() >= est_full(_ruleset_family(best_rs)) * 0.7:
+                    best_prog = program_from_record(best)
+                    if remaining() >= est_full(program_family(best_prog)) * 0.7:
                         pending.clear()
-                        h = best["ruleset_hash"]
+                        h = record_key(best)
                         if not store.has(h, "full"):
                             meta = proposal_meta.get(h, {})
                             submit(
-                                best_rs,
+                                best_prog,
                                 "full",
                                 parent_hash=meta.get("parent_hash"),
                                 mutation=meta.get("mutation"),
@@ -499,9 +534,9 @@ def run_search(
                 proposal = propose_candidate()
                 if proposal is None:
                     break
-                cand, h, ph, mut = proposal
+                cand_prog, h, ph, mut = proposal
                 started += 1
-                submit(cand, "proxy", ph, mut, precomputed_hash=h)
+                submit(cand_prog, "proxy", ph, mut, precomputed_hash=h)
 
             if not inflight:
                 break

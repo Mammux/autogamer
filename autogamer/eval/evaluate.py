@@ -26,8 +26,11 @@ from autogamer.rules.complexity import rule_complexity
 from autogamer.rules.program import (
     IR_SCHEMA,
     IR_SCHEMA_VERSION,
+    canonical_program,
     program_from_ruleset,
     program_hash,
+    ruleset_from_program,
+    validate_program,
 )
 from autogamer.rules.schema import summary
 from autogamer.rules.validate import validate_ruleset
@@ -295,10 +298,22 @@ def _jsonable(obj: Any) -> Any:
     return obj
 
 
-def _invalid_record(rs: Ruleset, cfg: EvalConfig, errors: list[str], stats: dict) -> dict[str, Any]:
+def _invalid_record(
+    rs: Ruleset,
+    cfg: EvalConfig,
+    errors: list[str],
+    stats: dict,
+    program: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prog = program if program is not None else program_from_ruleset(rs)
+    p_hash = program_hash(prog)
+    legacy_hash = ruleset_hash(rs)
     return _jsonable(
         {
-            "ruleset_hash": ruleset_hash(rs),
+            "ruleset_hash": p_hash,
+            "program_hash": p_hash,
+            "legacy_ruleset_hash": legacy_hash,
+            "program": prog,
             "ruleset": ruleset_to_dict(rs),
             "summary": summary(rs),
             "valid": False,
@@ -322,20 +337,46 @@ def evaluate_ruleset(
     model_dir: str | None = None,
     progress: Callable[[str], None] | None = None,
     model_config_override: dict | None = None,
+    program: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate, train and score one ruleset.
+    """Validate, train and score one ruleset (or canonical rule program).
 
     Returns a JSON-serializable record.  If ``model_dir`` is given the final
-    checkpoint of each seed is saved there as ``<hash>_s<seed>.pt``.
+    checkpoint of each seed is saved there as ``<program_hash>_s<seed>.pt``.
+    Records carry the canonical ``program``/``program_hash`` as the primary
+    identity, plus a legacy ``ruleset``/``legacy_ruleset_hash`` projection.
     """
     cfg = cfg or full_config()
     rs_canon = canonical_ruleset(rs)
+    if program is None:
+        prog = program_from_ruleset(rs_canon)
+    else:
+        prog = canonical_program(program)
+        perrs = validate_program(prog)
+        if perrs:
+            return _invalid_record(rs_canon, cfg, perrs, {}, program=prog)
+        try:
+            rs_canon = canonical_ruleset(ruleset_from_program(prog))
+            if canonical_program(program_from_ruleset(rs_canon)) != prog:
+                return _invalid_record(
+                    rs_canon,
+                    cfg,
+                    ["rule program is not representable by the engine compatibility layer"],
+                    {},
+                    program=prog,
+                )
+        except Exception as exc:
+            return _invalid_record(
+                rs_canon, cfg, [f"invalid rule program: {exc}"], {}, program=prog
+            )
+    p_hash = program_hash(prog)
+    legacy_hash = ruleset_hash(rs_canon)
     ok, errors, stats = validate_ruleset(rs_canon, playouts=cfg.playouts, seed=cfg.seed_base)
     if not ok:
-        return _invalid_record(rs_canon, cfg, errors, stats)
+        return _invalid_record(rs_canon, cfg, errors, stats, program=prog)
 
     compiled = compile_rules(rs_canon)
-    r_hash = ruleset_hash(rs_canon)
+    r_hash = p_hash
     if progress:
         progress(f"[{r_hash}] {summary(rs_canon)}")
 
@@ -636,6 +677,9 @@ def evaluate_ruleset(
     last_train_stats = trained[-1].stats[-1] if trained and trained[-1].stats else {}
     record = {
         "ruleset_hash": r_hash,
+        "program_hash": r_hash,
+        "legacy_ruleset_hash": legacy_hash,
+        "program": prog,
         "ruleset": ruleset_to_dict(rs_canon),
         "summary": summary(rs_canon),
         "valid": True,
@@ -732,7 +776,7 @@ def evaluate_ruleset(
             "rule_program": {
                 "schema": IR_SCHEMA,
                 "version": IR_SCHEMA_VERSION,
-                "hash": program_hash(program_from_ruleset(rs_canon)),
+                "hash": p_hash,
             },
             "trajectory": traj,
             "random": stats,

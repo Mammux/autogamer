@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from autogamer.rules.expr import primitive_names
+
 CRITERIA_ORDER = ("depth", "skill", "balance", "decisiveness", "tension", "diversity")
 
 
@@ -81,7 +83,22 @@ def behavior_key(record: dict[str, Any]) -> str:
         div_bucket = "rep" if div < 0.6 else ("mixed" if div < 0.9 else "rich")
     complexity = (d.get("complexity") or {}).get("label")
     cx_bucket = f"cx={complexity}" if complexity else "cx=?"
-    return f"{dead_bucket}|{ten_bucket}|{div_bucket}|{cx_bucket}"
+    prog = record.get("program") or {}
+    trigger_ids = sorted(
+        str(t.get("id")) for t in prog.get("triggers", []) if isinstance(t, dict)
+    )
+    prims: set[str] = set()
+    for key in ("objectives", "legality", "scoring"):
+        for entry in prog.get(key, []) or []:
+            for field in ("when", "value"):
+                if isinstance(entry, dict) and entry.get(field) is not None:
+                    prims |= primitive_names(entry[field])
+    module_sig = (
+        "mods=" + (",".join(trigger_ids) or "none") + ";ops=" + (",".join(sorted(prims)) or "none")
+        if prog
+        else "mods=?"
+    )
+    return f"{dead_bucket}|{ten_bucket}|{div_bucket}|{cx_bucket}|{module_sig}"
 
 
 def archive_key(record: dict[str, Any]) -> str:

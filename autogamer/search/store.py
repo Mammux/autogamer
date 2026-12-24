@@ -54,9 +54,28 @@ class RunStore:
                 created_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_ratings_hash ON ratings(ruleset_hash);
+            CREATE TABLE IF NOT EXISTS hash_aliases (
+                alias TEXT PRIMARY KEY,
+                primary_hash TEXT NOT NULL
+            );
             """
         )
         self.conn.commit()
+
+    def resolve_hash(self, value: str) -> str:
+        row = self.conn.execute(
+            "SELECT primary_hash FROM hash_aliases WHERE alias=?", (value,)
+        ).fetchone()
+        return str(row["primary_hash"]) if row else value
+
+    def _register_alias(self, alias: str | None, primary: str) -> None:
+        if not alias or alias == primary:
+            return
+        self.conn.execute(
+            "INSERT INTO hash_aliases(alias, primary_hash) VALUES (?, ?) "
+            "ON CONFLICT(alias) DO UPDATE SET primary_hash=excluded.primary_hash",
+            (alias, primary),
+        )
 
     def close(self) -> None:
         self.conn.close()
@@ -78,7 +97,7 @@ class RunStore:
         parent_hash: str | None = None,
         mutation: dict[str, Any] | None = None,
     ) -> None:
-        h = record["ruleset_hash"]
+        h = str(record.get("program_hash") or record["ruleset_hash"])
         now = time.time()
         self.conn.execute(
             "INSERT INTO rulesets(hash, json, summary, created_at) VALUES (?, ?, ?, ?) "
@@ -97,18 +116,23 @@ class RunStore:
                 now,
             ),
         )
+        self._register_alias(record.get("legacy_ruleset_hash"), h)
+        self._register_alias(record.get("ruleset_hash"), h)
+        self._register_alias(record.get("program_hash"), h)
         if parent_hash is not None or mutation is not None:
+            parent_resolved = self.resolve_hash(parent_hash) if parent_hash else None
             self.conn.execute(
                 "INSERT INTO lineage(child_hash, parent_hash, mutation) VALUES (?, ?, ?) "
                 "ON CONFLICT(child_hash) DO UPDATE SET parent_hash=excluded.parent_hash, mutation=excluded.mutation",
-                (h, parent_hash, json.dumps(mutation or {})),
+                (h, parent_resolved, json.dumps(mutation or {})),
             )
         self.conn.commit()
 
     def has(self, ruleset_hash: str, fidelity: str) -> bool:
+        h = self.resolve_hash(ruleset_hash)
         row = self.conn.execute(
             "SELECT 1 FROM evaluations WHERE ruleset_hash=? AND fidelity=? LIMIT 1",
-            (ruleset_hash, fidelity),
+            (h, fidelity),
         ).fetchone()
         return row is not None
 
@@ -129,7 +153,7 @@ class RunStore:
             params.append(fidelity)
         if hash_ is not None:
             clauses.append("ruleset_hash=?")
-            params.append(hash_)
+            params.append(self.resolve_hash(hash_))
         if valid_only:
             clauses.append("valid=1")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -164,6 +188,7 @@ class RunStore:
         return recs[:n]
 
     def lineage(self, child_hash: str) -> dict[str, Any] | None:
+        child_hash = self.resolve_hash(child_hash)
         row = self.conn.execute(
             "SELECT child_hash, parent_hash, mutation FROM lineage WHERE child_hash=?",
             (child_hash,),

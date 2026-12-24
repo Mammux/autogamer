@@ -323,6 +323,17 @@ recalibrated if the learner changes.
 
 ## Search loop
 
+- **Program-primary representation**: search, lineage, archive, deduplication, cache keys and
+  candidate identity use the canonical versioned rule program (`program_hash`). Evaluation records
+  store `program`/`program_hash` as the primary identity plus the verified legacy `ruleset`/
+  `legacy_ruleset_hash` projection; `ruleset_hash` in search records is the primary program hash,
+  and legacy hashes resolve through a store alias table for compatibility with `play`, `show` and
+  `rate`. Every proposal must round-trip exactly through the engine compatibility projection.
+- **Program-centric mutation**: the loop mutates canonical programs via
+  `propose_program_mutation`, mixing the full structured operator suite (family conversion,
+  mechanics, pieces/Go and expression-objective AST edits) with program-native module operators
+  (Go trigger parameter edits and piece `royal_check` legality toggles). Program hashes and
+  trigger/primitive module signatures feed archive behavioral bins.
 - **Proxy** evaluation (default 8 rounds, 1 seed, 14–20 arena games, 5k solver cap, ~1–3 s) screens
   fresh mutations; **full** evaluation (16 rounds, 2 seeds, 28–40 arena games, 20k solver cap,
   ~8–20 s) runs for seed builtins and promoted candidates.
@@ -401,7 +412,7 @@ parallel worker and shared-cache machinery as search.
 
 ```
 runs/<name>/
-  state.sqlite                 rulesets, evaluations (proxy/full/verified), lineage, ratings, meta
+  state.sqlite                 programs/rulesets, evaluations (proxy/full/verified), hash aliases, lineage, ratings, meta
   models/<hash>_s<seed>.pt     final models of full evaluations
   models/verified/<hash>_s*.pt final models of verification runs
   report.html, play-<hash>.html generated pages (when requested)
@@ -452,8 +463,11 @@ tic-tac-toe and running on piece/Go rulesets, solver/ratings/metrics, parallel w
 cache reuse, verification/ranking reporting, HTML report generation, generic play-page generation
 (including piece and Go rules text/rulesets), tiny end-to-end search/evaluation with resume,
 `show`, and `replay`, plus mutation coverage across classic/Go/piece families, family conversions,
-combined piece/Go objectives and family-specific search profiles. The embedded JS engine is
-cross-checked against Python on random games for piece, Go and combined-objective rulesets. The embedded JavaScript engine
+combined piece/Go objectives and family-specific search profiles, bounded expression ASTs and
+bytecode VM, canonical rule-program round trips, program-native mutations/round trips, piece
+check/royal-safety rules, program-primary search records/lineage/aliases and rule-context learner
+features. The embedded JS engine is cross-checked against Python on random games for piece, Go and
+combined-objective rulesets, expression objectives and check mode. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
 transitions) and the page UI was exercised with a DOM stub.
 

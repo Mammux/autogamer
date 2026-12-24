@@ -79,6 +79,7 @@ def verify_run(
                 log(f"verified {h} score={hit.get('score', 0.0):.3f} (cached) {rec.get('summary', '')}")
                 continue
             payload = {
+                "program": rec.get("program"),
                 "ruleset": rec["ruleset"],
                 "config": cfg.to_dict(),
                 "model_dir": models_dir,
