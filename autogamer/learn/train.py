@@ -1,18 +1,13 @@
-"""Self-play Q-learning with minimax backups (no search).
+"""No-search Q-learning and AlphaZero-style PUCT self-play training.
 
-The small network outputs a Q-value for every legal action plus an auxiliary
-state value.  A round collects a fixed number of games with an epsilon-greedy
-current network facing:
+Two trainers share the same policy/value network and checkpoint format:
 
-* itself (both seats), pure self-play
-* a uniform-random opponent
-* a uniformly chosen older checkpoint
-
-Decisions made by the current network go into a replay buffer.  Each update
-regresses ``Q(s, a)`` on ``r - gamma * max_{a'} Q_target(s', a')`` (the minus
-sign because turns alternate and values are from the mover's perspective) and
-the value head on the eventual game outcome.  A checkpoint is stored after
-every round.  The behavior policy is epsilon-greedy; evaluation uses argmax.
+* ``algorithm="q"`` (default) keeps the fast no-search Q learner: epsilon-greedy
+  current-network self-play with mixed random/past opponents, regressing action
+  logits on the eventual outcome (or a bounded Q backup).
+* ``algorithm="alphazero"`` runs PUCT MCTS from the current policy/value network
+  for every self-play move, records visit-count policy targets, and trains the
+  policy head with cross-entropy and the value head with outcome MSE.
 """
 
 from __future__ import annotations
@@ -35,6 +30,7 @@ from autogamer.engine.game import (
     step,
 )
 from .features import batch_features, feature_shapes
+from .mcts import root_policy, run_mcts, select_root_action
 from .model import PolicyValueNet, default_model_config
 
 
@@ -63,6 +59,17 @@ class TrainingConfig:
     emb: int | None = None
     hidden: int | None = None
     qk_dim: int | None = None
+    # trainer selection and AlphaZero-style search settings
+    algorithm: str = "q"  # "q" or "alphazero"
+    search_sims: int = 8
+    c_puct: float = 1.5
+    dirichlet_alpha: float = 0.3
+    dirichlet_eps: float = 0.25
+    temperature: float = 1.0
+    temperature_moves: int = 6
+    temperature_final: float = 0.0
+    policy_coef: float = 1.0
+    az_value_coef: float = 1.0
 
 
 @dataclass
@@ -301,6 +308,158 @@ def _rollout(
     return entries, stats
 
 
+def _rollout_alphazero(
+    model: PolicyValueNet,
+    compiled: CompiledRules,
+    cfg: TrainingConfig,
+    rng: np.random.Generator,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Pure self-play with PUCT MCTS and visit-count policy targets."""
+    n_games = int(cfg.games_per_round)
+    games: list[dict[str, Any]] = []
+    active: list[dict[str, Any]] = []
+    for _ in range(n_games):
+        st = initial_state(compiled)
+        rec: dict[str, Any] = {"state": st, "decisions": []}
+        games.append(rec)
+        if st.result == ONGOING:
+            active.append(rec)
+    model.eval()
+
+    while active:
+        states = [g["state"] for g in active]
+        roots = run_mcts(
+            compiled,
+            model,
+            states,
+            sims=int(cfg.search_sims),
+            rng=rng,
+            c_puct=float(cfg.c_puct),
+            dirichlet_alpha=float(cfg.dirichlet_alpha),
+            dirichlet_eps=float(cfg.dirichlet_eps),
+        )
+        x_all, s_all = batch_features(compiled, states)
+        still_active: list[dict[str, Any]] = []
+        for i, g in enumerate(active):
+            st = states[i]
+            root = roots[i]
+            if not root.legal:
+                raise RuntimeError("ongoing state has no legal actions in MCTS rollout")
+            legal, pi = root_policy(root)
+            temp = (
+                float(cfg.temperature)
+                if st.ply < int(cfg.temperature_moves)
+                else float(cfg.temperature_final)
+            )
+            action = select_root_action(root, temp, rng)
+            g["decisions"].append(
+                {
+                    "x": x_all[i].copy(),
+                    "s": s_all[i].copy(),
+                    "legal": legal,
+                    "pi": pi,
+                    "mover": int(st.turn),
+                }
+            )
+            nxt = step(compiled, st, action)
+            g["state"] = nxt
+            if nxt.result == ONGOING:
+                still_active.append(g)
+        active = still_active
+
+    entries: list[dict[str, Any]] = []
+    p0_wins = p1_wins = draws = 0
+    lengths: list[int] = []
+    for g in games:
+        res = g["state"].result
+        lengths.append(g["state"].ply)
+        if res == DRAW:
+            draws += 1
+        elif res == 0:
+            p0_wins += 1
+        elif res == 1:
+            p1_wins += 1
+        if not g["decisions"]:
+            continue
+        for d in g["decisions"]:
+            if res == DRAW or res == ONGOING:
+                z = 0.0
+            else:
+                z = 1.0 if res == d["mover"] else -1.0
+            entries.append(
+                {
+                    "x": d["x"],
+                    "s": d["s"],
+                    "legal": d["legal"],
+                    "pi": d["pi"],
+                    "z": z,
+                }
+            )
+    stats = {
+        "games": n_games,
+        "p0_win_rate": p0_wins / max(1, n_games),
+        "p1_win_rate": p1_wins / max(1, n_games),
+        "draw_rate": draws / max(1, n_games),
+        "mean_length": float(np.mean(lengths)) if lengths else 0.0,
+        "search_sims": int(cfg.search_sims),
+        "transitions": len(entries),
+    }
+    return entries, stats
+
+
+def _update_alphazero(
+    model: PolicyValueNet,
+    optimizer: torch.optim.Optimizer,
+    buffer: deque,
+    cfg: TrainingConfig,
+    rng: np.random.Generator,
+) -> dict[str, float]:
+    n = len(buffer)
+    if n == 0:
+        return {"policy_loss": 0.0, "value_loss": 0.0}
+    b = min(int(cfg.batch_size), n)
+    action_space = model.action_space
+    model.train()
+    policy_loss_sum = 0.0
+    value_loss_sum = 0.0
+    for _ in range(int(cfg.updates_per_round)):
+        idx = rng.integers(0, n, size=b)
+        batch = [buffer[i] for i in idx]
+        xs = torch.from_numpy(
+            np.stack([e["x"] for e in batch]).astype(np.float32)
+        )
+        ss = torch.from_numpy(
+            np.stack([e["s"] for e in batch]).astype(np.float32)
+        )
+        zs = torch.tensor([e["z"] for e in batch], dtype=torch.float32)
+        legal_mask = torch.zeros((b, action_space), dtype=torch.bool)
+        target = torch.zeros((b, action_space), dtype=torch.float32)
+        for row, entry in enumerate(batch):
+            acts = torch.as_tensor(
+                np.asarray(entry["legal"], dtype=np.int64), dtype=torch.long
+            )
+            legal_mask[row, acts] = True
+            target[row, acts] = torch.as_tensor(
+                np.asarray(entry["pi"], dtype=np.float32), dtype=torch.float32
+            )
+        logits, values = model(xs, ss)
+        masked = logits.masked_fill(~legal_mask, -1e9)
+        log_probs = F.log_softmax(masked, dim=1)
+        policy_loss = -(target * log_probs).sum(dim=1).mean()
+        value_loss = F.mse_loss(values, zs)
+        loss = cfg.policy_coef * policy_loss + cfg.az_value_coef * value_loss
+        optimizer.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        optimizer.step()
+        policy_loss_sum += float(policy_loss.item())
+        value_loss_sum += float(value_loss.item())
+    return {
+        "policy_loss": policy_loss_sum / max(1, int(cfg.updates_per_round)),
+        "value_loss": value_loss_sum / max(1, int(cfg.updates_per_round)),
+    }
+
+
 def _sync(target: PolicyValueNet, model: PolicyValueNet) -> None:
     target.load_state_dict(model.state_dict())
 
@@ -368,6 +527,13 @@ def train(
     on_round: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> TrainingResult:
     cfg = cfg or TrainingConfig()
+    algorithm = str(cfg.algorithm).lower()
+    if algorithm == "az":
+        algorithm = "alphazero"
+    if algorithm not in ("q", "alphazero"):
+        raise ValueError(f"unknown training algorithm {cfg.algorithm!r}")
+    if algorithm == "alphazero" and int(cfg.search_sims) < 1:
+        raise ValueError("alphazero training requires search_sims >= 1")
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     model_cfg = default_model_config(
@@ -381,8 +547,6 @@ def train(
         if override is not None:
             model_cfg[key] = int(override)
     model = PolicyValueNet.from_config(model_cfg)
-    target = PolicyValueNet.from_config(model.config)
-    _sync(target, model)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     buffer: deque = deque(maxlen=cfg.buffer_size)
 
@@ -391,6 +555,28 @@ def train(
 
     checkpoints: list[dict[str, torch.Tensor]] = [clone_state()]
     stats_list: list[dict[str, Any]] = []
+    if algorithm == "alphazero":
+        for r in range(1, cfg.rounds):
+            entries, stats = _rollout_alphazero(model, compiled, cfg, rng)
+            buffer.extend(entries)
+            losses = _update_alphazero(model, optimizer, buffer, cfg, rng)
+            stats.update(losses)
+            stats["round"] = r
+            stats["buffer_size"] = len(buffer)
+            stats["algorithm"] = "alphazero"
+            stats_list.append(stats)
+            checkpoints.append(clone_state())
+            if on_round is not None:
+                on_round(r, stats)
+        return TrainingResult(
+            model_config=dict(model.config),
+            config=asdict(cfg),
+            checkpoints=checkpoints,
+            stats=stats_list,
+        )
+
+    target = PolicyValueNet.from_config(model.config)
+    _sync(target, model)
     span = max(1, cfg.rounds - 1)
     for r in range(1, cfg.rounds):
         frac = (r - 1) / span

@@ -1,8 +1,9 @@
 # autogamer
 
 An application for exploring a solution space of simple board-game rulesets in the vein of
-tic-tac-toe. Each candidate ruleset is trained from scratch with a small no-search self-play
-network, then scored on criteria meant to capture what makes a game interesting for humans.
+tic-tac-toe. Each candidate ruleset is trained from scratch with a small self-play network
+(no-search Q-learning by default, with an optional AlphaZero-style PUCT MCTS trainer), then
+scored on criteria meant to capture what makes a game interesting for humans.
 
 The loop is:
 
@@ -258,14 +259,31 @@ games can be compared with complex ones and separated into archive bins.
 ## Learner
 
 A small actor-critic-shaped conv network over the board cells with shared per-cell embeddings and
-place / move / swap action scores. No search is used.
+place / move / swap action scores plus a scalar value head. The default trainer uses no search; an
+AlphaZero-style PUCT MCTS trainer is selectable.
 
-- A **round** collects a fixed number of games with an epsilon-greedy current network facing
-  itself, a random opponent, or an older checkpoint (60/20/20), alternated seats, then runs a fixed
-  number of gradient updates and saves a checkpoint.
+- **Default no-search Q trainer** (`algorithm="q"`): a round collects a fixed number of games with
+  an epsilon-greedy current network facing itself, a random opponent, or an older checkpoint
+  (60/20/20), alternated seats, then runs a fixed number of gradient updates and saves a
+  checkpoint.
 - Default targets are Monte-Carlo outcomes for the chosen action (stable and simple on tiny games);
   minimax Q-learning with bootstrapped backups is available via `TrainingConfig(bootstrap=True)`.
-  An auxiliary value head is trained on the eventual outcome and used only for the tension metric.
+  An auxiliary value head is trained on the eventual outcome and used for the tension metric.
+- **AlphaZero-style PUCT trainer** (`algorithm="alphazero"`): self-play runs batched PUCT MCTS
+  from the current policy/value network for every move, adds root Dirichlet noise, samples early
+  moves by visit-count temperature then plays argmax, and records normalized visit-count policy
+  targets. Updates train the policy head with masked cross-entropy and the value head with outcome
+  MSE, keeping the same checkpoint format. Configure with `TrainingConfig(algorithm="alphazero",
+  search_sims=..., c_puct=..., dirichlet_alpha=..., dirichlet_eps=..., temperature_moves=...)` or
+  the CLI `--trainer alphazero --search-sims N` flags on `eval`/`benchmark`/`search`/`verify`.
+- **Trainer benchmark**: all search profiles still default to the fast no-search Q learner. In a
+  seed-0 full comparison on five representative builtins (same profiles as `benchmark --fidelity
+  full --include-pieces`), `alphazero` with 16 simulations was slower on every tested builtin and
+  scored lower on `three_in_row_4x4` (0.46 vs 0.63), `connect_5x5` (0.62 vs 0.75 at 56s vs 11s),
+  and `mini_go_7x7` (0.37 vs 0.52), while scoring higher on `tic_tac_toe` (0.60 vs 0.52 at 20s vs
+  7s) and `simple_chess` (0.41 vs 0.27). The AlphaZero trainer is therefore available for
+  experimentation/verification but is not the default; evaluation arenas currently use greedy raw
+  policy logits rather than a search agent.
 - Evaluation play is greedy argmax with randomized openings (0-2 plies) and alternating seats, so
   deterministic policies still produce varied games.
 - Board features are own stones, opponent stones, blocked cells, empty cells and a constant seat
@@ -311,7 +329,7 @@ The ruleset score is the weighted sum, multiplied by the rule-utilization penalt
 `interesting` is `score >= 0.58` (the unpenalized weighted sum is stored as
 `score_before_utilization`). All thresholds and weights live in `EvalConfig` and can be changed.
 The exact solver is skipped for piece and Go rulesets (recorded as “not supported”); diversity
-falls back to the Q-value opening measure and depth gets no solver discount.
+falls back to the action-score opening measure and depth gets no solver discount.
 
 ### Calibration benchmark
 
@@ -450,13 +468,17 @@ verification info; `play` writes a standalone playable page for any evaluated ru
 autogamer list-builtins
 autogamer validate <program-or-builtin> [--playouts 16] [--program]
 autogamer eval <program-or-builtin> [--fidelity full|proxy] [--rounds R] [--seeds S] [--games G]
+                       [--trainer q|alphazero] [--search-sims N]
                        [--out DIR] [--json] [--verbose]
 autogamer benchmark [--fidelity full|proxy] [--out DIR] [--include-pieces]
+                    [--trainer q|alphazero] [--search-sims N]
 autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--promote-threshold X] [--max-candidates N] [--builtins a,b]
                 [--workers N] [--cache PATH] [--no-cache]
+                [--trainer q|alphazero] [--search-sims N]
 autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH] [--no-cache]
                 [--rounds R] [--seeds S] [--games G] [--seed 0]
+                [--trainer q|alphazero] [--search-sims N]
 autogamer show <run_dir> [--top 20] [--fidelity full|proxy|verified|any] [--hash HASH] [--all]
 autogamer report <run_dir> [--out FILE] [--top 10] [--open]
 autogamer play <run_dir> <hash> [--out FILE] [--open]
@@ -481,7 +503,8 @@ program traces, engine rules (known tic-tac-toe counts, asymmetric goals/capture
 misère, pie rule, repetition, piece movement/captures, capturable royals, no-moves loss and
 move-limit draws on 8×8 `simple_chess`, Go liberty captures, suicide, simple/superko ko, passes,
 area scoring/komi and move-limit scoring on 7×7 `mini_go_7x7`), the learner improving on
-tic-tac-toe and running on piece/Go rulesets, solver/ratings/metrics, parallel workers, shared
+tic-tac-toe and running on piece/Go rulesets, PUCT MCTS tactical/backup checks, AlphaZero
+training reproducibility and CLI trainer selection, solver/ratings/metrics, parallel workers, shared
 cache reuse, verification/ranking reporting, HTML report generation, generic play-page generation
 (including piece and Go rules text/rulesets), tiny end-to-end search/evaluation with resume,
 `show`, and `replay`, plus mutation coverage across classic/Go/piece families, family conversions,
@@ -520,5 +543,8 @@ transitions) and the page UI was exercised with a DOM stub.
 - The generic play page supports classic, piece and Go rulesets with a small heuristic bot;
   playing against the actual trained checkpoint would need a local inference server or an exported
   model.
-- AlphaZero-style lookahead search is deliberately deferred; the arena/agent interfaces are kept
-  separate from the learner so a search agent can be added later.
+- The default search profiles still use the no-search Q learner. The optional AlphaZero-style
+  PUCT trainer is selectable via `--trainer alphazero`, but in local benchmarks it was slower and
+  not yet better across most builtins; evaluation arenas still play greedy raw policy logits
+  rather than a search agent, and the play page still uses its heuristic bot rather than a saved
+  checkpoint.

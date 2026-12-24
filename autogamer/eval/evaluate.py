@@ -377,10 +377,18 @@ def evaluate_program(
             torch.save(payload, os.path.join(model_dir, f"{r_hash}_s{si}.pt"))
         if progress:
             last = res.stats[-1] if res.stats else {}
-            progress(
-                f"[{r_hash}] seed {si}: p0win={last.get('p0_win_rate', 0):.2f} "
-                f"draw={last.get('draw_rate', 0):.2f} qloss={last.get('q_loss', 0):.3f}"
-            )
+            if "policy_loss" in last:
+                progress(
+                    f"[{r_hash}] seed {si}: p0win={last.get('p0_win_rate', 0):.2f} "
+                    f"draw={last.get('draw_rate', 0):.2f} "
+                    f"policy_loss={last.get('policy_loss', 0):.3f} "
+                    f"value_loss={last.get('value_loss', 0):.3f}"
+                )
+            else:
+                progress(
+                    f"[{r_hash}] seed {si}: p0win={last.get('p0_win_rate', 0):.2f} "
+                    f"draw={last.get('draw_rate', 0):.2f} qloss={last.get('q_loss', 0):.3f}"
+                )
 
     # ---- arena phase ----------------------------------------------------
     matches: list[dict] = []

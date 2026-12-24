@@ -15,6 +15,7 @@ import torch
 from autogamer import __version__
 from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import (
+    EvalConfig,
     evaluate_program,
     full_config,
     go_config,
@@ -83,6 +84,15 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _apply_training_options(cfg: EvalConfig, args: argparse.Namespace) -> None:
+    trainer = getattr(args, "trainer", None)
+    if trainer:
+        cfg.train_overrides["algorithm"] = trainer
+    sims = getattr(args, "search_sims", None)
+    if sims is not None:
+        cfg.train_overrides["search_sims"] = int(sims)
+
+
 def _cmd_eval(args: argparse.Namespace) -> int:
     program = _load_program(args.program)
     mode = (program.get("setup") or {}).get("mode", "place")
@@ -94,6 +104,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         cfg = proxy_config()
     else:
         cfg = full_config()
+    _apply_training_options(cfg, args)
     if args.rounds is not None:
         cfg.rounds = args.rounds
     if args.seeds is not None:
@@ -129,6 +140,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
 def _cmd_benchmark(args: argparse.Namespace) -> int:
     cfg = proxy_config() if args.fidelity == "proxy" else full_config()
+    _apply_training_options(cfg, args)
     cfg.seed_base = args.seed
     records: list[dict[str, Any]] = []
     for name, program in BUILTINS.items():
@@ -140,9 +152,11 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         t0 = time.time()
         if is_go:
             pcfg = go_config(fidelity=cfg.fidelity, seed_base=args.seed)
+            _apply_training_options(pcfg, args)
             rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
         elif is_piece:
             pcfg = piece_config(fidelity=cfg.fidelity, seed_base=args.seed)
+            _apply_training_options(pcfg, args)
             rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
         else:
             rec = evaluate_program(program, cfg, save_games=args.fidelity == "full")
@@ -186,6 +200,15 @@ def _cmd_search(args: argparse.Namespace) -> int:
     cfg.go_full_config = go_config("full", seed_base=args.seed)
     cfg.piece_proxy_config = piece_config("proxy", seed_base=args.seed)
     cfg.piece_full_config = piece_config("full", seed_base=args.seed)
+    for profile in (
+        cfg.proxy_config,
+        cfg.full_config,
+        cfg.go_proxy_config,
+        cfg.go_full_config,
+        cfg.piece_proxy_config,
+        cfg.piece_full_config,
+    ):
+        _apply_training_options(profile, args)
     cfg.workers = max(1, int(args.workers))
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path
@@ -218,6 +241,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(f"run directory not found: {args.run_dir}", file=sys.stderr)
         return 1
     cfg = verify_config()
+    _apply_training_options(cfg, args)
     if args.rounds is not None:
         cfg.rounds = args.rounds
     if args.seeds is not None:
@@ -500,6 +524,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--games", type=int, default=None, help="override all arena game counts")
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--no-solver", action="store_true")
+    sp.add_argument("--trainer", choices=["q", "alphazero"], default=None,
+                    help="self-play trainer (default: profile default; alphazero enables PUCT search)")
+    sp.add_argument("--search-sims", type=int, default=None,
+                    help="MCTS simulations per move for alphazero training")
     sp.add_argument("--out", default=None, help="directory for report JSON and saved final models")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--verbose", action="store_true")
@@ -510,6 +538,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--out", default=None, help="directory for the benchmark JSON")
     sp.add_argument("--include-pieces", action="store_true", help="also benchmark special-rule programs (piece and Go builtins)")
+    sp.add_argument("--trainer", choices=["q", "alphazero"], default=None,
+                    help="self-play trainer (default: profile default; alphazero enables PUCT search)")
+    sp.add_argument("--search-sims", type=int, default=None,
+                    help="MCTS simulations per move for alphazero training")
     sp.set_defaults(func=_cmd_benchmark)
 
     sp = sub.add_parser("search", help="run a time-budgeted rule-program evolution search")
@@ -523,6 +555,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1), help="parallel evaluation workers")
     sp.add_argument("--cache", default=None, help="shared evaluation cache path (default: per-user cache)")
     sp.add_argument("--no-cache", action="store_true", help="disable the shared evaluation cache")
+    sp.add_argument("--trainer", choices=["q", "alphazero"], default=None,
+                    help="self-play trainer for all profiles (default: profile default)")
+    sp.add_argument("--search-sims", type=int, default=None,
+                    help="MCTS simulations per move for alphazero training")
     sp.set_defaults(func=_cmd_search)
 
     sp = sub.add_parser("verify", help="re-evaluate top finalists with more seeds/rounds and a larger model")
@@ -535,6 +571,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seeds", type=int, default=None)
     sp.add_argument("--games", type=int, default=None, help="override all arena game counts")
     sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--trainer", choices=["q", "alphazero"], default=None,
+                    help="self-play trainer (default: profile default)")
+    sp.add_argument("--search-sims", type=int, default=None,
+                    help="MCTS simulations per move for alphazero training")
     sp.set_defaults(func=_cmd_verify)
 
     sp = sub.add_parser("report", help="generate a standalone HTML leaderboard page for a run")

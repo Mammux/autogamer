@@ -14,7 +14,7 @@ from autogamer.eval.evaluate import EvalConfig
 
 # Bump whenever evaluation semantics or the model architecture change so old
 # cached results are not silently mixed with new ones.
-CACHE_SCHEMA_VERSION = "6"
+CACHE_SCHEMA_VERSION = "7"
 
 
 def default_cache_path() -> str:
