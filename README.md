@@ -87,8 +87,8 @@ structural checks and random-playout filters before any training happens.
 |---|---|---|
 | `width`, `height` | 3..8, at most 64 cells | rectangular board; cells indexed row-major |
 | `blocked` | tuple of cell indices | permanently blocked cells |
-| `win_type` | `line`, `group`, `majority`, `connect` | k-in-a-row, connected component of size k, most stones, or (Hex/Y-style) connect X top-bottom / O left-right orthogonally |
-| `k` | >= 3 | line/group size (0 for majority/connect) |
+| `win_type` | `line`, `group`, `majority`, `connect`, `expr` | k-in-a-row, connected component of size k, most stones, (Hex/Y-style) connect X top-bottom / O left-right orthogonally, or a bounded objective expression in `expr` |
+| `k` | >= 3 | line/group size (0 for majority/connect/expr) |
 | `directions` | `h`, `v`, `d1`, `d2` | line directions |
 | `group_diagonal` | bool | 8-connected groups instead of 4-connected |
 | `misere` | bool | completing the objective loses; for majority, fewer stones wins |
@@ -104,6 +104,8 @@ structural checks and random-playout filters before any training happens.
 | `initial_pieces` | optional `(player, cell, piece_id)` tuples | explicit starting layout in piece mode |
 | `repetition_limit` | int or `None` (default 3) | threefold-style repetition draw limit; piece and Go rulesets require `None` |
 | `komi`, `ko_rule`, `allow_suicide`, `passes_to_end` | Go-mode options | area-scoring komi (added to O), `simple`/`superko`/`none` ko, suicide policy, consecutive passes that end the game |
+| `royal_check` | bool (piece mode only) | optional check/royal-safety mode: moves leaving your royal attacked are illegal, checkmate wins and stalemate is a draw |
+| `expr` | bounded expression AST | custom objective expression (`win_type="expr"`), either shared or per-player in `p0_rules`/`p1_rules` |
 
 By default both players share the same rules. A ruleset can give X and O separate `PlayerRules`
 (`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`);
@@ -129,9 +131,12 @@ patterns instead of the single-stone movement module:
   orient offsets from player 0's forward direction (rotated 180° for player 1, e.g. pawns).
 - `initial_pieces` places stone types explicitly for each player; the board keeps per-player,
   per-piece-type bitboards.
-- Captures are by landing on an opponent piece. Capturing a `royal` piece wins immediately
-  whenever royal pieces are present (there are no check/checkmate restrictions; a king is simply
-  a capturable royal piece).
+- Captures are by landing on an opponent piece. By default capturing a `royal` piece wins
+  immediately whenever royal pieces are present (a king is simply a capturable royal piece).
+  Optional `royal_check=True` switches to check/royal-safety: a move that leaves your own royal
+  piece attacked is illegal, having no legal move while in check is checkmate (opponent wins),
+  and having no legal move while not in check is stalemate (draw). Check mode requires exactly one
+  royal piece per player in the initial layout.
 - Piece rulesets support `win_type` in `royal`, `line`, `group`, `majority` or `connect` (with normal `k`,
   `directions`, `group_diagonal` and `misere` semantics, using any owned piece toward the
   objective). `royal` requires exactly one royal piece per player in the starting layout; other
@@ -187,6 +192,41 @@ benchmark (`benchmark --include-pieces` includes special-rule builtins), but sea
 convert classic rulesets into piece and Go families. Connection goals are also reachable by
 classic and piece mutations.
 
+### Generic rule language, canonical IR and bytecode VM
+
+The legacy JSON fields remain the human-facing compatibility record, but every ruleset now
+desugars into a generic, versioned rule program (`autogamer/rules/program.py`):
+
+- **Board/setup/players/actions** — explicit board, setup options, per-player specs and action
+  templates.
+- **Triggers and effects** — capture replacement/custodian/flip, Go capture/suicide/ko/pass, pie
+  swap, royal-capture, phase unlocking and check/royal-safety are represented as event triggers
+  with condition expressions and ordered effects. The compiled engine reads its capture, ko,
+  suicide, pass, pie and legality plans from these triggers while keeping the optimized fast paths.
+- **Objectives and legality conditions** — bounded boolean/arithmetic expressions over board
+  primitives (`line`, `group`, `connect`, `ring`, `stone_count`, `piece_count`, `area_score`,
+  `royal_count`, `royal_attacked`, `has_legal_move`, `cell_owner`, `cell_is_edge`, `opponent`)
+  plus boolean/comparison/arithmetic combinators and bounded `any`/`all`/`count` quantifiers over
+  cells. The language is deliberately non-Turing-complete (no recursion or unbounded loops), so
+  validation and evaluation always terminate.
+- **Expressions as objectives** — `win_type="expr"` stores an expression AST in `expr` (shared) or
+  per-player rules. Mutation operators can convert any objective into an expression and mutate its
+  AST subtrees (swap primitives, change `k`/directions, combine with and/or, tweak thresholds),
+  so novel composite objectives are searchable without adding engine enum branches.
+- **Canonical hash + bytecode compiler** — expressions are canonicalized (sorted commutative args,
+  flattening, constant normalization), serialized deterministically and hashed with a schema
+  version. `compile_expr` lowers them to a small stack bytecode (`PUSH`, `LOAD`, `CALL`, `QUANT`)
+  with nested quantified subroutines; `compile_program` compiles all objectives, legality,
+  scoring and trigger conditions. The Python VM (`ProgramRuntime`) and a matching JavaScript VM
+  embedded in the play page execute the same bytecode. Evaluations record
+  `descriptors.rule_program` (`schema`, `version`, `hash`); `autogamer validate <ruleset>
+  --program` prints the canonical program and compiled plan. Legacy `Ruleset` hashes are unchanged
+  for existing records, while programs have their own versioned hash (`program_hash`).
+- **Mutations and diagnostics over modules/AST** — mutation operators cover expression subtrees
+  and program modules; complexity is budgeted in search (`max_complexity_score`, default 12) and
+  rule-utilization diagnostics report declared/fired program triggers and declared expression
+  primitives.
+
 ### Rule-utilization and complexity diagnostics
 
 Evaluation samples strong-play games plus a few random playouts and records which declared rule
@@ -215,6 +255,11 @@ place / move / swap action scores. No search is used.
   plane (whether the player to move is X or O), so asymmetric rulesets are learnable by the same
   network architecture. Piece rulesets use `2P + 3` channels (one own/opponent plane per piece
   type, then blocked, empty and seat); the CNN input channel count is stored in the model config.
+- The scalar input is extended with a 16-dimensional **rule-context vector** (mode, objective
+  family one-hot, movement/capture/pie/check/asymmetry flags, complexity, blocked fraction). It is
+  projected into the per-cell embedding and concatenated into the value head, so the same network
+  can condition its policy/value on the game's rule structure (e.g. line vs royal vs Go vs
+  expression objectives).
 
 ## Criteria
 
@@ -305,6 +350,8 @@ recalibrated if the learner changes.
 - **Adaptive operator weights**: operators behind promoted/full evaluations that reach
   `promote_threshold` get a weight boost (×1.25), operators behind invalid/weak full results decay;
   weights are persisted in run metadata and reused on resume (disable with `adapt_operators=False`).
+- **Complexity budget**: candidates whose rule-complexity score exceeds `max_complexity_score`
+  (default 12) are skipped during proposal, keeping evolved expression objectives compact.
 - **Mutations cover every family and family conversion**: common operators resize (classic up to
   6×6, piece/Go up to 8×8), change blockers/max turns, and convert between classic, Go and piece
   families. Classic operators change mode/objective/k/directions/misère/placement/movement/capture/
@@ -313,7 +360,10 @@ recalibrated if the learner changes.
   limit. Piece operators add/remove/tweak piece types and move patterns (leaper offsets, slider
   rays, ranges, `any`/`empty`/`capture` modes, relative directions, royal flags), add/remove/move/
   retype starting pieces, and change piece objectives (`royal`/`line`/`group`/`majority`). Generated
-  piece layouts are checked to avoid immediate first-move wins before being proposed.
+  piece layouts are checked to avoid immediate first-move wins before being proposed. Classic
+  (and piece) operators also add/convert `win_type=expr` objective expressions and mutate their
+  AST subtrees (primitive swaps, `k`/direction changes, and/or composition, threshold tweaks);
+  a program-level mutator can mutate modules/expressions directly over canonical IR.
 - Candidates are canonicalized and deduplicated. Search selects calibrated `piece_config`/
   `go_config` profiles for converted candidates (configurable via `piece_proxy_config`,
   `piece_full_config`, `go_proxy_config`, `go_full_config`; CLI sets calibrated defaults,
@@ -368,7 +418,7 @@ verification info; `play` writes a standalone playable page for any evaluated ru
 
 ```
 autogamer list-builtins
-autogamer validate <ruleset> [--playouts 16]
+autogamer validate <ruleset> [--playouts 16] [--program]
 autogamer eval <ruleset> [--fidelity full|proxy] [--rounds R] [--seeds S] [--games G]
                        [--out DIR] [--json] [--verbose]
 autogamer benchmark [--fidelity full|proxy] [--out DIR] [--include-pieces]
@@ -414,9 +464,11 @@ transitions) and the page UI was exercised with a DOM stub.
 - No chance elements or arbitrary graph/hex boards yet (the grammar is modular so these fit as new
   fields/modules). Connection uses orthogonal adjacency on a square grid and fixed player edges
   (X top-bottom, O left-right).
-- Planned grammar extensions not yet implemented: an optional check/royal-safety (checkmate) mode
-  for piece rulesets, a per-turn place-then-move tempo mode distinct from phase-based
-  `place_then_move`, and territory scoring beyond area scoring.
+- Piece check/royal-safety mode (`royal_check`) is implemented; planned grammar extensions not yet
+  implemented include a per-turn place-then-move tempo mode distinct from phase-based
+  `place_then_move`, territory scoring beyond area scoring, and exposing arbitrary program-level
+  triggers/effects directly through the legacy `Ruleset` JSON (the IR already carries them and is
+  used by the engine/diagnostics/play page).
 - Human ratings are pooled by ruleset hash with a simple per-browser panel; criterion calibration
   is a linear ridge fit and has no active-learning loop for choosing which rulesets to play next.
 - Piece rulesets use capturable royals only (no check/checkmate legality, no castling, en passant,

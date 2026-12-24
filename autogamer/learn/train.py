@@ -34,7 +34,7 @@ from autogamer.engine.game import (
     legal_actions,
     step,
 )
-from .features import batch_features
+from .features import batch_features, feature_shapes
 from .model import PolicyValueNet, default_model_config
 
 
@@ -371,7 +371,10 @@ def train(
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     model_cfg = default_model_config(
-        compiled.w, compiled.h, in_channels=getattr(compiled, "feature_channels", 5)
+        compiled.w,
+        compiled.h,
+        in_channels=getattr(compiled, "feature_channels", 5),
+        scalar_dim=feature_shapes(compiled)[1],
     )
     for key in ("channels", "emb", "hidden", "qk_dim"):
         override = getattr(cfg, key)

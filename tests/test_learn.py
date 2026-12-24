@@ -3,7 +3,8 @@ import torch
 
 from autogamer.engine import compile_rules, initial_state
 from autogamer.eval.arena import GreedyAgent, NeuralAgent, RandomAgent, play_games
-from autogamer.learn import PolicyValueNet, TrainingConfig, batch_features, train
+from autogamer.learn import PolicyValueNet, TrainingConfig, batch_features, feature_shapes, train
+from autogamer.learn.features import CONTEXT_DIM, rule_context_features
 from autogamer.rules import BUILTINS, normalize, Ruleset
 
 
@@ -18,12 +19,14 @@ def test_features_from_current_player_perspective():
     st = step(c, st0, 4)  # P0 center, now P1 to move
     x, s = batch_features(c, [st])
     assert x.shape == (1, 5, 3, 3)
-    assert s.shape == (1, 3)
+    assert s.shape == (1, 3 + CONTEXT_DIM)
+    assert feature_shapes(c)[1] == 3 + CONTEXT_DIM
     # own stones channel is empty for P1, opponent has the center
     assert x[0, 0].sum() == 0
     assert x[0, 1, 1, 1] == 1
     assert x[0, 4].sum() == 0  # O (player 1) to move -> seat plane is all zeros
     assert s[0, 0] == 0 and s[0, 1] == 1 / 9
+    assert s[0, 3 + 7 + 0] == 1.0  # line objective context bit
 
 
 def test_piece_features_and_model_channels():
@@ -34,7 +37,7 @@ def test_piece_features_and_model_channels():
     st = initial_state(c)
     x, s = batch_features(c, [st])
     assert x.shape == (1, 15, 8, 8)
-    assert s.shape == (1, 3)
+    assert s.shape == (1, 3 + CONTEXT_DIM)
     idx = {pid: i for i, pid in enumerate(c.piece_ids)}
     # X to move: own planes at 2*t, opponent planes at 2*t+1
     assert x[0, 2 * idx["P"], :].sum() == 8
@@ -47,6 +50,27 @@ def test_piece_features_and_model_channels():
     model = PolicyValueNet(8, 8, in_channels=c.feature_channels, channels=8, emb=8, hidden=16, qk_dim=4)
     q, v = model(torch.zeros(2, 15, 8, 8), torch.zeros(2, 3))
     assert q.shape == (2, c.action_space) and v.shape == (2,)
+
+
+def test_rule_context_features_condition_the_network():
+    ttt = compile_rules(BUILTINS["tic_tac_toe"])
+    chess = compile_rules(BUILTINS["simple_chess"])
+    c1 = rule_context_features(ttt)
+    c2 = rule_context_features(chess)
+    assert c1.shape == (CONTEXT_DIM,)
+    assert c1[0] == 0.0 and c2[0] == 1.0
+    assert c1[7 + 0] == 1.0  # line
+    assert c2[7 + 3] == 1.0  # royal
+    assert not np.array_equal(c1, c2)
+
+    model = PolicyValueNet(3, 3, scalar_dim=3 + CONTEXT_DIM, channels=8, emb=8, hidden=16, qk_dim=4)
+    x = torch.zeros(2, 5, 3, 3)
+    s1 = torch.zeros(2, 3 + CONTEXT_DIM)
+    s2 = torch.cat([torch.zeros(2, 3), torch.ones(2, CONTEXT_DIM)], dim=1)
+    q1, v1 = model(x, s1)
+    q2, v2 = model(x, s2)
+    assert not torch.allclose(q1, q2)
+    assert not torch.allclose(v1, v2)
 
 
 def test_training_smoke_on_piece_ruleset():

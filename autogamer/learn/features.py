@@ -9,6 +9,45 @@ import numpy as np
 from autogamer.engine.game import CompiledRules, State
 
 _BLOCKED_CACHE: dict[int, np.ndarray] = {}
+_WIN_TYPE_FEATURES = ("line", "group", "majority", "royal", "area", "connect", "expr")
+CONTEXT_DIM = 16
+
+
+def rule_context_features(compiled: CompiledRules) -> np.ndarray:
+    """Static rule-description vector so the network can condition on the game."""
+    from autogamer.rules.complexity import rule_complexity
+
+    rs = compiled.rs
+    ctx = np.zeros(CONTEXT_DIM, dtype=np.float32)
+    ctx[0] = 1.0 if compiled.piece_mode else 0.0
+    ctx[1] = 1.0 if compiled.go_mode else 0.0
+    ctx[2] = 1.0 if getattr(compiled, "has_movement", False) else 0.0
+    capture = any(spec.capture is not None for spec in compiled.specs)
+    if compiled.piece_mode:
+        capture = capture or any(
+            pat.capture in ("any", "capture")
+            for piece in rs.pieces
+            for pat in piece.moves
+        )
+    ctx[3] = 1.0 if capture else 0.0
+    ctx[4] = 1.0 if getattr(compiled, "plan_pie_swap", rs.pie_rule) else 0.0
+    ctx[5] = 1.0 if getattr(compiled, "royal_check", False) else 0.0
+    ctx[6] = (
+        1.0
+        if (
+            rs.p0_rules is not None
+            and rs.p1_rules is not None
+            and rs.p0_rules != rs.p1_rules
+        )
+        else 0.0
+    )
+    for idx, wt in enumerate(_WIN_TYPE_FEATURES):
+        if rs.win_type == wt:
+            ctx[7 + idx] = 1.0
+    cx = rule_complexity(rs)
+    ctx[14] = min(1.0, float(cx.get("score", 1)) / 10.0)
+    ctx[15] = float(len(rs.blocked)) / max(1, compiled.n)
+    return ctx
 
 
 def _blocked_grid(compiled: CompiledRules) -> np.ndarray:
@@ -24,7 +63,7 @@ def _blocked_grid(compiled: CompiledRules) -> np.ndarray:
 
 
 def feature_shapes(compiled: CompiledRules) -> tuple[tuple[int, int, int], int]:
-    return (compiled.feature_channels, compiled.h, compiled.w), 3
+    return (compiled.feature_channels, compiled.h, compiled.w), 3 + CONTEXT_DIM
 
 
 def batch_features(
@@ -41,8 +80,9 @@ def batch_features(
     followed by blocked, empty and the seat plane.  For P = 1 this is exactly
     the classic 5-channel layout.
 
-    scalars has shape (B, 3): own stone fraction, opponent stone fraction,
-    ply / max_turns.
+    scalars has shape (B, 3 + CONTEXT_DIM): own stone fraction, opponent
+    stone fraction, ply / max_turns, then the static rule-context vector
+    returned by ``rule_context_features``.
     """
     w, h, n = compiled.w, compiled.h, compiled.n
     channels = compiled.feature_channels
@@ -50,7 +90,9 @@ def batch_features(
     blocked_grid = _blocked_grid(compiled)
     b = len(states)
     x = np.zeros((b, channels, h, w), dtype=np.float32)
-    scalars = np.zeros((b, 3), dtype=np.float32)
+    scalars = np.zeros((b, 3 + CONTEXT_DIM), dtype=np.float32)
+    context = rule_context_features(compiled)
+    scalars[:, 3:] = context
     piece_count = len(compiled.piece_ids) if compiled.piece_mode else 1
     blocked_idx = 2 * piece_count
     empty_idx = blocked_idx + 1
