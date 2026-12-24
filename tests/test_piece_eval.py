@@ -81,9 +81,14 @@ def test_evaluate_simple_chess_and_report(tmp_path):
     assert "not supported" in html_text
     assert "piece" in html_text.lower()
 
-    # the generic JS play page rejects piece rulesets cleanly
-    with pytest.raises(ValueError, match="not supported"):
-        generate_play_page(run_dir, ruleset_hash(rs))
+    # the generic JS play page now supports piece rulesets
+    play_path = generate_play_page(run_dir, ruleset_hash(rs))
+    play_text = open(play_path, encoding="utf-8").read()
+    assert "Pieces:" in play_text
+    assert "K (royal)" in play_text and "one step in any direction" in play_text
+    assert "knight&#x27;s jump" in play_text or "knight's jump" in play_text
+    assert "window.__RULESET_DATA__ = " in play_text
+    assert '"mode": "pieces"' in play_text
 
 
 def test_piece_eval_cli_proxy_smoke(tmp_path, capsys):

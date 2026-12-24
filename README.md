@@ -61,9 +61,12 @@ fills at 30 placements, so a full board without five in a row is a draw.
 `autogamer play <run_dir> <hash>` generates a standalone HTML page for any valid result in a run,
 using the same design and a generic JavaScript implementation of the full ruleset grammar. It
 supports placement, movement (click a stone, then a highlighted destination), replacement /
-custodian / flip capture, line/group/majority and misère objectives, pie-rule swaps, blocked cells,
-starting stones and per-player asymmetric rules. The page includes generated "How to play" bullets,
-move log, undo, scoreboard and two-player or heuristic-bot modes.
+custodian / flip capture, line/group/majority/royal/area objectives and misère, pie-rule swaps,
+blocked cells, starting stones and per-player asymmetric rules, plus piece rulesets (coloured
+tiles labelled with each piece letter and per-piece movement patterns) and Go-mode rulesets
+(liberty captures, ko/suicide, area scoring, Pass button and consecutive-pass ending). The page
+includes generated "How to play" bullets, move log, undo, scoreboard and two-player or
+heuristic-bot modes.
 
 Note on `place_then_move`: it is **phase-based**, matching the engine — players place stones while
 any legal placement exists for them, and only once no placement is possible do turns switch to
@@ -139,12 +142,12 @@ limit. Evaluation of piece rulesets uses a reduced profile (`piece_config`: 8 ro
 32 self-play games/round, smaller arena matches, ~15–20 s on the dev laptop), skips the exact solver,
 and uses `2P + 3` input channels (per-type own/opponent planes plus blocked, empty and seat planes).
 `eval simple_chess` picks this profile automatically. Piece rulesets are excluded from default
-search seeds and from the default benchmark (use `benchmark --include-pieces` to include them);
-the JS play page rejects piece rulesets with a clear message (use `replay`/reports instead).
+search seeds and from the default benchmark (use `benchmark --include-pieces` to include them).
 Go-mode rulesets follow the same integration pattern (`go_config`, solver skipped, report/replay
-support, benchmark exclusion, play-page rejection). Search can reach both piece and Go families
-through family-conversion mutations and uses the calibrated `piece_config`/`go_config` profiles
-for those candidates (see Search loop).
+support, benchmark exclusion). Both piece and Go rulesets are playable in the generic player
+(`autogamer play`): piece tiles show their piece letter, and Go games get a Pass button. Search can
+reach both families through family-conversion mutations and uses the calibrated
+`piece_config`/`go_config` profiles for those candidates (see Search loop).
 
 ### Go-mode rulesets and `mini_go_7x7`
 
@@ -167,8 +170,8 @@ single-stone bitboards and action space:
   two passes end, safety move limit 240. `eval mini_go_7x7` uses the reduced `go_config` profile
   (the same shape as piece rulesets, ~1 minute on the dev laptop), skips the exact solver, and
   reports `go_mode`/komi/ko descriptors. The classic 5-channel feature layout is unchanged; the
-  network's spare swap logit scores the pass action. Piece and Go rulesets are rejected by the
-  generic JS play page (use `replay`/reports instead).
+  network's spare swap logit scores the pass action. In the player, Go rulesets show captures,
+  simple/superko ko, suicide and pass handling with a Pass button and move-log entries.
 
 Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_tic_tac_toe`,
 `three_in_row_4x4`, `four_in_row_5x5`, `five_in_row_6x6`, `custodian_4x4`, `flip_4x4`,
@@ -348,9 +351,10 @@ move-limit draws on 8×8 `simple_chess`, Go liberty captures, suicide, simple/su
 area scoring/komi and move-limit scoring on 7×7 `mini_go_7x7`), the learner improving on
 tic-tac-toe and running on piece/Go rulesets, solver/ratings/metrics, parallel workers, shared
 cache reuse, verification/ranking reporting, HTML report generation, generic play-page generation
-(and special-ruleset rejection), tiny end-to-end search/evaluation with resume, `show`, and
-`replay`, plus mutation coverage across classic/Go/piece families, family conversions, combined
-piece/Go objectives and family-specific search profiles. The embedded JavaScript engine
+(including piece and Go rules text/rulesets), tiny end-to-end search/evaluation with resume,
+`show`, and `replay`, plus mutation coverage across classic/Go/piece families, family conversions,
+combined piece/Go objectives and family-specific search profiles. The embedded JS engine is
+cross-checked against Python on random games for piece, Go and combined-objective rulesets. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
 transitions) and the page UI was exercised with a DOM stub.
 
@@ -368,7 +372,8 @@ transitions) and the page UI was exercised with a DOM stub.
   removal, Japanese territory scoring/seki, handicap placement, or 9×9/19×19 search, and Go pass
   timing is not yet conditioned on board state beyond the shared network features.
 - Search parallelises across candidate evaluations on one machine; there is no distributed search.
-- The generic play page uses a small heuristic bot and does not support piece rulesets; playing
-  against the actual trained checkpoint would need a local inference server or an exported model.
+- The generic play page supports classic, piece and Go rulesets with a small heuristic bot;
+  playing against the actual trained checkpoint would need a local inference server or an exported
+  model.
 - AlphaZero-style lookahead search is deliberately deferred; the arena/agent interfaces are kept
   separate from the learner so a search agent can be added later.

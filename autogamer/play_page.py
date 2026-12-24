@@ -40,11 +40,153 @@ def _goal_text(spec: PlayerRules) -> str:
     elif spec.win_type == "group":
         conn = "8-connected" if spec.group_diagonal else "4-connected"
         text = f"connect a group of at least {spec.k} of your stones ({conn})"
+    elif spec.win_type == "royal":
+        text = "capture the opponent's royal piece"
+    elif spec.win_type == "area":
+        text = "control more area than your opponent when the game ends"
     else:
         text = "have more stones than your opponent when the game ends"
-    if spec.misere:
+    if spec.misere and spec.win_type not in ("royal", "area"):
         text += " — but completing that objective loses (misère)"
     return text
+
+
+_PIECE_ORTHO = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_PIECE_DIAG = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+_PIECE_KING = _PIECE_ORTHO + _PIECE_DIAG
+_PIECE_KNIGHT = (
+    (1, 2), (2, 1), (2, -1), (1, -2),
+    (-1, -2), (-2, -1), (-2, 1), (-1, 2),
+)
+
+
+def _steps_label(steps: tuple[tuple[int, int], ...]) -> str:
+    s = frozenset(tuple(v) for v in steps)
+    if s == frozenset(_PIECE_KING):
+        return "one step in any direction"
+    if s == frozenset(_PIECE_KNIGHT):
+        return "a knight's jump"
+    if s == frozenset(_PIECE_ORTHO):
+        return "one step orthogonally"
+    if s == frozenset(_PIECE_DIAG):
+        return "one step diagonally"
+    return "leaps " + ", ".join(f"({dx:+d},{dy:+d})" for dx, dy in sorted(s))
+
+
+def _rays_label(rays: tuple[tuple[int, int], ...]) -> str:
+    s = frozenset(tuple(v) for v in rays)
+    if s == frozenset(_PIECE_ORTHO):
+        return "orthogonally"
+    if s == frozenset(_PIECE_DIAG):
+        return "diagonally"
+    if s == frozenset(_PIECE_KING):
+        return "in any of the 8 directions"
+    return "along " + ", ".join(f"({dx:+d},{dy:+d})" for dx, dy in sorted(s))
+
+
+def _pattern_description(pat) -> str:
+    cap = {
+        "any": "can move to empty squares or capture",
+        "empty": "to empty squares only, non-capturing",
+        "capture": "only to capture",
+    }.get(pat.capture, pat.capture)
+    parts = []
+    if pat.steps:
+        parts.append(f"{_steps_label(pat.steps)} ({cap})")
+    if pat.rays:
+        rng = "any distance" if pat.max_range is None else f"up to {pat.max_range} step" + ("s" if pat.max_range != 1 else "")
+        parts.append(f"slides {_rays_label(pat.rays)} {rng} ({cap})")
+    text = " or ".join(parts) if parts else "cannot move"
+    if pat.relative:
+        text += ", oriented from the player's forward direction"
+    return text
+
+
+def _piece_rules_bullets(rs: Ruleset) -> list[str]:
+    spec = effective_player_rules(rs, 0)
+    bullets = [f"<strong>Goal:</strong> {_esc(_goal_text(spec))}."]
+    has_royal = any(p.royal for p in rs.pieces)
+    if has_royal and spec.win_type != "royal":
+        bullets.append(
+            "<strong>Royal capture:</strong> capturing an opponent's royal piece wins immediately."
+        )
+    descs = []
+    for piece in rs.pieces:
+        move_text = " or ".join(_pattern_description(m) for m in piece.moves)
+        descs.append(f"{_esc(piece.id)}{' (royal)' if piece.royal else ''}: {_esc(move_text)}")
+    bullets.append("<strong>Pieces:</strong> " + "; ".join(descs) + ".")
+    bullets.append(
+        "<strong>Moves:</strong> On your turn, move one of your pieces according to its pattern. "
+        "Landing on an opponent's piece captures it when that pattern allows capture; pieces "
+        "cannot jump over or land on friendly pieces (unless the pattern is a leap)."
+    )
+    setup = []
+    if rs.blocked:
+        setup.append(f"{len(rs.blocked)} blocked square" + ("s" if len(rs.blocked) != 1 else ""))
+    setup.append(f"{len(rs.initial_pieces)} starting pieces")
+    bullets.append("<strong>Setup:</strong> " + _esc("; ".join(setup)) + ".")
+    end_bits = []
+    if spec.win_type in ("line", "group"):
+        end_bits.append("completing the line or group wins immediately (unless misère, where it loses)")
+    if has_royal:
+        end_bits.append("capturing a royal piece wins immediately")
+    if spec.win_type == "majority":
+        end_bits.append(
+            "when the game ends (move limit or no legal moves), the player with more pieces wins "
+            "(misère reverses this); ties are draws"
+        )
+    end_bits.append("a player with no legal moves loses")
+    if spec.win_type == "majority":
+        end_bits.append(f"reaching the {rs.max_turns}-ply limit resolves by piece count")
+    else:
+        end_bits.append(f"reaching the {rs.max_turns}-ply limit is a draw")
+    bullets.append("<strong>How a game ends:</strong> " + _esc("; ".join(end_bits)) + ".")
+    return bullets
+
+
+def _go_rules_bullets(rs: Ruleset) -> list[str]:
+    spec = effective_player_rules(rs, 0)
+    wt = spec.win_type
+    komi_txt = f"{rs.komi:g}"
+    if wt == "area":
+        goal = (
+            "control more area than your opponent when the game ends — your stones plus empty "
+            f"points bordered only by your stones; O receives {komi_txt} komi"
+        )
+    elif wt in ("line", "group"):
+        goal = (
+            f"{_goal_text(spec)}; if the game ends without that pattern, area scoring (with "
+            f"{komi_txt} komi to O) decides the winner"
+        )
+    elif wt == "majority":
+        goal = f"have more stones than your opponent when the game ends; O receives {komi_txt} komi"
+    else:
+        goal = _goal_text(spec)
+    bullets = [f"<strong>Goal:</strong> {_esc(goal)}."]
+    suicide = "Suicide is allowed (the resulting dead own group is removed)." if rs.allow_suicide else "Suicide is forbidden."
+    ko = {
+        "simple": "Simple ko: a move may not immediately recreate the previous board position.",
+        "superko": "Positional superko: no board position may be repeated.",
+        "none": "There is no ko restriction.",
+    }.get(rs.ko_rule, rs.ko_rule)
+    bullets.append(
+        "<strong>Moves and capture:</strong> On your turn, place a stone on any empty point or pass. "
+        "After a placement, every connected opponent group with no orthogonally adjacent empty point "
+        "(liberty) is captured and removed. " + _esc(suicide + " " + ko)
+    )
+    end_map = {
+        "area": "area scoring (stones plus surrounded empty points, with komi)",
+        "majority": "stone count plus komi",
+        "line": "area scoring, since no line was completed",
+        "group": "area scoring, since no group was completed",
+    }
+    bullets.append(
+        f"<strong>How a game ends:</strong> {rs.passes_to_end} consecutive passes end the game; "
+        f"reaching the {rs.max_turns}-ply limit also ends it. The winner is decided by "
+        f"{end_map.get(wt, 'area scoring')}; ties are draws. Completing the objective immediately "
+        "wins (unless misère, where completing it loses)."
+    )
+    return bullets
 
 
 def _placement_text(spec: PlayerRules) -> str:
@@ -128,6 +270,10 @@ def _move_text(spec: PlayerRules, mode: str) -> str:
 
 def _rules_bullets(rs: Ruleset) -> list[str]:
     rs = normalize(rs)
+    if rs.mode == "pieces":
+        return _piece_rules_bullets(rs)
+    if rs.mode == "go":
+        return _go_rules_bullets(rs)
     s0 = effective_player_rules(rs, 0)
     s1 = effective_player_rules(rs, 1)
     same = s0 == s1
@@ -262,10 +408,6 @@ def generate_play_page(
         raise KeyError(f"no evaluation found for ruleset {ruleset_hash_value}")
     if not rec.get("valid", False):
         raise ValueError(f"ruleset {ruleset_hash_value} has an invalid evaluation; cannot build a game")
-    if rec.get("ruleset", {}).get("mode") in ("pieces", "go"):
-        raise ValueError(
-            "piece and Go rulesets are not supported by the generic play page yet; use replay or report instead"
-        )
     html_text = render_play_page(rec, run_name=os.path.basename(os.path.normpath(run_dir)))
     if out_path is None:
         out_path = os.path.join(run_dir, f"play-{ruleset_hash_value}.html")
@@ -355,12 +497,14 @@ PLAY_ENGINE_JS = r"""
       swapAction: N + N * N,
       maxTurns: rs.max_turns,
       ortho: [], king: [], windows: [[], []],
-      hasMovement: false
+      hasMovement: false,
+      pieceMode: rs.mode === "pieces", goMode: rs.mode === "go",
+      passAction: -1, pieceIds: [], pieceRoyal: [],
+      pieceLeapers: [[], []], pieceRays: [[], []],
+      koRule: rs.ko_rule || "simple", komi: Number(rs.komi || 0),
+      allowSuicide: !!rs.allow_suicide, passesToEnd: Number(rs.passes_to_end || 2)
     };
     for (var bi = 0; bi < rs.blocked.length; bi++) game.blocked[rs.blocked[bi]] = true;
-    game.hasMovement = !!(game.specs[0].movement || game.specs[1].movement);
-    game.windows[0] = makeWindows(game, game.specs[0]);
-    game.windows[1] = makeWindows(game, game.specs[1]);
     for (var c = 0; c < N; c++) {
       var x = c % W, y = Math.floor(c / W);
       var on = [], kn = [];
@@ -374,6 +518,72 @@ PLAY_ENGINE_JS = r"""
       }
       game.ortho.push(on);
       game.king.push(kn);
+    }
+    game.windows[0] = makeWindows(game, game.specs[0]);
+    game.windows[1] = makeWindows(game, game.specs[1]);
+    game.hasMovement = game.pieceMode || !!(game.specs[0].movement || game.specs[1].movement);
+    if (game.goMode) game.passAction = game.swapAction;
+    if (game.pieceMode) {
+      var pieces = rs.pieces || [];
+      game.pieceIds = pieces.map(function (p) { return p.id; });
+      game.pieceRoyal = pieces.map(function (p) { return !!p.royal; });
+      for (var pl = 0; pl < 2; pl++) {
+        var lepTypes = [], rayTypes = [];
+        for (var ti = 0; ti < pieces.length; ti++) {
+          var lepCells = [], rayCells = [];
+          for (var src = 0; src < N; src++) {
+            var sx = src % W, sy = Math.floor(src / W);
+            var lepMap = {}, rays = [];
+            var moves = pieces[ti].moves || [];
+            for (var mi = 0; mi < moves.length; mi++) {
+              var pat = moves[mi];
+              var sgn = (pat.relative && pl === 1) ? -1 : 1;
+              var allowEmpty = pat.capture === "any" || pat.capture === "empty";
+              var allowCapture = pat.capture === "any" || pat.capture === "capture";
+              var steps = pat.steps || [];
+              for (var si = 0; si < steps.length; si++) {
+                var sd = [steps[si][0] * sgn, steps[si][1] * sgn];
+                var tx = sx + sd[0], ty = sy + sd[1];
+                if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
+                  var dst = ty * W + tx;
+                  if (game.blocked[dst]) continue;
+                  if (!lepMap[dst]) lepMap[dst] = [false, false];
+                  lepMap[dst][0] = lepMap[dst][0] || allowEmpty;
+                  lepMap[dst][1] = lepMap[dst][1] || allowCapture;
+                }
+              }
+              var rayDirs = pat.rays || [];
+              for (var ri = 0; ri < rayDirs.length; ri++) {
+                var rd = [rayDirs[ri][0] * sgn, rayDirs[ri][1] * sgn];
+                var cells = [];
+                var rx = sx + rd[0], ry = sy + rd[1], taken = 0;
+                while (rx >= 0 && rx < W && ry >= 0 && ry < H) {
+                  if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
+                  var rc = ry * W + rx;
+                  if (game.blocked[rc]) break;
+                  cells.push(rc);
+                  taken++;
+                  rx += rd[0];
+                  ry += rd[1];
+                }
+                if (cells.length) rays.push([cells, allowEmpty, allowCapture]);
+              }
+            }
+            var lepList = [];
+            var dstKeys = Object.keys(lepMap).map(Number).sort(function (a, b2) { return a - b2; });
+            for (var dk = 0; dk < dstKeys.length; dk++) {
+              var dd = dstKeys[dk];
+              lepList.push([dd, lepMap[dd][0], lepMap[dd][1]]);
+            }
+            lepCells.push(lepList);
+            rayCells.push(rays);
+          }
+          lepTypes.push(lepCells);
+          rayTypes.push(rayCells);
+        }
+        game.pieceLeapers[pl] = lepTypes;
+        game.pieceRays[pl] = rayTypes;
+      }
     }
     return game;
   }
@@ -581,8 +791,171 @@ PLAY_ENGINE_JS = r"""
     return out;
   }
 
+  function pieceActions(game, state) {
+    var mover = state.turn, mine = mover + 1, opp = 2 - mover;
+    var b = state.board, pt = state.pieceType;
+    var lepP = game.pieceLeapers[mover], rayP = game.pieceRays[mover];
+    var acts = [], seen = {};
+    for (var src = 0; src < game.N; src++) {
+      var t = pt[src];
+      if (t < 0 || b[src] !== mine) continue;
+      var base = game.N + src * game.N;
+      var leps = lepP[t][src];
+      for (var li = 0; li < leps.length; li++) {
+        var e = leps[li], dst = e[0], allowEmpty = e[1], allowCapture = e[2];
+        var v = b[dst];
+        if (v === mine) continue;
+        if (v === 0) { if (!allowEmpty) continue; }
+        else if (!allowCapture) continue;
+        var a = base + dst;
+        if (!seen[a]) { seen[a] = true; acts.push(a); }
+      }
+      var rays = rayP[t][src];
+      for (var ri = 0; ri < rays.length; ri++) {
+        var entry = rays[ri], cells = entry[0], allowE = entry[1], allowC = entry[2];
+        for (var ci = 0; ci < cells.length; ci++) {
+          var dcell = cells[ci], val = b[dcell];
+          if (val === 0) {
+            if (allowE) {
+              var am = base + dcell;
+              if (!seen[am]) { seen[am] = true; acts.push(am); }
+            }
+          } else {
+            if (val === opp && allowC) {
+              var ac = base + dcell;
+              if (!seen[ac]) { seen[ac] = true; acts.push(ac); }
+            }
+            break;
+          }
+        }
+      }
+    }
+    return acts;
+  }
+
+  function goGroupLiberties(game, board, stone, start) {
+    var seen = {}, stack = [start], group = [], libs = 0;
+    while (stack.length) {
+      var cell = stack.pop();
+      if (seen[cell]) continue;
+      seen[cell] = true;
+      group.push(cell);
+      var nbrs = game.ortho[cell];
+      for (var i = 0; i < nbrs.length; i++) {
+        var nb = nbrs[i], v = board[nb];
+        if (v === stone) {
+          if (!seen[nb]) stack.push(nb);
+        } else if (v === 0 && !game.blocked[nb]) {
+          libs++;
+        }
+      }
+    }
+    return { cells: group, libs: libs };
+  }
+
+  function goPlaceResult(game, state, cell, checkLegal) {
+    var N = game.N;
+    if (cell < 0 || cell >= N) return null;
+    if (game.blocked[cell] || state.board[cell] !== 0) return null;
+    var mover = state.turn, mine = mover + 1, oppStone = 2 - mover;
+    var b = state.board.slice();
+    b[cell] = mine;
+    var captured = [];
+    var nbrs = game.ortho[cell];
+    for (var i = 0; i < nbrs.length; i++) {
+      var nb = nbrs[i];
+      if (b[nb] !== oppStone) continue;
+      var gl = goGroupLiberties(game, b, oppStone, nb);
+      if (gl.libs === 0) {
+        for (var g = 0; g < gl.cells.length; g++) {
+          var cc = gl.cells[g];
+          if (b[cc] === oppStone) { b[cc] = 0; captured.push(cc); }
+        }
+      }
+    }
+    var own = goGroupLiberties(game, b, mine, cell);
+    var suicide = [];
+    if (own.libs === 0) {
+      if (!game.allowSuicide) return null;
+      for (var s = 0; s < own.cells.length; s++) {
+        if (b[own.cells[s]] === mine) { b[own.cells[s]] = 0; suicide.push(own.cells[s]); }
+      }
+    }
+    if (checkLegal) {
+      var nextTurn = 1 - mover;
+      var newKey = positionKey(b, nextTurn);
+      if (game.koRule === "simple") {
+        if (state.history.length >= 2 && newKey === state.history[state.history.length - 2]) return null;
+      } else if (game.koRule === "superko") {
+        if (state.history.indexOf(newKey) !== -1) return null;
+      }
+    }
+    return { board: b, captured: captured, suicide: suicide };
+  }
+
+  function goActions(game, state) {
+    var acts = [];
+    for (var cell = 0; cell < game.N; cell++) {
+      if (state.board[cell] !== 0 || game.blocked[cell]) continue;
+      if (goPlaceResult(game, state, cell, true) !== null) acts.push(cell);
+    }
+    acts.push(game.passAction);
+    return acts;
+  }
+
+  function goAreaScores(game, board) {
+    var N = game.N;
+    var score0 = 0, score1 = 0, seen = new Array(N).fill(false);
+    for (var c = 0; c < N; c++) {
+      if (board[c] === 1) score0++;
+      else if (board[c] === 2) score1++;
+    }
+    for (var start = 0; start < N; start++) {
+      if (board[start] !== 0 || game.blocked[start] || seen[start]) continue;
+      var stack = [start], regionSize = 0, touches0 = false, touches1 = false;
+      seen[start] = true;
+      while (stack.length) {
+        var cell = stack.pop();
+        regionSize++;
+        var nbrs = game.ortho[cell];
+        for (var i = 0; i < nbrs.length; i++) {
+          var nb = nbrs[i], v = board[nb];
+          if (v === 1) touches0 = true;
+          else if (v === 2) touches1 = true;
+          else if (v === 0 && !game.blocked[nb] && !seen[nb]) {
+            seen[nb] = true;
+            stack.push(nb);
+          }
+        }
+      }
+      if (touches0 && !touches1) score0 += regionSize;
+      else if (touches1 && !touches0) score1 += regionSize;
+    }
+    return [score0, score1];
+  }
+
+  function goEndResult(game, board) {
+    var wt = game.rs.win_type || "area";
+    if (wt === "majority") {
+      var c0 = 0, c1 = 0;
+      for (var i = 0; i < game.N; i++) { if (board[i] === 1) c0++; else if (board[i] === 2) c1++; }
+      var score1 = c1 + game.komi;
+      if (c0 === score1) return "draw";
+      var winner = c0 > score1 ? 0 : 1;
+      if (game.specs[0].misere) winner = 1 - winner;
+      return winner;
+    }
+    var sc = goAreaScores(game, board);
+    var s1 = sc[1] + game.komi;
+    if (sc[0] > s1) return 0;
+    if (s1 > sc[0]) return 1;
+    return "draw";
+  }
+
   function legalActions(game, state) {
     if (state.result !== null) return [];
+    if (game.pieceMode) return pieceActions(game, state);
+    if (game.goMode) return goActions(game, state);
     var spec = game.specs[state.turn];
     var acts = [];
     var mode = game.rs.mode;
@@ -607,6 +980,7 @@ PLAY_ENGINE_JS = r"""
 
   function decodeAction(game, action) {
     var N = game.N;
+    if (game.goMode && action === game.passAction) return { kind: "pass", cell: -1, from: -1, to: -1 };
     if (action === game.swapAction) return { kind: "swap", cell: -1, from: -1, to: -1 };
     if (action < N) return { kind: "place", cell: action, from: -1, to: -1 };
     var q = action - N;
@@ -614,6 +988,37 @@ PLAY_ENGINE_JS = r"""
   }
 
   function createState(game) {
+    if (game.goMode) {
+      var goBoard = new Array(game.N).fill(0);
+      return {
+        board: goBoard, turn: 0, ply: 0, result: null,
+        history: [positionKey(goBoard, 0)], passes: 0,
+        lastMove: null, lastAction: null, lastAffected: [],
+        lastFlips: 0, lastRemoved: 0, winningCells: []
+      };
+    }
+    if (game.pieceMode) {
+      var pb = new Array(game.N).fill(0);
+      var pt = new Array(game.N).fill(-1);
+      var init = game.rs.initial_pieces || [];
+      for (var i = 0; i < init.length; i++) {
+        var pl = init[i][0], cell = init[i][1], pid = init[i][2];
+        var ti = game.pieceIds.indexOf(pid);
+        if (ti >= 0) { pb[cell] = pl + 1; pt[cell] = ti; }
+      }
+      var pst = {
+        board: pb, pieceType: pt, turn: 0, ply: 0, result: null,
+        history: [positionKey(pb, 0)], passes: 0,
+        lastMove: null, lastAction: null, lastAffected: [],
+        lastFlips: 0, lastRemoved: 0, winningCells: []
+      };
+      if (game.rs.win_type === "line" || game.rs.win_type === "group") {
+        if (hasWin(game, pb, 0)) pst.result = game.specs[0].misere ? 1 : 0;
+        else if (hasWin(game, pb, 1)) pst.result = game.specs[1].misere ? 0 : 1;
+      }
+      if (pst.result === null && legalActions(game, pst).length === 0) pst.result = 1;
+      return pst;
+    }
     var board = initialBoard(game);
     var state = {
       board: board, turn: 0, ply: 0, result: null,
@@ -638,8 +1043,100 @@ PLAY_ENGINE_JS = r"""
     return state;
   }
 
+  function applyPieceAction(game, state, action) {
+    var N = game.N;
+    if (action < N || action >= game.swapAction) throw new Error("piece rulesets only support move actions");
+    var q = action - N, src = Math.floor(q / N), dst = q % N;
+    var mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
+    var b = state.board.slice(), pt = state.pieceType.slice();
+    var t = pt[src];
+    if (b[src] !== mine || t < 0) throw new Error("illegal piece move source");
+    b[src] = 0;
+    pt[src] = -1;
+    var capturedRoyal = false, removed = 0, affected = [];
+    if (b[dst] === oppStone) {
+      if (game.pieceRoyal[pt[dst]]) capturedRoyal = true;
+      b[dst] = 0;
+      pt[dst] = -1;
+      removed++;
+      affected.push(dst);
+    }
+    b[dst] = mine;
+    pt[dst] = t;
+    var ply = state.ply + 1, nextTurn = 1 - mover;
+    var history = state.history;
+    var spec = game.specs[mover];
+    var result = null, winCells = [];
+    if (capturedRoyal) {
+      result = mover;
+    } else if (spec.win_type === "line" || spec.win_type === "group") {
+      if (hasWin(game, b, mover)) {
+        result = spec.misere ? opp : mover;
+        winCells = winningCells(game, b, mover);
+      }
+    }
+    if (result === null) {
+      var full = isFull(game, b);
+      if (game.rs.win_type === "majority") {
+        var probeM = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history };
+        if (full || ply >= game.maxTurns || legalActions(game, probeM).length === 0) {
+          result = majorityWinner(game, b);
+        }
+      } else if (ply >= game.maxTurns) {
+        result = "draw";
+      } else {
+        var probe = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history };
+        if (legalActions(game, probe).length === 0) result = mover;
+      }
+    }
+    return {
+      board: b, pieceType: pt, turn: nextTurn, ply: ply, result: result, history: history,
+      passes: state.passes || 0,
+      lastMove: dst, lastAction: action, lastAffected: affected,
+      lastFlips: 0, lastRemoved: removed, winningCells: winCells
+    };
+  }
+
+  function applyGoAction(game, state, action) {
+    var mover = state.turn, mine = mover + 1, opp = 1 - mover;
+    var ply = state.ply + 1, nextTurn = 1 - mover;
+    if (action === game.passAction) {
+      var pb = state.board.slice();
+      var passes = (state.passes || 0) + 1;
+      var phistory = state.history.concat([positionKey(pb, nextTurn)]);
+      var presult = null;
+      if (passes >= game.passesToEnd || ply >= game.maxTurns) presult = goEndResult(game, pb);
+      return {
+        board: pb, turn: nextTurn, ply: ply, result: presult, history: phistory, passes: passes,
+        lastMove: null, lastAction: action, lastAffected: [],
+        lastFlips: 0, lastRemoved: 0, winningCells: []
+      };
+    }
+    var res = goPlaceResult(game, state, action, false);
+    if (res === null) throw new Error("illegal Go placement");
+    var b = res.board;
+    var history = state.history.concat([positionKey(b, nextTurn)]);
+    var spec = game.specs[mover];
+    var result = null, winCells = [];
+    if (spec.win_type === "line" || spec.win_type === "group") {
+      if (hasWin(game, b, mover)) {
+        result = spec.misere ? opp : mover;
+        winCells = winningCells(game, b, mover);
+      }
+    }
+    if (result === null && ply >= game.maxTurns) result = goEndResult(game, b);
+    var affected = res.captured.concat(res.suicide);
+    return {
+      board: b, turn: nextTurn, ply: ply, result: result, history: history, passes: 0,
+      lastMove: action, lastAction: action, lastAffected: affected,
+      lastFlips: 0, lastRemoved: affected.length, winningCells: winCells
+    };
+  }
+
   function applyAction(game, state, action) {
     if (state.result !== null) throw new Error("game is over");
+    if (game.pieceMode) return applyPieceAction(game, state, action);
+    if (game.goMode) return applyGoAction(game, state, action);
     var N = game.N, W = game.W, H = game.H;
     var b = state.board.slice();
     var mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
@@ -742,6 +1239,12 @@ PLAY_ENGINE_JS = r"""
     var spec = game.specs[player], opp = 1 - player;
     var mine = player + 1, theirs = opp + 1;
     var score = 0;
+    if (game.goMode) {
+      var sc = goAreaScores(game, b);
+      var meScore = player === 0 ? sc[0] : sc[1] + game.komi;
+      var oppScore = player === 0 ? sc[1] + game.komi : sc[0];
+      return (meScore - oppScore) * 10 + captureBonus;
+    }
     if (spec.win_type === "line") {
       var ownWins = game.windows[player];
       for (var i = 0; i < ownWins.length; i++) {
@@ -970,6 +1473,14 @@ PLAY_APP_JS = r"""
         cell.classList.add("empty");
         label += ", empty";
       }
+      var pieceLetter = null;
+      if ((v === 1 || v === 2) && game.pieceMode && state.pieceType) {
+        var pti = state.pieceType[i];
+        if (pti >= 0 && pti < game.pieceIds.length) {
+          pieceLetter = game.pieceIds[pti];
+          label += " " + pieceLetter;
+        }
+      }
       if (i === state.lastMove) cell.classList.add("last-move");
       if (winSet[i]) cell.classList.add("win");
       if (affectedSet[i]) cell.classList.add("affected");
@@ -984,7 +1495,8 @@ PLAY_APP_JS = r"""
       cell.textContent = "";
       if (v === 1 || v === 2) {
         var disc = document.createElement("span");
-        disc.className = "disc " + (v === 1 ? "x" : "o") + (affectedSet[i] ? " flipped" : "");
+        disc.className = "disc " + (v === 1 ? "x" : "o") + (affectedSet[i] ? " flipped" : "") + (pieceLetter !== null ? " piece" : "");
+        if (pieceLetter !== null) disc.textContent = pieceLetter;
         cell.appendChild(disc);
       }
     }
@@ -1015,8 +1527,10 @@ PLAY_APP_JS = r"""
     els.turnBadge.classList.toggle("draw", state.result === "draw");
     els.moveCount.textContent = "Move " + state.ply + " / " + game.maxTurns;
 
-    var swapLegal = state.result === null && !locked && !!legalSet[game.swapAction];
-    els.swapBtn.hidden = !swapLegal;
+    var specialAction = game.goMode ? game.passAction : game.swapAction;
+    var specialLegal = state.result === null && !locked && !!legalSet[specialAction];
+    els.swapBtn.hidden = !specialLegal;
+    els.swapBtn.textContent = game.goMode ? "Pass" : "Swap sides (pie rule)";
     els.undoBtn.disabled = botThinking || history.length === 0;
     els.scoreX.textContent = String(scores.x);
     els.scoreO.textContent = String(scores.o);
@@ -1040,6 +1554,7 @@ PLAY_APP_JS = r"""
       var d = P.decodeAction(game, m.action);
       if (d.kind === "place") desc.textContent = P.cellName(game, d.cell);
       else if (d.kind === "move") desc.textContent = P.cellName(game, d.from) + "→" + P.cellName(game, d.to);
+      else if (d.kind === "pass") desc.textContent = "pass";
       else desc.textContent = "swap";
       li.appendChild(num);
       li.appendChild(disc);
@@ -1047,7 +1562,7 @@ PLAY_APP_JS = r"""
       if (m.flips > 0 || m.removed > 0) {
         var extra = document.createElement("span");
         extra.className = "flips";
-        extra.textContent = m.flips > 0 ? "flip " + m.flips : "remove " + m.removed;
+        extra.textContent = m.flips > 0 ? "flip " + m.flips : (game.goMode || game.pieceMode ? "capture " : "remove ") + m.removed;
         li.appendChild(extra);
       }
       els.moveLog.appendChild(li);
@@ -1252,6 +1767,18 @@ h1 .accent { background: linear-gradient(90deg, var(--x) 10%, var(--gold) 90%); 
 .disc.x { background: radial-gradient(circle at 35% 28%, #ffc0b6 0%, var(--x) 42%, var(--x-2) 100%); }
 .disc.o { background: radial-gradient(circle at 35% 28%, #c4f1ff 0%, var(--o) 42%, var(--o-2) 100%); }
 .disc.draw { background: radial-gradient(circle at 35% 28%, #dbe6f5 0%, #8fa2bd 50%, #55677f 100%); }
+.disc.piece {
+  width: 78%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: ui-serif, Georgia, "Times New Roman", serif;
+  font-weight: 850;
+  font-size: clamp(0.72rem, 1.65vw, 1.25rem);
+  line-height: 1;
+  color: rgba(10, 17, 32, 0.82);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.28);
+}
 .disc.small { width: 18px; height: 18px; box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.4), 0 1px 3px rgba(0, 0, 0, 0.4); }
 .disc.tiny { width: 12px; height: 12px; box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.35), 0 1px 2px rgba(0, 0, 0, 0.35); }
 .cell.last-move .disc { box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.4), inset 0 1px 1px rgba(255, 255, 255, 0.45), inset 0 -4px 7px rgba(0, 0, 0, 0.32), 0 5px 10px rgba(0, 0, 0, 0.42); }

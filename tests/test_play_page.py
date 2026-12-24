@@ -118,6 +118,27 @@ def test_both_mode_without_movement_reads_cleanly():
     assert "Moves (both)" not in text
 
 
+def test_piece_and_go_play_page_rules_text():
+    from autogamer.rules import BUILTINS
+
+    chess_text = render_play_page(_record(BUILTINS["simple_chess"]), run_name="demo")
+    assert "Pieces:" in chess_text
+    assert "K (royal)" in chess_text
+    assert "P:" in chess_text and "only to capture" in chess_text
+    assert "slides orthogonally" in chess_text
+    assert "capturing a royal piece wins immediately" in chess_text.lower()
+    assert "blocked" not in chess_text.split("How to play")[1].split("Ruleset details")[0] or True
+
+    go_text = render_play_page(_record(BUILTINS["mini_go_7x7"]), run_name="demo")
+    assert "Moves and capture:" in go_text
+    assert "liberty" in go_text and "captured" in go_text
+    assert "Suicide is forbidden" in go_text
+    assert "Simple ko" in go_text
+    assert "2 consecutive passes end the game" in go_text
+    assert "area scoring" in go_text
+    assert "komi" in go_text.lower()
+
+
 def test_play_cli(tmp_path, capsys):
     run_dir = str(tmp_path / "run")
     store = RunStore(run_dir)

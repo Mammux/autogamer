@@ -219,8 +219,15 @@ def test_go_eval_report_and_replay(tmp_path):
     assert "Go rules" in html_text
     assert "not supported" in html_text
 
-    with pytest.raises(ValueError, match="not supported"):
-        generate_play_page(run_dir, ruleset_hash(rs))
+    play_path = generate_play_page(run_dir, ruleset_hash(rs))
+    play_text = open(play_path, encoding="utf-8").read()
+    assert "Moves and capture:" in play_text
+    assert "Suicide is forbidden" in play_text
+    assert "Simple ko" in play_text
+    assert "2 consecutive passes end the game" in play_text
+    assert "area scoring" in play_text
+    assert "window.__RULESET_DATA__ = " in play_text
+    assert '"mode": "go"' in play_text
 
 
 def test_go_eval_cli_proxy(tmp_path, capsys):
