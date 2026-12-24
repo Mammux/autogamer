@@ -33,6 +33,8 @@ python3 -m venv .venv
 .venv/bin/autogamer verify runs/demo --top 3
 .venv/bin/autogamer play runs/demo <ruleset-hash> --open
 .venv/bin/autogamer replay runs/demo <ruleset-hash>
+.venv/bin/autogamer rate runs/demo <ruleset-hash> --enjoyment 4 --fairness balanced --verdict just_right
+.venv/bin/autogamer calibrate runs/demo
 ```
 
 `autogamer eval` accepts a builtin name or a path to a ruleset JSON file. `search` is resumable:
@@ -61,12 +63,14 @@ fills at 30 placements, so a full board without five in a row is a draw.
 `autogamer play <run_dir> <hash>` generates a standalone HTML page for any valid result in a run,
 using the same design and a generic JavaScript implementation of the full ruleset grammar. It
 supports placement, movement (click a stone, then a highlighted destination), replacement /
-custodian / flip capture, line/group/majority/royal/area objectives and misère, pie-rule swaps,
-blocked cells, starting stones and per-player asymmetric rules, plus piece rulesets (coloured
-tiles labelled with each piece letter and per-piece movement patterns) and Go-mode rulesets
-(liberty captures, ko/suicide, area scoring, Pass button and consecutive-pass ending). The page
-includes generated "How to play" bullets, move log, undo, scoreboard and two-player or
-heuristic-bot modes.
+custodian / flip capture, line/group/majority/connect/royal/area objectives and misère, pie-rule
+swaps, blocked cells, starting stones and per-player asymmetric rules, plus piece rulesets
+(coloured tiles labelled with each piece letter and per-piece movement patterns) and Go-mode
+rulesets (liberty captures, ko/suicide, area scoring, Pass button and consecutive-pass ending). The
+page includes generated "How to play" bullets, move log, undo, scoreboard, two-player or
+heuristic-bot modes, and a **Rate this game** panel: enjoyment (1–5), fairness, verdict (too random
+/ too solved / too complex / just right), would-play-again and notes are saved in browser
+localStorage and can be exported as JSON for `autogamer rate <run> --import`.
 
 Note on `place_then_move`: it is **phase-based**, matching the engine — players place stones while
 any legal placement exists for them, and only once no placement is possible do turns switch to
@@ -83,8 +87,8 @@ structural checks and random-playout filters before any training happens.
 |---|---|---|
 | `width`, `height` | 3..8, at most 64 cells | rectangular board; cells indexed row-major |
 | `blocked` | tuple of cell indices | permanently blocked cells |
-| `win_type` | `line`, `group`, `majority` | k-in-a-row, connected component of size k, or most stones |
-| `k` | >= 3 | line/group size (0 for majority) |
+| `win_type` | `line`, `group`, `majority`, `connect` | k-in-a-row, connected component of size k, most stones, or (Hex/Y-style) connect X top-bottom / O left-right orthogonally |
+| `k` | >= 3 | line/group size (0 for majority/connect) |
 | `directions` | `h`, `v`, `d1`, `d2` | line directions |
 | `group_diagonal` | bool | 8-connected groups instead of 4-connected |
 | `misere` | bool | completing the objective loses; for majority, fewer stones wins |
@@ -128,7 +132,7 @@ patterns instead of the single-stone movement module:
 - Captures are by landing on an opponent piece. Capturing a `royal` piece wins immediately
   whenever royal pieces are present (there are no check/checkmate restrictions; a king is simply
   a capturable royal piece).
-- Piece rulesets support `win_type` in `royal`, `line`, `group` or `majority` (with normal `k`,
+- Piece rulesets support `win_type` in `royal`, `line`, `group`, `majority` or `connect` (with normal `k`,
   `directions`, `group_diagonal` and `misere` semantics, using any owned piece toward the
   objective). `royal` requires exactly one royal piece per player in the starting layout; other
   objectives may optionally include royal pieces as an extra capture win. Piece mode requires
@@ -176,10 +180,23 @@ single-stone bitboards and action space:
 Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_tic_tac_toe`,
 `three_in_row_4x4`, `four_in_row_5x5`, `five_in_row_6x6`, `custodian_4x4`, `flip_4x4`,
 `place_or_move_4x4`, `race_5x5`, `checker_war_4x4`, `unequal_lines_5x5` (X needs 4, O needs 5),
-`directional_lines_5x5` (X needs horizontal, O vertical), `simple_chess` (fixed piece-mode
-variant), and `mini_go_7x7` (fixed Go-mode variant) — the last two are excluded from default
-search seeds and from the default benchmark (`benchmark --include-pieces` includes special-rule
-builtins), but search mutations can convert classic rulesets into piece and Go families.
+`directional_lines_5x5` (X needs horizontal, O vertical), `connect_5x5` (connection game: X links
+top-bottom, O links left-right), `simple_chess` (fixed piece-mode variant), and `mini_go_7x7`
+(fixed Go-mode variant) — the last two are excluded from default search seeds and from the default
+benchmark (`benchmark --include-pieces` includes special-rule builtins), but search mutations can
+convert classic rulesets into piece and Go families. Connection goals are also reachable by
+classic and piece mutations.
+
+### Rule-utilization and complexity diagnostics
+
+Evaluation samples strong-play games plus a few random playouts and records which declared rule
+modules (placement, movement, capture, pie rule) were **reachable** and actually **exercised**.
+Declared-but-dead modules (for example a movement rule in `place_then_move` that never unlocks
+before the game ends) apply a 0.5× score penalty each; reachable-but-unexercised modules apply a
+smaller 0.85× penalty. `descriptors.rule_usage` stores declared/reachable/exercised/dead modules,
+and `descriptors.live_modules` summarises live rules. `descriptors.complexity` records a simple
+rule-complexity score/label (`simple`/`medium`/`complex`) and contributing features so elegant
+games can be compared with complex ones and separated into archive bins.
 
 ## Learner
 
@@ -206,24 +223,33 @@ matches. Elo ratings are fitted jointly from checkpoint-vs-random, vs-greedy, ch
 and training-gap matches; the random anchor sits at Elo 0.
 
 1. **Depth** (`weight 0.35`) — count how many rounds set a new best rating at least `depth_min_gain`
-   (35) Elo above the previous best, averaged across seeds; divide by `rounds - 1`. If the exact
-   solver finishes the game, depth credit is multiplied by 0.25 (a solved small game is not deep).
+   (35) Elo above the previous best. With one seed this uses the mean curve; with multiple seeds a
+   round only counts when the mean curve improves **and** at least half the seeds show a meaningful
+   gain themselves (robust across seeds). Divide by `rounds - 1`. If the exact solver finishes the
+   game, depth credit is multiplied by 0.25 (a solved small game is not deep).
 2. **Skill sensitivity** (`0.30`) — pairs `(hi, lo)` with `lo = hi // 2` for `hi` at 1/2, 3/4 and
    the final round. Stronger-trained wins / games is scored against the 70–90% target band with
-   linear falloff outside; draws count against the win rate and are reported separately.
+   linear falloff outside; draws count against the win rate and are reported separately. The
+   score is shrunk by a small-sample reliability factor and reported with a 95% Wilson interval
+   and per-pair breakdown.
 3. **Balance** (`0.15`) — final checkpoints from different seeds play both seats; score is
-   `1 - |X wins - O wins| / decisive games`. A solver-proven forced win caps this at 0.25.
+   `1 - |X wins - O wins| / decisive games`, with a seat-rate confidence interval. A
+   solver-proven forced win caps this at 0.25.
 4. **Decisiveness** (`0.10`) — `1 - draw_rate` in strong-vs-strong play; halved if the solver proves
    perfect play is a draw.
-5. **Tension** (`0.05`) — from the learned value head's trace in strong games: games not already
-   decided mid-game and value lead changes.
+5. **Tension** (`0.05`) — combines the learned value head's trace (games not already decided
+   mid-game and value lead changes) with observed lead-change frequency, comeback rate and
+   late-swing/early-decision rates from strong games.
 6. **Diversity** (`0.05`) — fraction of legal first moves that are optimal according to the solver
-   when solved, otherwise the fraction of first moves whose Q-value is within 0.1 of the best.
+   when solved, otherwise the fraction of first moves whose Q-value is within 0.1 of the best,
+   blended with observed state-repetition diversity, opening diversity and initial Q-decision
+   margin.
 
-The ruleset score is the weighted sum; `interesting` is `score >= 0.58`. All thresholds and
-weights live in `EvalConfig` and can be changed. The exact solver is skipped for piece rulesets
-(recorded as “not supported”); diversity falls back to the Q-value opening measure and depth gets
-no solver discount.
+The ruleset score is the weighted sum, multiplied by the rule-utilization penalty described above;
+`interesting` is `score >= 0.58` (the unpenalized weighted sum is stored as
+`score_before_utilization`). All thresholds and weights live in `EvalConfig` and can be changed.
+The exact solver is skipped for piece and Go rulesets (recorded as “not supported”); diversity
+falls back to the Q-value opening measure and depth gets no solver discount.
 
 ### Calibration benchmark
 
@@ -266,11 +292,19 @@ recalibrated if the learner changes.
   model files; runtime errors are not cached.
 - **Diverse archive**: one incumbent per descriptor bin combining structural family (board-size
   bucket, objective, mode, capture, initial, misère, pie, symmetric/asymmetric) with behavioural
-  buckets (strong-play length short/medium/long, draw rate low/mid/high). All bin incumbents are
-  eligible as parents, not only the global top list.
+  buckets (strong-play length short/medium/long, draw rate low/mid/high) plus finer observed-play
+  buckets: live/dead rule modules, tension low/mid/high, state-repetition richness and rule
+  complexity. All bin incumbents are eligible as parents, not only the global top list.
+- **Pareto front**: the archive also tracks the non-dominated set over all six criteria so
+  different trade-offs (e.g. deep-but-drawn vs shallow-but-tense) remain parent candidates.
 - **Parent selection**: with probability `exploration_prob` (0.3) pick a bin incumbent weighted by
-  novelty (`1/sqrt(1 + existing evaluations in that bin)`); otherwise softmax over score with
-  temperature 0.12. Random restarts remain possible (`restart_prob` 0.12).
+  novelty (`1/sqrt(1 + existing evaluations in that bin)`); with probability `refine_prob` (0.15)
+  pick from the Pareto front / archive top and apply a **single-operator local refinement**; with
+  probability `pareto_fraction` (0.2) sample uniformly from the Pareto front; otherwise softmax
+  over score with temperature 0.12. Random restarts remain possible (`restart_prob` 0.12).
+- **Adaptive operator weights**: operators behind promoted/full evaluations that reach
+  `promote_threshold` get a weight boost (×1.25), operators behind invalid/weak full results decay;
+  weights are persisted in run metadata and reused on resume (disable with `adapt_operators=False`).
 - **Mutations cover every family and family conversion**: common operators resize (classic up to
   6×6, piece/Go up to 8×8), change blockers/max turns, and convert between classic, Go and piece
   families. Classic operators change mode/objective/k/directions/misère/placement/movement/capture/
@@ -291,6 +325,17 @@ recalibrated if the learner changes.
   evaluation time before promoting.
 - Full evaluations save up to four strong-play sample games and the final model of each seed.
 
+### Human playtest feedback
+
+Play pages include a rating panel saved in `localStorage` and exported as JSON. Bring ratings into
+a run with `autogamer rate <run_dir> --import rating.json` (or rate directly with
+`autogamer rate <run_dir> <hash> --enjoyment 1..5 [--would-play-again] [--fairness
+balanced|first|second] [--verdict just_right|too_random|too_solved|too_complex] [--comment ...]`).
+`rate` can also `--export FILE`; ratings are stored in the run's SQLite `ratings` table and shown
+in `show` as a `human` column and per-hash summary. `autogamer calibrate <run_dir>` fits
+non-negative criteria weights to average human enjoyment using ridge regression (with
+correlations and in-sample error) and stores the result in run metadata as `calibrated_weights`.
+
 ### Finalist verification
 
 `autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH]` re-evaluates the run's top full
@@ -306,7 +351,7 @@ parallel worker and shared-cache machinery as search.
 
 ```
 runs/<name>/
-  state.sqlite                 rulesets, evaluations (proxy/full/verified), lineage, meta
+  state.sqlite                 rulesets, evaluations (proxy/full/verified), lineage, ratings, meta
   models/<hash>_s<seed>.pt     final models of full evaluations
   models/verified/<hash>_s*.pt final models of verification runs
   report.html, play-<hash>.html generated pages (when requested)
@@ -336,6 +381,10 @@ autogamer show <run_dir> [--top 20] [--fidelity full|proxy|verified|any] [--hash
 autogamer report <run_dir> [--out FILE] [--top 10] [--open]
 autogamer play <run_dir> <hash> [--out FILE] [--open]
 autogamer replay <run_dir> <hash> [--index 0] [--moves-only]
+autogamer rate <run_dir> [<hash>] [--enjoyment 1..5] [--would-play-again]
+                [--fairness balanced|first|second] [--verdict ...] [--comment TEXT]
+                [--import FILE] [--export FILE]
+autogamer calibrate <run_dir> [--alpha 1.0]
 ```
 
 ## Tests
@@ -363,7 +412,13 @@ transitions) and the page UI was exercised with a DOM stub.
 - Evaluations are relative to the learner; finalists can be checked with `verify` at a larger
   model capacity, but a game that is deep beyond both capacities can still look shallow.
 - No chance elements or arbitrary graph/hex boards yet (the grammar is modular so these fit as new
-  fields/modules).
+  fields/modules). Connection uses orthogonal adjacency on a square grid and fixed player edges
+  (X top-bottom, O left-right).
+- Planned grammar extensions not yet implemented: an optional check/royal-safety (checkmate) mode
+  for piece rulesets, a per-turn place-then-move tempo mode distinct from phase-based
+  `place_then_move`, and territory scoring beyond area scoring.
+- Human ratings are pooled by ruleset hash with a simple per-browser panel; criterion calibration
+  is a linear ridge fit and has no active-learning loop for choosing which rulesets to play next.
 - Piece rulesets use capturable royals only (no check/checkmate legality, no castling, en passant,
   promotion or move-count draw rules beyond `max_turns`); piece definitions/layouts are now mutated
   by search, but there is no dedicated search profile tuning beyond the reduced `piece_config`.

@@ -180,6 +180,16 @@ BUILTINS: dict[str, Ruleset] = {
         PlayerRules(k=4, directions=("h",), placement="any"),
         PlayerRules(k=4, directions=("v",), placement="any"),
     ),
+    "connect_5x5": normalize(
+        Ruleset(
+            width=5,
+            height=5,
+            win_type="connect",
+            mode="place",
+            placement="any",
+            max_turns=50,
+        )
+    ),
     "simple_chess": _simple_chess(),
     "mini_go_7x7": _mini_go_7x7(),
 }

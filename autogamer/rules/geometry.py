@@ -131,6 +131,85 @@ def has_line(board: int, masks: tuple[int, ...]) -> bool:
     return False
 
 
+def has_connection(board: int, w: int, h: int, player: int) -> bool:
+    """Hex/Y-style edge connection: X connects top-bottom, O left-right.
+
+    Connection uses orthogonal adjacency.  On a square grid opposite-colour
+    orthogonal paths cannot cross without sharing a cell, so the two goals are
+    mutually exclusive while still allowing rich blocking play.
+    """
+    if board == 0 or w < 2 or h < 2:
+        return False
+    if player == 0:
+        starts = [x for x in range(w) if board & (1 << x)]
+        target_row = h - 1
+
+        def is_target(cell: int) -> bool:
+            return cell // w == target_row
+    else:
+        starts = [y * w for y in range(h) if board & (1 << (y * w))]
+        target_col = w - 1
+
+        def is_target(cell: int) -> bool:
+            return cell % w == target_col
+    seen = 0
+    stack = list(starts)
+    while stack:
+        cell = stack.pop()
+        bit = 1 << cell
+        if seen & bit:
+            continue
+        seen |= bit
+        if is_target(cell):
+            return True
+        for nb in ortho_neighbors(cell, w, h):
+            nbit = 1 << nb
+            if (board & nbit) and not (seen & nbit):
+                stack.append(nb)
+    return False
+
+
+def connection_path(board: int, w: int, h: int, player: int) -> int | None:
+    """Return a bitmask of one winning connection path, or None."""
+    if board == 0 or w < 2 or h < 2:
+        return None
+    if player == 0:
+        starts = [x for x in range(w) if board & (1 << x)]
+        target_row = h - 1
+
+        def is_target(cell: int) -> bool:
+            return cell // w == target_row
+    else:
+        starts = [y * w for y in range(h) if board & (1 << (y * w))]
+        target_col = w - 1
+
+        def is_target(cell: int) -> bool:
+            return cell % w == target_col
+    prev: dict[int, int] = {}
+    stack = []
+    seen = 0
+    for c in starts:
+        prev[c] = -1
+        seen |= 1 << c
+        stack.append(c)
+    while stack:
+        cell = stack.pop()
+        if is_target(cell):
+            mask = 0
+            cur = cell
+            while cur != -1:
+                mask |= 1 << cur
+                cur = prev[cur]
+            return mask
+        for nb in ortho_neighbors(cell, w, h):
+            nbit = 1 << nb
+            if (board & nbit) and not (seen & nbit):
+                seen |= nbit
+                prev[nb] = cell
+                stack.append(nb)
+    return None
+
+
 def has_group(board: int, k: int, w: int, h: int, diagonal: bool) -> bool:
     if k <= 0:
         return False

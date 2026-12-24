@@ -141,6 +141,12 @@ def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
             f"branching={rnd.get('mean_branching', 0):.1f} hit_limit={rnd.get('hit_limit_rate', 0):.2f}"
         )
         lines.append(f"strong-play mean length: {d.get('strong_mean_length', 0):.1f}")
+        cx = d.get("complexity")
+        if cx:
+            lines.append(
+                f"rule complexity: {cx.get('label')} (score {cx.get('score')}, "
+                f"features {', '.join(cx.get('features') or []) or 'none'})"
+            )
     return "\n".join(lines)
 
 

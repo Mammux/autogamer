@@ -37,9 +37,9 @@ from .schema import (
 from .validate import structural_errors
 
 CLASSIC_MODES = ("place", "move", "both", "place_then_move")
-CLASSIC_WINS = ("line", "group", "majority")
+CLASSIC_WINS = ("line", "group", "majority", "connect")
 GO_WINS = ("area", "line", "group", "majority")
-PIECE_WINS = ("royal", "line", "group", "majority")
+PIECE_WINS = ("royal", "line", "group", "majority", "connect")
 
 _ORTHO = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DIAG = ((1, 1), (1, -1), (-1, 1), (-1, -1))
@@ -123,7 +123,7 @@ def _op_classic_mode(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
 
 def _op_k(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
     spec0, spec1 = _specs(rs)
-    if spec0.win_type == "majority":
+    if spec0.win_type in ("majority", "connect"):
         return _op_classic_win_type(rs, rng)
     hi = max(rs.width, rs.height) if spec0.win_type == "line" else rs.n_cells - len(rs.blocked)
     choices = [k for k in range(3, hi + 1) if not (k == spec0.k and k == spec1.k)]
@@ -176,6 +176,12 @@ def _op_classic_win_type(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
             replace(spec0, win_type=t, k=k, directions=(), group_diagonal=gd),
             replace(spec1, win_type=t, k=k, directions=(), group_diagonal=gd),
         )
+    if t == "connect":
+        return with_player_rules(
+            rs,
+            replace(spec0, win_type=t, k=0, directions=(), group_diagonal=False, misere=False),
+            replace(spec1, win_type=t, k=0, directions=(), group_diagonal=False, misere=False),
+        )
     mis = spec0.misere
     return with_player_rules(
         rs,
@@ -186,6 +192,8 @@ def _op_classic_win_type(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
 
 def _op_misere(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
     spec0, spec1 = _specs(rs)
+    if spec0.win_type in ("connect",):
+        return _op_classic_win_type(rs, rng)
     return with_player_rules(rs, replace(spec0, misere=not spec0.misere), replace(spec1, misere=not spec1.misere))
 
 
@@ -265,7 +273,7 @@ def _tweak_spec(spec: PlayerRules, rs: Ruleset, rng: np.random.Generator) -> Pla
         options += ["k", "group_diagonal"]
     if spec.win_type == "majority":
         pass
-    else:
+    elif spec.win_type != "connect":
         options.append("misere")
     options += ["capture", "placement", "movement"]
     field = _pick(rng, options)
@@ -454,6 +462,8 @@ def _pick_objective(
     if wt == "majority":
         return {"win_type": wt, "k": 0, "directions": (), "group_diagonal": False,
                 "misere": bool(rng.random() < 0.2)}
+    if wt == "connect":
+        return {"win_type": wt, "k": 0, "directions": (), "group_diagonal": False, "misere": False}
     return {"win_type": wt, "k": 0, "directions": (), "group_diagonal": False, "misere": False}
 
 
@@ -469,10 +479,14 @@ def _make_classic_like(
             height=height,
             blocked=blocked,
             win_type=wt,
-            k=0 if wt == "majority" else int(rng.integers(3, max(4, max(width, height) + 1))),
+            k=0 if wt in ("majority", "connect") else int(rng.integers(3, max(4, max(width, height) + 1))),
             directions=DIRECTIONS if wt == "line" else (),
             group_diagonal=bool(rng.integers(2)) if wt == "group" else False,
-            misere=bool(rng.random() < 0.25) if wt != "majority" else bool(rng.random() < 0.15),
+            misere=(
+                bool(rng.random() < 0.15)
+                if wt == "majority"
+                else (False if wt == "connect" else bool(rng.random() < 0.25))
+            ),
             placement=_pick(rng, PLACEMENTS) if rng.random() < 0.8 else None,
             movement=_pick(rng, MOVEMENTS) if rng.random() < 0.75 else None,
             capture=_pick(rng, (None, "replacement", "custodian", "flip")) if rng.random() < 0.45 else None,
@@ -541,7 +555,7 @@ def _make_piece_like(
     n = width * height
     for _ in range(50):
         rs_base = Ruleset(width=width, height=height, blocked=blocked, mode="pieces")
-        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority"))
+        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority", "connect"))
         obj = _pick_objective(rng, rs_base, (wt,))
         if wt == "royal":
             obj = {"win_type": "royal", "k": 0, "directions": (), "group_diagonal": False, "misere": False}

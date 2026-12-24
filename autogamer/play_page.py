@@ -44,9 +44,14 @@ def _goal_text(spec: PlayerRules) -> str:
         text = "capture the opponent's royal piece"
     elif spec.win_type == "area":
         text = "control more area than your opponent when the game ends"
+    elif spec.win_type == "connect":
+        text = (
+            "connect your stones from one edge to the opposite edge "
+            "(X links top to bottom; O links left to right)"
+        )
     else:
         text = "have more stones than your opponent when the game ends"
-    if spec.misere and spec.win_type not in ("royal", "area"):
+    if spec.misere and spec.win_type not in ("royal", "area", "connect"):
         text += " — but completing that objective loses (misère)"
     return text
 
@@ -128,6 +133,8 @@ def _piece_rules_bullets(rs: Ruleset) -> list[str]:
     end_bits = []
     if spec.win_type in ("line", "group"):
         end_bits.append("completing the line or group wins immediately (unless misère, where it loses)")
+    elif spec.win_type == "connect":
+        end_bits.append("connecting your two edges wins immediately")
     if has_royal:
         end_bits.append("capturing a royal piece wins immediately")
     if spec.win_type == "majority":
@@ -339,6 +346,12 @@ def _rules_bullets(rs: Ruleset) -> list[str]:
         end_bits.append("completing the line or group wins immediately (unless misère, where completing it loses)")
         if not any_movement:
             end_bits.append("a full board without a winner is a draw")
+        else:
+            end_bits.append("a player with no legal moves loses")
+    elif rs.win_type == "connect":
+        end_bits.append("connecting your two edges wins immediately")
+        if not any_movement:
+            end_bits.append("a full board without a connection is a draw")
         else:
             end_bits.append("a player with no legal moves loses")
     elif rs.win_type == "majority":
@@ -618,9 +631,47 @@ PLAY_ENGINE_JS = r"""
     return b;
   }
 
+  function connectionPath(game, board, player) {
+    var W = game.W, H = game.H, stone = player + 1;
+    var prev = {}, seen = {}, queue = [];
+    if (player === 0) {
+      for (var x = 0; x < W; x++) {
+        if (board[x] === stone) { seen[x] = true; prev[x] = -1; queue.push(x); }
+      }
+    } else {
+      for (var y = 0; y < H; y++) {
+        var c0 = y * W;
+        if (board[c0] === stone) { seen[c0] = true; prev[c0] = -1; queue.push(c0); }
+      }
+    }
+    function isTarget(cell) {
+      return player === 0 ? Math.floor(cell / W) === H - 1 : (cell % W) === W - 1;
+    }
+    var head = 0;
+    while (head < queue.length) {
+      var cur = queue[head++];
+      if (isTarget(cur)) {
+        var path = [], walk = cur;
+        while (walk !== -1) { path.push(walk); walk = prev[walk]; }
+        return path;
+      }
+      var nn = game.ortho[cur];
+      for (var t = 0; t < nn.length; t++) {
+        var nb = nn[t];
+        if (board[nb] === stone && !seen[nb]) {
+          seen[nb] = true; prev[nb] = cur; queue.push(nb);
+        }
+      }
+    }
+    return null;
+  }
+
   function hasWin(game, board, player) {
     var spec = game.specs[player];
     var stone = player + 1;
+    if (spec.win_type === "connect") {
+      return connectionPath(game, board, player) !== null;
+    }
     if (spec.win_type === "line") {
       var wins = game.windows[player];
       for (var i = 0; i < wins.length; i++) {
@@ -679,6 +730,9 @@ PLAY_ENGINE_JS = r"""
         }
         if (comp.length >= spec.k) return comp;
       }
+    } else if (spec.win_type === "connect") {
+      var path = connectionPath(game, board, player);
+      if (path) return path;
     }
     return [];
   }
@@ -1012,7 +1066,7 @@ PLAY_ENGINE_JS = r"""
         lastMove: null, lastAction: null, lastAffected: [],
         lastFlips: 0, lastRemoved: 0, winningCells: []
       };
-      if (game.rs.win_type === "line" || game.rs.win_type === "group") {
+      if (game.rs.win_type === "line" || game.rs.win_type === "group" || game.rs.win_type === "connect") {
         if (hasWin(game, pb, 0)) pst.result = game.specs[0].misere ? 1 : 0;
         else if (hasWin(game, pb, 1)) pst.result = game.specs[1].misere ? 0 : 1;
       }
@@ -1026,7 +1080,7 @@ PLAY_ENGINE_JS = r"""
       lastMove: null, lastAction: null, lastAffected: [],
       lastFlips: 0, lastRemoved: 0, winningCells: []
     };
-    if (game.rs.win_type === "line" || game.rs.win_type === "group") {
+    if (game.rs.win_type === "line" || game.rs.win_type === "group" || game.rs.win_type === "connect") {
       if (hasWin(game, board, 0)) state.result = game.specs[0].misere ? 1 : 0;
       else if (hasWin(game, board, 1)) state.result = game.specs[1].misere ? 0 : 1;
     }
@@ -1069,7 +1123,7 @@ PLAY_ENGINE_JS = r"""
     var result = null, winCells = [];
     if (capturedRoyal) {
       result = mover;
-    } else if (spec.win_type === "line" || spec.win_type === "group") {
+    } else if (spec.win_type === "line" || spec.win_type === "group" || spec.win_type === "connect") {
       if (hasWin(game, b, mover)) {
         result = spec.misere ? opp : mover;
         winCells = winningCells(game, b, mover);
@@ -1118,7 +1172,7 @@ PLAY_ENGINE_JS = r"""
     var history = state.history.concat([positionKey(b, nextTurn)]);
     var spec = game.specs[mover];
     var result = null, winCells = [];
-    if (spec.win_type === "line" || spec.win_type === "group") {
+    if (spec.win_type === "line" || spec.win_type === "group" || spec.win_type === "connect") {
       if (hasWin(game, b, mover)) {
         result = spec.misere ? opp : mover;
         winCells = winningCells(game, b, mover);
@@ -1197,7 +1251,7 @@ PLAY_ENGINE_JS = r"""
     var history = state.history.concat([positionKey(b, nextTurn)]);
     var result = null;
     var winCells = [];
-    if (spec.win_type === "line" || spec.win_type === "group") {
+    if (spec.win_type === "line" || spec.win_type === "group" || spec.win_type === "connect") {
       if (hasWin(game, b, mover)) {
         result = spec.misere ? opp : mover;
         winCells = winningCells(game, b, mover);
@@ -1265,6 +1319,17 @@ PLAY_ENGINE_JS = r"""
         }
         if (t2 === 0) score -= (SHAPE[o2] || 0) * 1.05;
         else if (o2 > 0) score -= 0.2 * (o2 - t2);
+      }
+    } else if (spec.win_type === "connect") {
+      var W = game.W, H = game.H;
+      for (var c = 0; c < game.N; c++) {
+        if (b[c] !== mine && b[c] !== theirs) continue;
+        var row = Math.floor(c / W), col = c % W;
+        var prog = player === 0 ? (row + 1) / H : (col + 1) / W;
+        var val = 1 + prog * 3;
+        if (player === 0 ? (row === 0 || row === H - 1) : (col === 0 || col === W - 1)) val += 1.5;
+        if (b[c] === mine) score += val;
+        else score -= val * 1.05;
       }
     } else {
       var cMine = 0, cTheirs = 0;

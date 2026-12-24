@@ -79,7 +79,9 @@ def behavior_key(record: dict[str, Any]) -> str:
         div_bucket = "var=?"
     else:
         div_bucket = "rep" if div < 0.6 else ("mixed" if div < 0.9 else "rich")
-    return f"{dead_bucket}|{ten_bucket}|{div_bucket}"
+    complexity = (d.get("complexity") or {}).get("label")
+    cx_bucket = f"cx={complexity}" if complexity else "cx=?"
+    return f"{dead_bucket}|{ten_bucket}|{div_bucket}|{cx_bucket}"
 
 
 def archive_key(record: dict[str, Any]) -> str:

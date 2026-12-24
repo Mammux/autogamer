@@ -186,7 +186,12 @@ def all_symmetries(rs: Ruleset) -> list[Ruleset]:
     out: list[Ruleset] = []
     spec0 = effective_player_rules(rs, 0)
     spec1 = effective_player_rules(rs, 1)
+    connect = spec0.win_type == "connect" or spec1.win_type == "connect"
     for name, coord_fn, vec_fn in _TRANSFORMS:
+        # Connection games tie X to top-bottom and O to left-right, so only
+        # transforms that preserve those axes leave the game unchanged.
+        if connect and name not in ("id", "rot180", "mirror_x", "mirror_y"):
+            continue
         cand = _transform_candidate(rs, spec0, spec1, name, coord_fn, vec_fn)
         if cand is not None:
             out.append(cand)

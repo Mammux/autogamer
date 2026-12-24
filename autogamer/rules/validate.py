@@ -9,6 +9,7 @@ import numpy as np
 
 from .geometry import (
     group_components,
+    has_connection,
     has_group,
     has_line,
     initial_bitboards,
@@ -58,6 +59,14 @@ def _eventual_windows_errs(rs: Ruleset, label: str, spec: PlayerRules, errs: lis
     elif spec.win_type == "majority":
         if spec.k != 0 or spec.directions or spec.group_diagonal:
             errs.append(f"{label}: majority objective should have k=0 and no directions")
+    elif spec.win_type == "connect":
+        blocked = set(rs.blocked)
+        top = any(c not in blocked for c in range(w))
+        bottom = any((h - 1) * w + x not in blocked for x in range(w))
+        left = any(y * w not in blocked for y in range(h))
+        right = any(y * w + (w - 1) not in blocked for y in range(h))
+        if not (top and bottom and left and right):
+            errs.append(f"{label}: connect objective needs open cells on all four edges")
 
 
 def structural_errors(rs: Ruleset) -> list[str]:
@@ -110,7 +119,7 @@ def structural_errors(rs: Ruleset) -> list[str]:
             errs.append("mode=pieces needs at least one piece definition")
         if rs.mode != "pieces":
             errs.append("piece rulesets require mode=pieces")
-        if rs.win_type not in ("royal", "line", "group", "majority"):
+        if rs.win_type not in ("royal", "line", "group", "majority", "connect"):
             errs.append(f"unknown piece objective {rs.win_type!r}")
         if rs.pie_rule:
             errs.append("pie rule is not supported for piece rulesets")
@@ -122,7 +131,7 @@ def structural_errors(rs: Ruleset) -> list[str]:
             directions=rs.directions,
             group_diagonal=rs.group_diagonal,
         )
-        if rs.win_type in ("line", "group"):
+        if rs.win_type in ("line", "group", "connect"):
             _eventual_windows_errs(rs, "piece", obj_spec, errs)
         ids: list[str] = []
         royal_ids: set[str] = set()
@@ -192,6 +201,9 @@ def structural_errors(rs: Ruleset) -> list[str]:
                     init_masks[1], rs.k, w, h, rs.group_diagonal
                 ):
                     errs.append("initial piece layout already contains a winning group")
+            elif rs.win_type == "connect":
+                if has_connection(init_masks[0], w, h, 0) or has_connection(init_masks[1], w, h, 1):
+                    errs.append("initial piece layout already connects the edges")
         if not (n <= rs.max_turns <= 4 * n):
             errs.append(f"max_turns {rs.max_turns} should be between {n} and {4 * n}")
         return errs
@@ -272,6 +284,9 @@ def structural_errors(rs: Ruleset) -> list[str]:
             elif spec.win_type == "group":
                 if has_group(board, spec.k, w, h, spec.group_diagonal):
                     errs.append(f"{label}: initial setup already contains a winning group")
+            elif spec.win_type == "connect":
+                if has_connection(board, w, h, idx):
+                    errs.append(f"{label}: initial setup already connects the edges")
 
     # pie rule
     if rs.pie_rule:

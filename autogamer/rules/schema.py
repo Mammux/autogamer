@@ -29,7 +29,7 @@ MAX_CELLS = 64
 MAX_CLASSIC_SIZE = 6
 
 DIRECTIONS = ("h", "v", "d1", "d2")
-WIN_TYPES = ("line", "group", "majority", "royal", "area")
+WIN_TYPES = ("line", "group", "majority", "royal", "area", "connect")
 KO_RULES = ("simple", "superko", "none")
 PLACEMENTS = ("any", "adjacent_own", "adjacent_stones", "gravity")
 MOVEMENTS = ("step", "king", "slide", "queen", "any")
@@ -257,6 +257,11 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
         k = 0
         directions = ()
         group_diagonal = False
+    elif win_type == "connect":
+        k = 0
+        directions = ()
+        group_diagonal = False
+        spec = replace(spec, misere=False)
     elif win_type == "group":
         directions = ()
     elif win_type == "line":
@@ -281,11 +286,11 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
 def _normalize_objective_fields(
     win_type: str, k: int, directions: tuple[str, ...], group_diagonal: bool, misere: bool
 ) -> tuple[int, tuple[str, ...], bool, bool]:
-    if win_type in ("majority", "area", "royal"):
+    if win_type in ("majority", "area", "royal", "connect"):
         k = 0
         directions = ()
         group_diagonal = False
-        if win_type in ("area", "royal"):
+        if win_type in ("area", "royal", "connect"):
             misere = False
     elif win_type == "group":
         directions = ()
@@ -332,7 +337,7 @@ def normalize(rs: Ruleset) -> Ruleset:
             sorted((int(pl), int(cell), str(pid)) for pl, cell, pid in rs.initial_pieces)
         )
         if rs.mode == "pieces":
-            win_type = rs.win_type if rs.win_type in ("royal", "line", "group", "majority") else "royal"
+            win_type = rs.win_type if rs.win_type in ("royal", "line", "group", "majority", "connect") else "royal"
             k, dirs, gd, misere = _normalize_objective_fields(
                 win_type, rs.k, rs.directions, rs.group_diagonal, rs.misere
             )
@@ -517,6 +522,8 @@ def _objective_label(spec: PlayerRules) -> str:
         text = f"line k={spec.k}[{'/'.join(spec.directions)}]"
     elif spec.win_type == "group":
         text = f"group>={spec.k}{'(8)' if spec.group_diagonal else '(4)'}"
+    elif spec.win_type == "connect":
+        text = "connect edges"
     else:
         text = "majority"
     if spec.misere:
@@ -535,8 +542,9 @@ def summary(rs: Ruleset) -> str:
     if rs.mode == "pieces":
         ids = ",".join(p.id for p in rs.pieces)
         royals = sum(1 for p in rs.pieces if p.royal)
+        obj = "royal-capture" if rs.win_type == "royal" else f"{rs.win_type}-goal"
         return (
-            f"{rs.width}x{rs.height} royal-capture pieces=[{ids}] royals={royals} "
+            f"{rs.width}x{rs.height} {obj} pieces=[{ids}] royals={royals} "
             f"start={len(rs.initial_pieces)} mode=pieces max_turns={rs.max_turns}"
         )
     bits = [f"{rs.width}x{rs.height}"]
@@ -546,6 +554,8 @@ def summary(rs: Ruleset) -> str:
         bits.append(f"{rs.k}-in-row[{'/'.join(rs.directions)}]")
     elif rs.win_type == "group":
         bits.append(f"group>={rs.k}{'(8)' if rs.group_diagonal else '(4)'}")
+    elif rs.win_type == "connect":
+        bits.append("connect(X top-bottom, O left-right)")
     else:
         bits.append("majority")
     if rs.misere:

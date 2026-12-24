@@ -20,6 +20,7 @@ from functools import lru_cache
 from typing import Any
 
 from autogamer.rules.geometry import (
+    has_connection,
     has_group,
     has_line,
     initial_bitboards,
@@ -725,6 +726,8 @@ def _has_win(compiled: CompiledRules, board: int, player: int) -> bool:
         return has_line(board, compiled.line_masks[player])
     if spec.win_type == "group":
         return has_group(board, spec.k, compiled.w, compiled.h, spec.group_diagonal)
+    if spec.win_type == "connect":
+        return has_connection(board, compiled.w, compiled.h, player)
     return False
 
 
@@ -800,7 +803,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         history_new = state.history + (key,)
         mover_spec = compiled.specs[state.turn]
         result: int | None = None
-        if mover_spec.win_type in ("line", "group"):
+        if mover_spec.win_type in ("line", "group", "connect"):
             mover_board = p0 if state.turn == 0 else p1
             if _has_win(compiled, mover_board, state.turn):
                 result = (1 - state.turn) if mover_spec.misere else state.turn
@@ -821,7 +824,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         result: int | None = None
         if captured_royal:
             result = mover
-        elif mover_spec.win_type in ("line", "group"):
+        elif mover_spec.win_type in ("line", "group", "connect"):
             mover_board = p0 if mover == 0 else p1
             if _has_win(compiled, mover_board, mover):
                 result = (1 - mover) if mover_spec.misere else mover
@@ -857,7 +860,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
 
     immediate: int | None = None
     mover_spec = compiled.specs[mover]
-    if mover_spec.win_type in ("line", "group"):
+    if mover_spec.win_type in ("line", "group", "connect"):
         mover_board = p0 if mover == 0 else p1
         if _has_win(compiled, mover_board, mover):
             immediate = (1 - mover) if mover_spec.misere else mover
@@ -892,7 +895,7 @@ def initial_state(compiled: CompiledRules) -> State:
     key0 = position_key(compiled, p0, p1, 0)
     st = State(p0, p1, 0, 0, (key0,), ONGOING)
     result = ONGOING
-    if compiled.win_type in ("line", "group"):
+    if compiled.win_type in ("line", "group", "connect"):
         if _has_win(compiled, p0, 0):
             result = 1 if compiled.specs[0].misere else 0
         elif _has_win(compiled, p1, 1):
