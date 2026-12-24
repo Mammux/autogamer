@@ -13,9 +13,8 @@ import json
 import os
 from typing import Any
 
-from autogamer.rules import ruleset_from_dict
 from autogamer.rules.expr import describe_expr
-from autogamer.rules.program import canonical_program, compile_program, program_from_ruleset
+from autogamer.rules.program import canonical_program, compile_program
 from autogamer.rules.program_modules import program_summary
 from autogamer.search.store import RunStore
 
@@ -184,7 +183,7 @@ def _pattern_description(pat) -> str:
     return text
 
 
-def _piece_rules_bullets(rs: Ruleset) -> list[str]:
+def _piece_rules_bullets(rs: Any) -> list[str]:
     spec = effective_player_rules(rs, 0)
     bullets = [f"<strong>Goal:</strong> {_esc(_goal_text(spec))}."]
     has_royal = any(p.royal for p in rs.pieces)
@@ -241,7 +240,7 @@ def _piece_rules_bullets(rs: Ruleset) -> list[str]:
     return bullets
 
 
-def _go_rules_bullets(rs: Ruleset) -> list[str]:
+def _go_rules_bullets(rs: Any) -> list[str]:
     spec = effective_player_rules(rs, 0)
     wt = spec.win_type
     komi_txt = f"{rs.komi:g}"
@@ -469,14 +468,11 @@ def _rules_bullets(rs) -> list[str]:
 
 
 def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
-    if record.get("program") is not None:
-        program = canonical_program(record["program"])
-    else:
-        # read-only legacy record fallback
-        rs_legacy = ruleset_from_dict(record["ruleset"])
-        program = canonical_program(program_from_ruleset(rs_legacy))
+    if record.get("program") is None:
+        raise ValueError("evaluation record has no rule program; migrate the run first")
+    program = canonical_program(record["program"])
     rs = _ProgramView(program)
-    h = record.get("program_hash") or record.get("ruleset_hash") or ""
+    h = record.get("program_hash") or ""
     page_summary = record.get("summary") or program_summary(program)
     title = f"Play · {page_summary}"
     rules_html = "".join(f"<li>{b}</li>" for b in _rules_bullets(rs))
@@ -507,7 +503,7 @@ def generate_play_page(
     ruleset_hash_value: str,
     out_path: str | None = None,
 ) -> str:
-    """Write a standalone playable HTML page for ``ruleset_hash_value`` from a run."""
+    """Write a standalone playable HTML page for ``program_hash_value`` from a run."""
     if not os.path.isdir(run_dir):
         raise FileNotFoundError(f"run directory not found: {run_dir}")
     store = RunStore(run_dir)
@@ -2050,7 +2046,7 @@ PLAY_APP_JS = r"""
     var enjoyment = els.ratingEnjoyment.value === "" ? null : Number(els.ratingEnjoyment.value);
     if (enjoyment !== null && !Number.isFinite(enjoyment)) enjoyment = null;
     return {
-      ruleset_hash: RULESET_HASH,
+      program_hash: RULESET_HASH,
       enjoyment: enjoyment,
       would_play_again: !!els.ratingAgain.checked,
       fairness: els.ratingFairness.value || null,

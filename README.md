@@ -78,10 +78,15 @@ movement. The page labels the current phase, and the rules text explicitly notes
 can end before the movement phase is reached (for example a misère group objective that ends the
 game while the board is still filling).
 
-## Ruleset grammar
+## Rule program grammar
 
-A ruleset is a JSON-serializable record. Malformed or degenerate rulesets are rejected by cheap
-structural checks and random-playout filters before any training happens.
+The canonical representation is a versioned JSON **rule program** (`schema: "autogamer.rule-ir"`,
+version 2) with top-level modules: `board`, `setup`, `players`, `actions`, `triggers`,
+`objectives`, `legality`, `scoring` and `termination`.  Malformed or degenerate programs are
+rejected by program-native structural checks and random-playout validation before training.
+
+The fields below are the base `board`/`setup`/`players` inputs expanded into those modules by
+`sync_program_modules` (and available through `autogamer.rules.builders`):
 
 | Field | Values | Meaning |
 |---|---|---|
@@ -107,19 +112,17 @@ structural checks and random-playout filters before any training happens.
 | `royal_check` | bool (piece mode only) | optional check/royal-safety mode: moves leaving your royal attacked are illegal, checkmate wins and stalemate is a draw |
 | `expr` | bounded expression AST | custom objective expression (`win_type="expr"`), either shared or per-player in `p0_rules`/`p1_rules` |
 
-By default both players share the same rules. A ruleset can give X and O separate `PlayerRules`
-(`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`);
-both players must share the objective family (`win_type`), while line length, directions, misère,
-capture and placement/movement abilities may differ. Symmetric rulesets omit the nested fields and
-keep their original serialized form.
+By default both players share the same player spec. A program can give X and O separate specs
+(`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`,
+`expr`); both players must share the objective family (`win_type`), while line length, directions,
+misère, capture, expression and placement/movement abilities may differ.
 
-Termination: an immediate win condition (for the mover's own objective and misère setting), a full
-board, threefold repetition (draw), `max_turns` (draw), or no legal move (that player loses, unless
-a pure-placement board filled up, which is a draw). Action ids are global per board size: `0..N-1`
-place, `N..N+N*N-1` move `src -> dst`, and `N+N*N` pie-rule swap. Rulesets are canonicalized under
-the board symmetries that preserve player identity, the labelled starting setup and the gravity
-direction, so equivalent descriptions collapse to one hash. Asymmetric rulesets are not swapped
-between X and O because X always moves first.
+Termination is explicit in the program's `termination` module: immediate objectives, full-board
+resolution, repetition/max-turn resolution and no-legal-move outcomes all come from program data.
+Action ids are global per board size: `0..N-1` place, `N..N+N*N-1` move `src -> dst`, and `N+N*N`
+pie-rule swap. Programs are canonicalized under the board symmetries that preserve player identity,
+the labelled starting setup and the gravity direction, so equivalent descriptions collapse to one
+`program_hash` (asymmetric players are not swapped because X always moves first).
 
 ### Piece rulesets and `simple_chess`
 
@@ -196,9 +199,12 @@ classic and piece mutations.
 
 The canonical, versioned **rule program** (`autogamer/rules/program.py`, schema
 `autogamer.rule-ir` v2) is the only runtime, search and storage representation. The old
-`Ruleset` classes remain only as an authoring/import front-end: `program_from_ruleset` is a
-one-way converter (`autogamer validate`/`eval`/`search` seeds/import can use it), and there is
-no reverse `ruleset_from_program` projection. Programs contain:
+`Ruleset` authoring schema and converter live only in the isolated `autogamer.legacy` package:
+`autogamer import-ruleset old.json --out program.json` converts old ruleset JSON one-way, and
+`autogamer migrate-run <old_run> --out <new_run>` migrates old run databases (records, lineage,
+ratings) to the program-native schema. No runtime engine, evaluation, search or player module
+imports `autogamer.legacy`, and there is no reverse program-to-ruleset projection. Programs
+contain:
 
 - **Board/setup/players/actions** — explicit board, setup options, per-player specs, action
   templates and explicit `termination` rules (ply limit, no-actions, full-board, repetition).
@@ -335,10 +341,11 @@ recalibrated if the learner changes.
 ## Search loop
 
 - **Program-only representation**: search, lineage, archive, deduplication, cache keys, worker
-  payloads and candidate identity use the canonical rule program (`program_hash`). New evaluation
-  records store `program`/`program_hash` and a program summary only (no legacy `ruleset` field);
-  `ruleset_hash` is kept as the primary record-id field and equals `program_hash`. Old runs with
-  legacy records remain readable through the store's hash-alias table.
+  payloads, store schema (`programs`/`evaluations.program_hash`/`ratings.program_hash`) and
+  candidate identity use the canonical rule program (`program_hash`). Evaluation records store
+  `program`/`program_hash` and a program summary only (no `ruleset` field). Legacy run databases
+  are rejected by the new store with a migration hint; `migrate-run` converts them into new
+  program-native runs.
 - **Program-native mutation**: the loop mutates canonical programs via
   `propose_program_mutation` and `program_ops`, covering board resize/blocked/max-turns, classic
   modes/objectives/k/directions/placement/movement/capture/pie/asymmetry, piece objectives/move
@@ -424,7 +431,7 @@ parallel worker and shared-cache machinery as search.
 
 ```
 runs/<name>/
-  state.sqlite                 programs/rulesets, evaluations (proxy/full/verified), hash aliases, lineage, ratings, meta
+  state.sqlite                 programs, evaluations (by program_hash; proxy/full/verified), lineage, ratings, meta
   models/<hash>_s<seed>.pt     final models of full evaluations
   models/verified/<hash>_s*.pt final models of verification runs
   report.html, play-<hash>.html generated pages (when requested)
@@ -441,8 +448,8 @@ verification info; `play` writes a standalone playable page for any evaluated ru
 
 ```
 autogamer list-builtins
-autogamer validate <ruleset> [--playouts 16] [--program]
-autogamer eval <ruleset> [--fidelity full|proxy] [--rounds R] [--seeds S] [--games G]
+autogamer validate <program-or-builtin> [--playouts 16] [--program]
+autogamer eval <program-or-builtin> [--fidelity full|proxy] [--rounds R] [--seeds S] [--games G]
                        [--out DIR] [--json] [--verbose]
 autogamer benchmark [--fidelity full|proxy] [--out DIR] [--include-pieces]
 autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
@@ -458,6 +465,8 @@ autogamer rate <run_dir> [<hash>] [--enjoyment 1..5] [--would-play-again]
                 [--fairness balanced|first|second] [--verdict ...] [--comment TEXT]
                 [--import FILE] [--export FILE]
 autogamer calibrate <run_dir> [--alpha 1.0]
+autogamer import-ruleset <old-ruleset.json> [--out program.json]
+autogamer migrate-run <old-run-dir> --out <new-run-dir>
 ```
 
 ## Tests
@@ -466,8 +475,9 @@ autogamer calibrate <run_dir> [--alpha 1.0]
 .venv/bin/pytest
 ```
 
-The suite covers ruleset canonicalization/mutation (including asymmetric rules, labelled setups and
-gravity orientation), engine rules (known tic-tac-toe counts, asymmetric goals/capture/movement/
+The suite covers program-language builders/canonicalization/validation/mutation, one-way legacy
+import and old-run migration, isolation of `autogamer.legacy` from runtime imports, golden
+program traces, engine rules (known tic-tac-toe counts, asymmetric goals/capture/movement/
 misère, pie rule, repetition, piece movement/captures, capturable royals, no-moves loss and
 move-limit draws on 8×8 `simple_chess`, Go liberty captures, suicide, simple/superko ko, passes,
 area scoring/komi and move-limit scoring on 7×7 `mini_go_7x7`), the learner improving on

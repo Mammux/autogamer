@@ -6,13 +6,15 @@ import pytest
 from autogamer.cli import main
 from autogamer.engine import compile_rules, decode_action, initial_state, legal_actions, position_key, step
 from autogamer.engine.game import DRAW, ONGOING, State
-from autogamer.eval.evaluate import EvalConfig, evaluate_ruleset
+from autogamer.eval.evaluate import EvalConfig, evaluate_program
 from autogamer.html_report import generate_report
 from autogamer.play_page import generate_play_page
 from autogamer.report import format_board, format_game
-from autogamer.rules import BUILTINS, MovePattern, PieceDef, Ruleset, normalize, ruleset_hash, ruleset_from_dict, ruleset_to_dict
-from autogamer.rules.schema import summary
-from autogamer.rules.validate import structural_errors, validate_ruleset
+from autogamer.rules import BUILTINS
+from autogamer.rules.program import canonical_program, compile_program, program_hash
+from autogamer.rules.program_modules import program_summary
+from autogamer.rules.program_validate import structural_program_errors, validate_program_playable
+from tests.program_helpers import make_program, normalize
 from autogamer.search import RunStore
 
 
@@ -21,6 +23,9 @@ def _go(width, height, **kw):
         width=width,
         height=height,
         mode="go",
+        placement=None,
+        movement=None,
+        capture=None,
         komi=0.0,
         ko_rule="simple",
         allow_suicide=False,
@@ -29,7 +34,7 @@ def _go(width, height, **kw):
         repetition_limit=None,
     )
     defaults.update(kw)
-    return normalize(Ruleset(**defaults))
+    return make_program(**defaults)
 
 
 def _state(c, p0, p1, turn, hist=None, passes=0, ply=0, result=ONGOING):
@@ -38,26 +43,21 @@ def _state(c, p0, p1, turn, hist=None, passes=0, ply=0, result=ONGOING):
 
 
 def test_mini_go_ruleset_schema_and_validation():
-    rs = BUILTINS["mini_go_7x7"]
-    assert structural_errors(rs) == []
-    assert rs.mode == "go" and rs.win_type == "area"
-    assert rs.komi == 0.5 and rs.ko_rule == "simple" and not rs.allow_suicide
-    assert rs.passes_to_end == 2 and rs.max_turns == 240 and rs.repetition_limit is None
-    d = ruleset_to_dict(rs)
-    assert d["mode"] == "go" and d["komi"] == 0.5 and d["ko_rule"] == "simple"
-    assert d["passes_to_end"] == 2 and d["allow_suicide"] is False
-    assert ruleset_from_dict(d) == rs
-    assert "area-score-Go" in summary(rs)
-    assert ruleset_hash(rs) == ruleset_hash(ruleset_from_dict(d))
-    # classic rulesets still serialize without go fields
-    ttt = ruleset_to_dict(BUILTINS["tic_tac_toe"])
-    assert not any(k in ttt for k in ("komi", "ko_rule", "allow_suicide", "passes_to_end"))
+    prog = BUILTINS["mini_go_7x7"]
+    assert structural_program_errors(prog) == []
+    setup = prog["setup"]
+    assert setup["mode"] == "go" and prog["players"][0]["win_type"] == "area"
+    assert setup["komi"] == 0.5 and setup["ko_rule"] == "simple" and not setup["allow_suicide"]
+    assert setup["passes_to_end"] == 2 and setup["max_turns"] == 240 and setup["repetition_limit"] is None
+    assert canonical_program(prog) == prog
+    assert "area-score-Go" in program_summary(prog)
+    assert compile_program(prog)["program_hash"] == program_hash(prog)
 
-    assert any("ko_rule" in e for e in structural_errors(_go(5, 5, ko_rule="bogus")))
-    assert any("passes_to_end" in e for e in structural_errors(_go(5, 5, passes_to_end=0)))
-    assert any("max_turns" in e for e in structural_errors(_go(5, 5, max_turns=3000)))
-    assert any("komi" in e for e in structural_errors(_go(5, 5, komi=float("nan"))))
-    assert validate_ruleset(rs, playouts=3, seed=0)[0] is True
+    assert any("ko_rule" in e for e in structural_program_errors(_go(5, 5, ko_rule="bogus")))
+    assert any("passes_to_end" in e for e in structural_program_errors(_go(5, 5, passes_to_end=0)))
+    assert any("max_turns" in e for e in structural_program_errors(_go(5, 5, max_turns=3000)))
+    assert any("komi" in e for e in structural_program_errors(_go(5, 5, komi=float("nan"))))
+    assert validate_program_playable(prog, playouts=3, seed=0)[0] is True
 
 
 def test_go_capture_groups_and_suicide():
@@ -190,7 +190,7 @@ def test_go_eval_report_and_replay(tmp_path):
             "qk_dim": 4,
         },
     )
-    rec = evaluate_ruleset(rs, cfg, save_games=True)
+    rec = evaluate_program(rs, cfg, save_games=True)
     assert rec["valid"] is True
     d = rec["descriptors"]
     assert d["go_mode"] is True and d["piece_mode"] is False

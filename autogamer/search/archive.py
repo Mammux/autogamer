@@ -176,7 +176,7 @@ class Archive:
         if cur is not None and cur.get("score", 0.0) >= record.get("score", 0.0):
             return False
         self.bins[key] = record
-        by_hash = {r["ruleset_hash"]: r for r in self.bins.values()}
+        by_hash = {r["program_hash"]: r for r in self.bins.values()}
         entries = list(by_hash.values())
         self.top = sorted(entries, key=lambda r: r.get("score", 0.0), reverse=True)[: self.top_n]
         self.front = pareto_front(entries)

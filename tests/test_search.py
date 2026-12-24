@@ -6,6 +6,7 @@ from autogamer.cli import main
 from autogamer.eval.evaluate import EvalConfig
 from autogamer.search import Archive, RunStore, SearchConfig, parse_budget, run_search
 from autogamer.search.archive import Archive, archive_key, descriptor, pareto_front
+from autogamer.rules import build_program
 
 
 def _tiny(fidelity):
@@ -49,34 +50,35 @@ def test_parse_budget():
 
 
 def test_descriptor_bins():
-    rec1 = {"ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place"}}
-    rec2 = {"ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place"}}
-    assert descriptor(rec1) == descriptor(rec2)
-    rec3 = {"ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place", "capture": "flip"}}
-    assert descriptor(rec1) != descriptor(rec3)
+    p1 = build_program(width=3, height=3, k=3, mode="place")
+    p2 = build_program(width=3, height=3, k=3, mode="place")
+    assert descriptor({"program": p1}) == descriptor({"program": p2})
+    p3 = build_program(width=3, height=3, k=3, mode="place", capture="flip")
+    assert descriptor({"program": p1}) != descriptor({"program": p3})
 
 
 def test_archive_keeps_best_per_bin():
     arch = Archive()
-    base = {"valid": True, "ruleset": {"width": 3, "height": 3, "win_type": "line", "k": 3, "mode": "place"}}
-    a = dict(base, score=0.4, ruleset_hash="a")
-    b = dict(base, score=0.6, ruleset_hash="b")
-    c = dict(base, score=0.5, ruleset_hash="c")
+    prog = build_program(width=3, height=3, k=3, mode="place")
+    base = {"valid": True, "program": prog}
+    a = dict(base, score=0.4, program_hash="a")
+    b = dict(base, score=0.6, program_hash="b")
+    c = dict(base, score=0.5, program_hash="c")
     assert arch.add(a)
     assert arch.add(b)
     assert not arch.add(c)
-    assert [r["ruleset_hash"] for r in arch.entries()] == ["b"]
+    assert [r["program_hash"] for r in arch.entries()] == ["b"]
 
 
 def test_descriptor_behavior_buckets_and_archive_keeps_all_bins():
-    rs = {"width": 4, "height": 4, "win_type": "line", "k": 3, "mode": "place"}
+    prog = build_program(width=4, height=4, k=3, mode="place")
     short = {
-        "valid": True, "ruleset": rs, "score": 0.5, "ruleset_hash": "s",
+        "valid": True, "program": prog, "score": 0.5, "program_hash": "s",
         "descriptors": {"strong_mean_length": 5.0},
         "criteria": {"balance": {"draw_rate": 0.0}},
     }
     long_high = {
-        "valid": True, "ruleset": rs, "score": 0.55, "ruleset_hash": "l",
+        "valid": True, "program": prog, "score": 0.55, "program_hash": "l",
         "descriptors": {"strong_mean_length": 20.0},
         "criteria": {"balance": {"draw_rate": 0.8}},
     }
@@ -86,11 +88,10 @@ def test_descriptor_behavior_buckets_and_archive_keeps_all_bins():
     arch = Archive(top_n=2)
     assert arch.add(short)
     assert arch.add(long_high)
-    # a third distinct behavioral bin beyond top_n is still kept for parent sampling
     third = {
         "valid": True,
-        "ruleset": {"width": 4, "height": 4, "win_type": "line", "k": 3, "mode": "place", "capture": "flip"},
-        "score": 0.2, "ruleset_hash": "t",
+        "program": build_program(width=4, height=4, k=3, mode="place", capture="flip"),
+        "score": 0.2, "program_hash": "t",
         "descriptors": {"strong_mean_length": 10.0},
         "criteria": {"balance": {"draw_rate": 0.2}},
     }
@@ -108,27 +109,27 @@ def test_pareto_front_and_behavioral_archive_key():
         "tension": {"score": t},
         "diversity": {"score": di},
     }
-    base = {"valid": True, "ruleset": {"width": 4, "height": 4, "win_type": "line", "k": 3, "mode": "place"}}
-    a = dict(base, ruleset_hash="a", score=0.6, criteria=crit(0.9, 0.3, 0.5, 0.5, 0.5, 0.5), descriptors={})
+    base = {"valid": True, "program": build_program(width=4, height=4, k=3, mode="place")}
+    a = dict(base, program_hash="a", score=0.6, criteria=crit(0.9, 0.3, 0.5, 0.5, 0.5, 0.5), descriptors={})
     b = dict(
         base,
-        ruleset_hash="b",
+        program_hash="b",
         score=0.55,
         criteria=crit(0.2, 0.8, 0.5, 0.5, 0.5, 0.5),
         descriptors={},
-        ruleset={**base["ruleset"], "capture": "flip"},
+        program=build_program(width=4, height=4, k=3, mode="place", capture="flip"),
     )
-    c = dict(base, ruleset_hash="c", score=0.4, criteria=crit(0.1, 0.2, 0.2, 0.2, 0.2, 0.2), descriptors={})
+    c = dict(base, program_hash="c", score=0.4, criteria=crit(0.1, 0.2, 0.2, 0.2, 0.2, 0.2), descriptors={})
     front = pareto_front([a, b, c])
-    assert {r["ruleset_hash"] for r in front} == {"a", "b"}
+    assert {r["program_hash"] for r in front} == {"a", "b"}
     arch = Archive(top_n=1)
     assert arch.add(c)
     assert arch.add(a)
     assert arch.add(b)
-    assert {r["ruleset_hash"] for r in arch.front_entries()} == {"a", "b"}
+    assert {r["program_hash"] for r in arch.front_entries()} == {"a", "b"}
 
     live = dict(a, descriptors={"rule_usage": {"dead": []}})
-    dead = dict(a, ruleset_hash="d", descriptors={"rule_usage": {"dead": ["movement"]}})
+    dead = dict(a, program_hash="d", descriptors={"rule_usage": {"dead": ["movement"]}})
     assert archive_key(live) != archive_key(dead)
 
 
@@ -149,7 +150,7 @@ def test_search_creates_archive_lineage_and_resumes(tmp_path):
     full = store.records(fidelity="full", valid_only=True)
     assert len(full) >= 2
     # at least one mutated candidate has lineage pointing to an evaluated parent
-    lineages = [store.lineage(r["ruleset_hash"]) for r in full]
+    lineages = [store.lineage(r["program_hash"]) for r in full]
     assert any(lin and lin["parent_hash"] for lin in lineages)
     assert any(
         lin and lin["mutation"].get("type") == "mutate" and lin["mutation"].get("changed")
@@ -162,7 +163,7 @@ def test_search_creates_archive_lineage_and_resumes(tmp_path):
             assert lin["parent_hash"] in known
     # record_for prefers the full record when both fidelities exist for a hash
     for r in full:
-        best = store.record_for(r["ruleset_hash"])
+        best = store.record_for(r["program_hash"])
         assert best is not None and best.get("fidelity") == "full"
     # resume: cached seed is not re-evaluated and one more candidate is added
     before_proxy = store.count("proxy")
@@ -185,7 +186,7 @@ def test_search_local_refinement_and_operator_weights(tmp_path):
     )
     assert res["pareto_front"] >= 1
     store = RunStore(run_dir)
-    lineages = [store.lineage(r["ruleset_hash"]) for r in store.records(fidelity="full")]
+    lineages = [store.lineage(r["program_hash"]) for r in store.records(fidelity="full")]
     lineages = [lin for lin in lineages if lin]
     assert any(
         lin["mutation"].get("type") == "refine" and lin["mutation"].get("ops")
@@ -201,14 +202,15 @@ def test_search_local_refinement_and_operator_weights(tmp_path):
 def test_propose_mutation_named_reports_operators():
     import numpy as np
 
-    from autogamer.rules import BUILTINS, propose_mutation_named
+    from autogamer.rules import BUILTINS
+    from autogamer.rules.search_mutate import propose_program_mutation
 
     rng = np.random.default_rng(4)
-    out = propose_mutation_named(BUILTINS["three_in_row_4x4"], rng)
+    out = propose_program_mutation(BUILTINS["three_in_row_4x4"], rng)
     assert out is not None
     cand, ops = out
     assert ops and all(isinstance(o, str) for o in ops)
-    assert cand is not None
+    assert cand is not None and cand.get("schema") == "autogamer.rule-ir"
 
 
 def test_cli_show_and_replay(tmp_path, capsys):
@@ -217,7 +219,7 @@ def test_cli_show_and_replay(tmp_path, capsys):
     store = RunStore(run_dir)
     top = store.top(1, fidelity="full")
     assert top
-    h = top[0]["ruleset_hash"]
+    h = top[0]["program_hash"]
     store.close()
 
     rc = main(["show", run_dir, "--top", "3"])

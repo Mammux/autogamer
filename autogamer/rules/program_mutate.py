@@ -17,7 +17,7 @@ from .expr import (
     validate_expr,
     var,
 )
-from .schema import DIRECTIONS, PlayerRules, Ruleset, effective_player_rules, normalize
+from .constants import DIRECTIONS
 
 MAX_EXPR_NODES = 20
 
@@ -37,21 +37,21 @@ def _edge_connect_expr() -> dict[str, Any]:
     }
 
 
-def _random_line_expr(rs: Ruleset, rng: np.random.Generator) -> dict[str, Any]:
+def _random_line_expr(rs: Any, rng: np.random.Generator) -> dict[str, Any]:
     hi = max(3, max(rs.width, rs.height))
     k = int(rng.integers(3, hi + 1))
     dirs = [d for d in DIRECTIONS if rng.random() < 0.7] or [DIRECTIONS[int(rng.integers(4))]]
     return call("line", var("player"), k, sorted(set(dirs)))
 
 
-def _random_group_expr(rs: Ruleset, rng: np.random.Generator) -> dict[str, Any]:
+def _random_group_expr(rs: Any, rng: np.random.Generator) -> dict[str, Any]:
     unblocked = max(1, rs.n_cells - len(rs.blocked))
     hi = max(3, min(6, unblocked))
     k = int(rng.integers(3, hi + 1)) if hi >= 3 else 3
     return call("group", var("player"), k, bool(rng.integers(2)))
 
 
-def random_primitive_expr(rs: Ruleset, rng: np.random.Generator) -> dict[str, Any]:
+def random_primitive_expr(rs: Any, rng: np.random.Generator) -> dict[str, Any]:
     """Sample one bounded objective predicate for ``rs``."""
     kinds = ["line", "group", "connect", "ring"]
     kind = _pick(rng, kinds)
@@ -75,7 +75,7 @@ def combine_exprs(
 
 
 def random_objective_expr(
-    rs: Ruleset, rng: np.random.Generator, max_nodes: int = MAX_EXPR_NODES
+    rs: Any, rng: np.random.Generator, max_nodes: int = MAX_EXPR_NODES
 ) -> dict[str, Any]:
     expr = random_primitive_expr(rs, rng)
     if rng.random() < 0.4:
@@ -84,7 +84,7 @@ def random_objective_expr(
 
 
 def objective_expr_from_spec(
-    spec: PlayerRules, rs: Ruleset, rng: np.random.Generator
+    spec: Any, rs: Any, rng: np.random.Generator
 ) -> dict[str, Any]:
     if spec.expr is not None:
         return canonical_expr(spec.expr)
@@ -97,7 +97,7 @@ def objective_expr_from_spec(
     return random_objective_expr(rs, rng)
 
 
-def _tweak_line_node(node: dict[str, Any], rs: Ruleset, rng: np.random.Generator) -> dict[str, Any]:
+def _tweak_line_node(node: dict[str, Any], rs: Any, rng: np.random.Generator) -> dict[str, Any]:
     args = list(node["args"])
     if len(args) != 3:
         return random_primitive_expr(rs, rng)
@@ -127,7 +127,7 @@ def _tweak_line_node(node: dict[str, Any], rs: Ruleset, rng: np.random.Generator
     return {"op": "line", "args": args}
 
 
-def _tweak_group_node(node: dict[str, Any], rs: Ruleset, rng: np.random.Generator) -> dict[str, Any]:
+def _tweak_group_node(node: dict[str, Any], rs: Any, rng: np.random.Generator) -> dict[str, Any]:
     args = list(node["args"])
     if len(args) != 3:
         return random_primitive_expr(rs, rng)
@@ -165,7 +165,7 @@ def _tweak_const(node: dict[str, Any], rng: np.random.Generator) -> dict[str, An
 
 def mutate_objective_expr(
     expr: dict[str, Any],
-    rs: Ruleset,
+    rs: Any,
     rng: np.random.Generator,
     max_nodes: int = MAX_EXPR_NODES,
 ) -> dict[str, Any]:

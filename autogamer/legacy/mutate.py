@@ -34,7 +34,7 @@ from .schema import (
     normalize,
     with_player_rules,
 )
-from .program_mutate import (
+from autogamer.rules.program_mutate import (
     combine_exprs,
     mutate_objective_expr,
     objective_expr_from_spec,

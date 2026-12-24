@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from .geometry import (
+from autogamer.rules.geometry import (
     group_components,
     has_connection,
     has_group,
@@ -15,7 +15,7 @@ from .geometry import (
     initial_bitboards,
     line_window_masks,
 )
-from .expr import validate_expr
+from autogamer.rules.expr import validate_expr
 from .schema import (
     CAPTURES,
     DIRECTIONS,

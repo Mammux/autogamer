@@ -425,9 +425,9 @@ def _result_card(
     scores = _criteria_scores(rec)
     score = _clamp01(rec.get("score", 0.0))
     summary = _esc(rec.get("summary", "Unnamed ruleset"))
-    ruleset_hash = _esc(rec.get("ruleset_hash", ""))
+    program_hash = _esc(rec.get("program_hash", ""))
     solver = (rec.get("descriptors") or {}).get("solver") or {}
-    chips = [f'<span class="chip mono">{ruleset_hash}</span>']
+    chips = [f'<span class="chip mono">{program_hash}</span>']
     if rec.get("interesting"):
         chips.append('<span class="chip good">Interesting</span>')
     if verified_rec is not None:
@@ -537,8 +537,8 @@ def render_report(
             idx + 1,
             defs,
             weights,
-            lineages.get(rec.get("ruleset_hash", "")),
-            verified.get(rec.get("ruleset_hash", "")),
+            lineages.get(rec.get("program_hash", "")),
+            verified.get(rec.get("program_hash", "")),
         )
         for idx, rec in enumerate(records)
     )
@@ -668,7 +668,7 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
     try:
         full_valid = store.records(fidelity="full", valid_only=True)
         full_valid.sort(
-            key=lambda r: (float(r.get("score", 0.0)), str(r.get("ruleset_hash", ""))),
+            key=lambda r: (float(r.get("score", 0.0)), str(r.get("program_hash", ""))),
             reverse=True,
         )
         if full_valid:
@@ -677,7 +677,7 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
         else:
             proxy_valid = store.records(fidelity="proxy", valid_only=True)
             proxy_valid.sort(
-                key=lambda r: (float(r.get("score", 0.0)), str(r.get("ruleset_hash", ""))),
+                key=lambda r: (float(r.get("score", 0.0)), str(r.get("program_hash", ""))),
                 reverse=True,
             )
             source = proxy_valid
@@ -692,9 +692,9 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
             "top_score": float(records[0].get("score", 0.0)) if records else 0.0,
             "showing_proxy": showing_proxy and bool(records),
         }
-        lineages = {r.get("ruleset_hash", ""): store.lineage(r.get("ruleset_hash", "")) for r in records}
+        lineages = {r.get("program_hash", ""): store.lineage(r.get("program_hash", "")) for r in records}
         verified_records = store.records(fidelity="verified", valid_only=True)
-        verified_map = {r.get("ruleset_hash", ""): r for r in verified_records}
+        verified_map = {r.get("program_hash", ""): r for r in verified_records}
         verification_meta = store.get_meta("verification")
     finally:
         store.close()

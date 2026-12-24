@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .expr import canonical_expr, describe_expr, validate_expr
+from autogamer.rules.expr import canonical_expr, describe_expr, validate_expr
 
 MIN_SIZE = 3
 MAX_SIZE = 8

@@ -2,13 +2,13 @@ import numpy as np
 
 from autogamer.engine import compile_rules, initial_state
 from autogamer.eval.diagnostics import analyze_utilization
-from autogamer.rules import BUILTINS
+from autogamer.rules import BUILTINS, build_program, move_pattern, piece_def
+from autogamer.rules.builders import KING, ORTHO
 from autogamer.rules.complexity import rule_complexity
 from autogamer.rules.expr import count_nodes, validate_expr
-from autogamer.rules.mutate import _op_objective_expr, _op_piece_expr, propose_mutation_named
 from autogamer.rules.program import (
     compile_program,
-    program_from_ruleset,
+    canonical_program,
     program_hash,
     validate_program,
 )
@@ -18,18 +18,25 @@ from autogamer.rules.program_mutate import (
     mutate_program,
     random_objective_expr,
 )
-from autogamer.rules.validate import structural_errors
+from autogamer.rules.program_ops import (
+    _base_of,
+    _board_ctx,
+    _op_objective_expr,
+    _op_piece_expr,
+)
+from autogamer.rules.program_validate import structural_program_errors
+from autogamer.rules.search_mutate import propose_program_mutation
 
 
 def test_random_and_mutated_objective_expressions_are_bounded_and_playable():
     rng = np.random.default_rng(3)
-    rs = BUILTINS["three_in_row_4x4"]
+    ctx = _board_ctx(BUILTINS["three_in_row_4x4"])
     for _ in range(20):
-        expr = random_objective_expr(rs, rng)
+        expr = random_objective_expr(ctx, rng)
         assert validate_expr(expr) == []
         assert count_nodes(expr) <= MAX_EXPR_NODES
         for _ in range(10):
-            new = mutate_objective_expr(expr, rs, rng)
+            new = mutate_objective_expr(expr, ctx, rng)
             assert validate_expr(new) == []
             assert count_nodes(new) <= MAX_EXPR_NODES
             assert new != expr
@@ -39,7 +46,7 @@ def test_random_and_mutated_objective_expressions_are_bounded_and_playable():
 def test_program_module_mutation_changes_hash_and_compiles():
     rng = np.random.default_rng(0)
     for name in ("tic_tac_toe", "flip_4x4", "connect_5x5", "simple_chess", "mini_go_7x7"):
-        prog = program_from_ruleset(BUILTINS[name])
+        prog = canonical_program(BUILTINS[name])
         h0 = program_hash(prog)
         for _ in range(5):
             mut = mutate_program(prog, rng)
@@ -50,45 +57,46 @@ def test_program_module_mutation_changes_hash_and_compiles():
             prog = mut
 
 
-def test_ruleset_mutations_generate_objective_expressions():
+def test_program_mutations_generate_objective_expressions():
     rng = np.random.default_rng(5)
-    ttt = BUILTINS["tic_tac_toe"]
+    ttt = canonical_program(BUILTINS["tic_tac_toe"])
     for _ in range(15):
-        cand = _op_objective_expr(ttt, rng)
-        assert cand.win_type == "expr"
-        assert cand.expr is not None and validate_expr(cand.expr) == []
-        assert structural_errors(cand) == []
-        assert count_nodes(cand.expr) <= MAX_EXPR_NODES
-        # all generated objective primitives are false at the empty start
+        cand = _op_objective_expr(_base_of(ttt), rng)
+        assert cand is not None
+        assert cand["players"][0]["win_type"] == "expr"
+        expr = cand["players"][0].get("expr")
+        assert expr is not None and validate_expr(expr) == []
+        assert structural_program_errors(cand) == []
+        assert count_nodes(expr) <= MAX_EXPR_NODES
         compiled = compile_rules(cand)
         assert initial_state(compiled).result == -1
-        # expression mutation keeps it in the expression family
-        cand2 = _op_objective_expr(cand, rng)
-        assert cand2.win_type == "expr" and cand2.expr is not None
-        assert structural_errors(cand2) == []
+        cand2 = _op_objective_expr(_base_of(cand), rng)
+        assert cand2 is not None and cand2["players"][0]["win_type"] == "expr"
+        assert structural_program_errors(cand2) == []
 
-    # piece rulesets can also carry expression objectives
-    chess = BUILTINS["simple_chess"]
+    chess = canonical_program(BUILTINS["simple_chess"])
     for _ in range(10):
-        cand = _op_piece_expr(chess, rng)
-        assert cand.mode == "pieces" and cand.win_type == "expr"
-        assert structural_errors(cand) == []
+        cand = _op_piece_expr(_base_of(chess), rng)
+        assert cand is not None
+        assert cand["setup"]["mode"] == "pieces"
+        assert cand["players"][0]["win_type"] == "expr"
+        assert structural_program_errors(cand) == []
         assert compile_rules(cand) is not None
 
-    # mutation operator pool can actually reach win_type=expr
     found = False
     for _ in range(200):
-        out = propose_mutation_named(BUILTINS["three_in_row_4x4"], rng)
-        if out is not None and out[0].win_type == "expr":
+        out = propose_program_mutation(ttt, rng)
+        if out is not None and out[0]["players"][0]["win_type"] == "expr":
             found = True
             break
     assert found
 
 
-def test_expr_ruleset_validation_and_complexity():
+def test_expr_program_validation_and_complexity():
     rng = np.random.default_rng(7)
     for _ in range(10):
-        cand = _op_objective_expr(BUILTINS["tic_tac_toe"], rng)
+        cand = _op_objective_expr(_base_of(BUILTINS["tic_tac_toe"]), rng)
+        assert cand is not None
         cx = rule_complexity(cand)
         assert cx["score"] > rule_complexity(BUILTINS["tic_tac_toe"])["score"]
         assert any(f.startswith("objective_expr") for f in cx["features"])
@@ -107,36 +115,26 @@ def test_program_trigger_diagnostics_and_primitives():
     assert "capture_flip" in flip_usage["triggers_declared"]
     assert "capture_flip" in flip_usage["triggers_fired"]
 
-    from autogamer.rules import Ruleset, normalize
-    from autogamer.rules.builtin import _KING
-    from autogamer.rules.schema import MovePattern, PieceDef
-
-    rs = normalize(
-        Ruleset(
-            width=4,
-            height=4,
-            mode="pieces",
-            win_type="royal",
-            royal_check=True,
-            pieces=(
-                PieceDef(id="K", moves=(MovePattern(steps=_KING),), royal=True),
-                PieceDef(
-                    id="R",
-                    moves=(
-                        MovePattern(
-                            rays=((1, 0), (-1, 0), (0, 1), (0, -1)),
-                        ),
-                    ),
-                ),
-            ),
-            initial_pieces=((0, 0, "K"), (0, 1, "R"), (1, 15, "K"), (1, 3, "R")),
-            max_turns=60,
-            repetition_limit=None,
-        )
+    check_prog = build_program(
+        width=4,
+        height=4,
+        mode="pieces",
+        win_type="royal",
+        placement=None,
+        movement=None,
+        capture=None,
+        royal_check=True,
+        pieces=(
+            piece_def("K", (move_pattern(steps=KING),), royal=True),
+            piece_def("R", (move_pattern(rays=ORTHO),)),
+        ),
+        initial_pieces=((0, 0, "K"), (0, 1, "R"), (1, 15, "K"), (1, 3, "R")),
+        max_turns=60,
+        repetition_limit=None,
     )
     check_usage = analyze_utilization(
-        compile_rules(rs),
-        action_sequences=[[16 + 0 * 16 + 5]],  # K move; no check delivered
+        compile_rules(check_prog),
+        action_sequences=[[16 + 0 * 16 + 5]],
         random_playouts=2,
         seed=0,
     )

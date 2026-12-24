@@ -14,7 +14,7 @@ import hashlib
 import json
 from typing import Any, Callable
 
-from .geometry import initial_bitboards
+from autogamer.rules.geometry import initial_bitboards
 from .schema import (
     DIRECTIONS,
     PlayerRules,

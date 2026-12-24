@@ -5,7 +5,7 @@ from autogamer.engine import compile_rules, initial_state
 from autogamer.eval.arena import GreedyAgent, NeuralAgent, RandomAgent, play_games
 from autogamer.learn import PolicyValueNet, TrainingConfig, batch_features, feature_shapes, train
 from autogamer.learn.features import CONTEXT_DIM, rule_context_features
-from autogamer.rules import BUILTINS, normalize, Ruleset
+from autogamer.rules import BUILTINS, build_program, move_pattern, piece_def
 
 
 def test_features_from_current_player_perspective():
@@ -30,7 +30,6 @@ def test_features_from_current_player_perspective():
 
 
 def test_piece_features_and_model_channels():
-    from autogamer.rules import MovePattern, PieceDef, Ruleset
 
     c = compile_rules(BUILTINS["simple_chess"])
     assert c.feature_channels == 15 and len(c.piece_ids) == 6
@@ -74,22 +73,22 @@ def test_rule_context_features_condition_the_network():
 
 
 def test_training_smoke_on_piece_ruleset():
-    from autogamer.rules import MovePattern, PieceDef, Ruleset, normalize
 
-    rs = normalize(
-        Ruleset(
-            width=4,
-            height=4,
-            mode="pieces",
-            win_type="royal",
-            repetition_limit=None,
-            pieces=(
-                PieceDef("K", (MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
-                PieceDef("P", (MovePattern(steps=((0, -1),), capture="empty", relative=True),), royal=False),
-            ),
-            initial_pieces=((0, 0, "K"), (0, 4, "P"), (1, 15, "K"), (1, 11, "P")),
-            max_turns=16,
-        )
+    rs = build_program(
+        width=4,
+        height=4,
+        mode="pieces",
+        win_type="royal",
+        placement=None,
+        movement=None,
+        capture=None,
+        repetition_limit=None,
+        pieces=(
+            piece_def("K", (move_pattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
+            piece_def("P", (move_pattern(steps=((0, -1),), capture="empty", relative=True),), royal=False),
+        ),
+        initial_pieces=((0, 0, "K"), (0, 4, "P"), (1, 15, "K"), (1, 11, "P")),
+        max_turns=16,
     )
     c = compile_rules(rs)
     cfg = TrainingConfig(
@@ -98,7 +97,7 @@ def test_training_smoke_on_piece_ruleset():
     )
     res = train(c, cfg)
     assert len(res.checkpoints) == 2
-    assert res.model_config["in_channels"] == 2 * len(rs.pieces) + 3
+    assert res.model_config["in_channels"] == 2 * len(rs["setup"]["pieces"]) + 3
     m = res.final_model()
     a, b = RandomAgent(), NeuralAgent(m)
     r = play_games(c, a, b, 4, seed=0)
@@ -174,7 +173,7 @@ def test_arena_balanced_seats_and_deterministic():
 
 
 def test_pie_rule_in_arena():
-    rs = normalize(Ruleset(width=3, height=3, k=3, mode="place", pie_rule=True, max_turns=18))
+    rs = build_program(width=3, height=3, k=3, mode="place", pie_rule=True, max_turns=18)
     c = compile_rules(rs)
     res = play_games(c, RandomAgent(), GreedyAgent(), 20, seed=0, collect_games=True)
     assert len(res["records"]) == 20

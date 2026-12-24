@@ -1,10 +1,9 @@
-"""Canonical rule-program IR, compatibility conversion, and runtime primitives.
+"""Canonical rule-program IR, validation, compilation and runtime primitives.
 
-``program_from_ruleset`` desugars the legacy :class:`Ruleset` record into a
-modular, expression-based rule program: board/setup, player abilities, action
-templates, event triggers with condition/effects, objective expressions,
-legality conditions and scoring expressions.  ``program_from_ruleset`` is a
-one-way import utility for legacy authoring records.
+A rule program is a modular, expression-based description of a game: board and
+setup, player abilities, action templates, event triggers with conditions and
+effects, objective expressions, legality conditions, scoring expressions and
+termination rules.  The canonical program is hashable and versioned.
 
 The canonical program (including canonicalized expressions) is hashable and
 versioned.  Objective/legality expressions compile to the small bytecode VM in
@@ -21,25 +20,11 @@ from typing import Any
 from . import geometry
 from .expr import (
     EXPR_SCHEMA_VERSION,
-    call,
     canonical_expr,
     compile_expr,
-    const,
     expr_json,
-    not_,
     run_bytecode,
     validate_expr,
-    var,
-)
-from .program_modules import ProgramPlayer, program_players, sync_program_modules
-from .schema import (
-    DIRECTIONS,
-    PlayerRules,
-    Ruleset,
-    effective_player_rules,
-    normalize,
-    piece_def_to_dict,
-    player_rules_to_dict,
 )
 
 IR_SCHEMA = "autogamer.rule-ir"
@@ -385,75 +370,6 @@ class ProgramRuntime:
         raise ValueError(f"unknown primitive {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# Program construction from legacy Ruleset records
-# ---------------------------------------------------------------------------
-
-
-def _spec_dict(spec: PlayerRules) -> dict[str, Any]:
-    out = {
-        "win_type": spec.win_type,
-        "k": int(spec.k),
-        "directions": list(spec.directions),
-        "group_diagonal": bool(spec.group_diagonal),
-        "misere": bool(spec.misere),
-        "placement": spec.placement,
-        "movement": spec.movement,
-        "capture": spec.capture,
-    }
-    if spec.expr is not None:
-        out["expr"] = canonical_expr(spec.expr)
-    return out
-
-
-def _objective_expr_for(rs: Ruleset, player: int, spec: PlayerRules) -> dict[str, Any] | None:
-    wt = spec.win_type
-    if wt == "line":
-        return call("line", const(player), const(int(spec.k)), const(list(spec.directions)))
-    if wt == "group":
-        return call("group", const(player), const(int(spec.k)), const(bool(spec.group_diagonal)))
-    if wt == "connect":
-        src, tgt = ("top", "bottom") if player == 0 else ("left", "right")
-        return call("connect", const(player), const(src), const(tgt))
-    if wt == "expr":
-        return canonical_expr(spec.expr) if spec.expr is not None else None
-    if wt == "royal":
-        return call("eq", call("royal_count", const(player)), const(1))
-    return None
-
-
-def program_from_ruleset(rs: Ruleset) -> dict[str, Any]:
-    """One-way import/conversion from the legacy authoring schema to a program."""
-    rs = normalize(rs)
-    specs = (effective_player_rules(rs, 0), effective_player_rules(rs, 1))
-    setup: dict[str, Any] = {
-        "mode": rs.mode,
-        "initial": rs.initial,
-        "pie_rule": bool(rs.pie_rule),
-        "max_turns": int(rs.max_turns),
-        "repetition_limit": rs.repetition_limit,
-        "pieces": [piece_def_to_dict(p) for p in rs.pieces],
-        "initial_pieces": [[int(pl), int(cell), str(pid)] for pl, cell, pid in rs.initial_pieces],
-        "komi": float(rs.komi),
-        "ko_rule": rs.ko_rule,
-        "allow_suicide": bool(rs.allow_suicide),
-        "passes_to_end": int(rs.passes_to_end),
-        "royal_check": bool(rs.royal_check),
-    }
-    base = {
-        "schema": IR_SCHEMA,
-        "version": IR_SCHEMA_VERSION,
-        "board": {
-            "width": int(rs.width),
-            "height": int(rs.height),
-            "blocked": [int(c) for c in rs.blocked],
-        },
-        "setup": setup,
-        "players": [_spec_dict(s) for s in specs],
-    }
-    return canonical_program(sync_program_modules(base))
-
-
 def _norm_expr_field(node: dict[str, Any], key: str) -> None:
     if node.get(key) is not None:
         node[key] = canonical_expr(node[key])
@@ -743,7 +659,6 @@ __all__ = [
     "piece_royal_attacked",
     "piece_royal_count",
     "piece_royal_mask",
-    "program_from_ruleset",
     "program_hash",
     "program_json",
     "validate_program",

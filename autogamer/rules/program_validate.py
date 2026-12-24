@@ -16,7 +16,7 @@ from .geometry import (
     line_window_masks_wh,
 )
 from .program import canonical_program, validate_program
-from .schema import (
+from .constants import (
     CAPTURES,
     DIRECTIONS,
     INITIALS,
@@ -222,7 +222,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 errs.append(f"trigger {tid!r}: unsupported effect {name!r}")
             if name == "forbid_repeated_position":
                 if eff.get("rule") not in KO_RULES:
-                    errs.append(f"trigger {tid!r}: unknown ko rule {eff.get('rule')!r}")
+                    errs.append(f"trigger {tid!r}: unknown ko_rule {eff.get('rule')!r}")
             if name == "increment_pass_counter":
                 val = eff.get("passes_to_end")
                 if not isinstance(val, int) or not (1 <= val <= 10):

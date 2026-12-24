@@ -19,9 +19,9 @@ import numpy as np
 from autogamer.eval.evaluate import EvalConfig, go_config, piece_config
 from autogamer.eval.evaluate import full_config as make_full_config
 from autogamer.eval.evaluate import proxy_config as make_proxy_config
-from autogamer.rules import BUILTINS, Ruleset
+from autogamer.rules import BUILTINS
 from autogamer.rules.complexity import program_complexity
-from autogamer.rules.program import canonical_program, program_from_ruleset, program_hash
+from autogamer.rules.program import canonical_program, program_hash
 from autogamer.rules.program_ops import random_program
 from autogamer.rules.search_mutate import (
     canonicalize_program_for_search,
@@ -84,21 +84,13 @@ class SearchConfig:
     piece_full_config: EvalConfig | None = None
 
 
-def _ruleset_family(rs: Ruleset) -> str:
-    if rs.mode == "go":
-        return "go"
-    if rs.mode == "pieces" or rs.pieces:
-        return "pieces"
-    return "classic"
-
-
 def record_key(rec: dict[str, Any]) -> str:
     """Primary search identity of an evaluation record."""
-    return str(rec.get("program_hash") or rec.get("ruleset_hash") or "")
+    return str(rec.get("program_hash") or "")
 
 
-def builtin_program(rs: Ruleset) -> dict[str, Any]:
-    return canonicalize_program_for_search(program_from_ruleset(rs))
+def builtin_program(program: dict[str, Any]) -> dict[str, Any]:
+    return canonicalize_program_for_search(program)
 
 
 def _program_diff_view(program: dict[str, Any]) -> dict[str, Any]:
@@ -282,9 +274,8 @@ def run_search(
                 dur = float(rec.get("duration_s", 0.0))
                 full_durations.append(dur)
                 full_durations_by_family.setdefault(fam, []).append(dur)
-        if not rec.get("program_hash") or not rec.get("ruleset_hash"):
+        if not rec.get("program_hash"):
             rec["program_hash"] = h
-            rec["ruleset_hash"] = h
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
         # Adaptive operator weights: reward operators behind successful full
@@ -378,7 +369,7 @@ def run_search(
                 raw, from_cache = out, False
         except BaseException as exc:
             raw = error_record(
-                None, task["config"].to_dict(), exc, program=task.get("program")
+                task["config"].to_dict(), exc, program=task.get("program")
             )
             raw["duration_s"] = 0.0
             from_cache = False
@@ -473,8 +464,7 @@ def run_search(
         for name in builtin_names:
             if remaining() <= 0 and (seed_records or seed_futures):
                 break
-            rs = BUILTINS[name]
-            prog = builtin_program(rs)
+            prog = builtin_program(BUILTINS[name])
             h = program_hash(prog)
             if store.has(h, "proxy"):
                 rec = store.record_for(h, "proxy")
@@ -599,7 +589,7 @@ def run_search(
         ),
         "best": (
             {
-                "hash": best_rec["ruleset_hash"],
+                "hash": best_rec["program_hash"],
                 "score": best_rec["score"],
                 "summary": best_rec["summary"],
             }

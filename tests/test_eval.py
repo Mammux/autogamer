@@ -6,13 +6,13 @@ from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import (
     EvalConfig,
     band_score,
-    evaluate_ruleset,
+    evaluate_program,
     _gap_pairs,
     _tension_from_traces,
 )
 from autogamer.eval.ratings import fit_elo
 from autogamer.eval.solver import solve
-from autogamer.rules import BUILTINS, Ruleset, normalize
+from autogamer.rules import BUILTINS, build_program
 
 
 def test_band_score():
@@ -65,7 +65,7 @@ def test_solver_tic_tac_toe_and_forced_win():
     res = solve(c, max_states=20000)
     assert res.solved and res.value == 0
     assert res.optimal_actions is not None and len(res.optimal_actions) == 9
-    rs = normalize(Ruleset(width=3, height=3, win_type="majority", mode="place", max_turns=18))
+    rs = build_program(width=3, height=3, win_type="majority", mode="place", max_turns=18)
     res2 = solve(compile_rules(rs))
     assert res2.solved and res2.value == 1
 
@@ -90,11 +90,11 @@ def test_evaluate_record_structure_and_artifacts(tmp_path):
         solver_max_states=10000,
         train_overrides={"games_per_round": 24, "updates_per_round": 4, "lr": 1e-3},
     )
-    rec = evaluate_ruleset(
+    rec = evaluate_program(
         BUILTINS["tic_tac_toe"], cfg, save_games=True, model_dir=str(tmp_path)
     )
     assert rec["valid"] is True
-    assert rec["ruleset_hash"] and rec["program"]["board"]["width"] == 3
+    assert rec["program_hash"] and rec["program"]["board"]["width"] == 3
     assert "ruleset" not in rec
     assert 0.0 <= rec["score"] <= 1.0
     assert set(rec["criteria"]) == {
@@ -125,7 +125,7 @@ def test_evaluate_asymmetric_ruleset():
         use_solver=False,
         train_overrides={"games_per_round": 24, "updates_per_round": 3},
     )
-    rec = evaluate_ruleset(BUILTINS["directional_lines_5x5"], cfg)
+    rec = evaluate_program(BUILTINS["directional_lines_5x5"], cfg)
     assert rec["valid"] is True
     assert rec["descriptors"]["asymmetric"] is True
     assert rec["program"]["players"][0]["directions"] == ["h"]
@@ -134,20 +134,18 @@ def test_evaluate_asymmetric_ruleset():
 
 
 def test_evaluate_invalid_ruleset():
-    rs = normalize(
-        Ruleset(
-            width=4,
-            height=4,
-            k=3,
-            directions=("h", "v"),
-            mode="move",
-            movement="step",
-            capture="replacement",
-            initial="checker",
-            max_turns=64,
-        )
+    rs = build_program(
+        width=4,
+        height=4,
+        k=3,
+        directions=("h", "v"),
+        mode="move",
+        movement="step",
+        capture="replacement",
+        initial="checker",
+        max_turns=64,
     )
-    rec = evaluate_ruleset(rs, EvalConfig(fidelity="test", rounds=2, seeds=1, playouts=4))
+    rec = evaluate_program(rs, EvalConfig(fidelity="test", rounds=2, seeds=1, playouts=4))
     assert rec["valid"] is False
     assert rec["score"] == 0.0
     assert rec["errors"]

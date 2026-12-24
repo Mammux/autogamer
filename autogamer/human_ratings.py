@@ -16,9 +16,9 @@ def normalize_rating(data: dict[str, Any]) -> dict[str, Any]:
     """Validate and clean one rating record (raises ValueError on bad input)."""
     if not isinstance(data, dict):
         raise ValueError("rating must be a JSON object")
-    h = data.get("ruleset_hash")
+    h = data.get("program_hash") or data.get("ruleset_hash")
     if not isinstance(h, str) or not h.strip():
-        raise ValueError("rating needs a non-empty ruleset_hash")
+        raise ValueError("rating needs a non-empty program_hash")
     enjoyment = data.get("enjoyment")
     if isinstance(enjoyment, str) and enjoyment.strip() == "":
         enjoyment = None
@@ -52,7 +52,7 @@ def normalize_rating(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(updated_at, (int, float)):
         updated_at = time.time()
     return {
-        "ruleset_hash": h.strip(),
+        "program_hash": h.strip(),
         "enjoyment": enjoyment,
         "would_play_again": would,
         "fairness": fairness,
@@ -130,7 +130,7 @@ def calibrate_weights(
     for rec in records:
         if not rec.get("valid"):
             continue
-        h = rec.get("ruleset_hash", "")
+        h = rec.get("program_hash", "")
         summary = summaries.get(h)
         if not summary or summary.get("enjoyment_avg") is None:
             continue

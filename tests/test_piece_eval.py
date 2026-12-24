@@ -5,11 +5,11 @@ import pytest
 
 from autogamer.cli import main
 from autogamer.engine import compile_rules, initial_state, legal_actions, step
-from autogamer.eval.evaluate import EvalConfig, evaluate_ruleset
+from autogamer.eval.evaluate import EvalConfig, evaluate_program
 from autogamer.html_report import generate_report
 from autogamer.play_page import generate_play_page
 from autogamer.report import format_board, format_game, format_record
-from autogamer.rules import BUILTINS, ruleset_hash, ruleset_to_dict
+from autogamer.rules import BUILTINS
 from autogamer.search import RunStore
 
 
@@ -38,7 +38,7 @@ def _tiny_piece_cfg():
 
 def test_evaluate_simple_chess_and_report(tmp_path):
     rs = BUILTINS["simple_chess"]
-    rec = evaluate_ruleset(rs, _tiny_piece_cfg(), save_games=True)
+    rec = evaluate_program(rs, _tiny_piece_cfg(), save_games=True)
     assert rec["valid"] is True
     d = rec["descriptors"]
     assert d["piece_mode"] is True
@@ -123,10 +123,14 @@ def test_search_default_builtins_exclude_piece_rulesets():
     from autogamer.search.loop import SearchConfig
     from autogamer.search import loop
 
-    names = [name for name, rs in BUILTINS.items() if not rs.pieces and rs.mode != "go"]
+    names = [
+        name
+        for name, prog in BUILTINS.items()
+        if not prog["setup"].get("pieces") and prog["setup"].get("mode") != "go"
+    ]
     assert "simple_chess" not in names
     assert "mini_go_7x7" not in names
     assert SearchConfig(builtins=None).builtins is None
     # default search seeding filters special-rule builtins via the same predicate
-    assert "simple_chess" in BUILTINS and BUILTINS["simple_chess"].pieces
-    assert "mini_go_7x7" in BUILTINS and BUILTINS["mini_go_7x7"].mode == "go"
+    assert "simple_chess" in BUILTINS and BUILTINS["simple_chess"]["setup"]["pieces"]
+    assert "mini_go_7x7" in BUILTINS and BUILTINS["mini_go_7x7"]["setup"]["mode"] == "go"

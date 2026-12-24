@@ -75,7 +75,7 @@ def format_game(compiled: CompiledRules, game: dict[str, Any], show_boards: bool
 
 def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
     lines: list[str] = []
-    lines.append(f"{rec.get('summary', '')}  [{rec.get('ruleset_hash', '')}]")
+    lines.append(f"{rec.get('summary', '')}  [{rec.get('program_hash', '')}]")
     lines.append(
         f"fidelity={rec.get('fidelity')} valid={rec.get('valid')} "
         f"score={rec.get('score', 0.0):.3f} interesting={rec.get('interesting', False)}"
@@ -175,7 +175,7 @@ def format_show_table(
     )
     lines = [header, "-" * len(header)]
     for i, rec in enumerate(records, start=1):
-        h = rec.get("ruleset_hash", "")
+        h = rec.get("program_hash", "")
         mark = "✓" if h in verified_hashes else ""
         human = ""
         if show_ratings:
@@ -226,7 +226,7 @@ def format_verification_table(records: list[dict[str, Any]]) -> str:
     )
     for rec in ordered:
         v = rec.get("verification") or {}
-        h = rec.get("ruleset_hash", "")
+        h = rec.get("program_hash", "")
         if not rec.get("valid"):
             lines.append(f"{'—':>5} {v.get('full_score', 0.0):>6.3f} {'invalid':>8} {'':>7} {'':>7} {h:<12} {rec.get('summary','')}")
             continue

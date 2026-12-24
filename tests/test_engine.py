@@ -9,8 +9,17 @@ from autogamer.engine import (
     step,
 )
 from autogamer.engine.game import DRAW, ONGOING
-from autogamer.rules import BUILTINS, Ruleset, normalize
-from autogamer.rules.validate import validate_ruleset
+from autogamer.rules import BUILTINS
+from autogamer.rules.program_ops import random_program
+from tests.program_helpers import (
+    make_program,
+    move_pattern,
+    normalize,
+    piece_def,
+    player_spec,
+    validate_ruleset,
+    with_player_rules,
+)
 
 
 def play_sequence(rs, actions):
@@ -68,7 +77,7 @@ def test_misere_line_loses():
 
 def test_gravity_places_lowest_empty():
     rs = normalize(
-        Ruleset(
+        make_program(
             width=3,
             height=3,
             k=3,
@@ -89,7 +98,7 @@ def test_gravity_places_lowest_empty():
 
 def test_custodian_capture():
     rs = normalize(
-        Ruleset(
+        make_program(
             width=4,
             height=4,
             k=3,
@@ -104,7 +113,7 @@ def test_custodian_capture():
     st = initial_state(c)
     # use a manual board via actions: gravity forces bottom row; use gravity off instead
     rs = normalize(
-        Ruleset(width=4, height=4, k=3, mode="place", placement="any", capture="custodian", max_turns=32)
+        make_program(width=4, height=4, k=3, mode="place", placement="any", capture="custodian", max_turns=32)
     )
     c = compile_rules(rs)
     st = initial_state(c)
@@ -117,7 +126,7 @@ def test_custodian_capture():
 
 def test_flip_capture():
     rs = normalize(
-        Ruleset(
+        make_program(
             width=4, height=4, k=4, mode="place", placement="any", capture="flip", max_turns=32
         )
     )
@@ -131,7 +140,7 @@ def test_flip_capture():
 
 def test_replacement_and_move():
     rs = normalize(
-        Ruleset(
+        make_program(
             width=4,
             height=4,
             win_type="group",
@@ -157,7 +166,7 @@ def test_replacement_and_move():
 
 def test_slide_movement_blocked_by_stones():
     rs = normalize(
-        Ruleset(
+        make_program(
             width=4,
             height=4,
             win_type="group",
@@ -179,7 +188,7 @@ def test_slide_movement_blocked_by_stones():
 
 def test_pie_rule_swap():
     rs = normalize(
-        Ruleset(width=3, height=3, k=3, mode="place", pie_rule=True, max_turns=18)
+        make_program(width=3, height=3, k=3, mode="place", pie_rule=True, max_turns=18)
     )
     c = compile_rules(rs)
     st = initial_state(c)
@@ -196,7 +205,7 @@ def test_pie_rule_swap():
 
 def test_threefold_repetition_is_draw():
     rs = normalize(
-        Ruleset(
+        make_program(
             width=3,
             height=3,
             k=3,
@@ -220,7 +229,7 @@ def test_threefold_repetition_is_draw():
 
 def test_max_turns_draw():
     rs = normalize(
-        Ruleset(
+        make_program(
             width=3,
             height=3,
             k=3,
@@ -242,7 +251,7 @@ def test_max_turns_draw():
 
 def test_majority_win_and_group_win():
     rs = normalize(
-        Ruleset(width=3, height=3, win_type="majority", mode="place", max_turns=18)
+        make_program(width=3, height=3, win_type="majority", mode="place", max_turns=18)
     )
     c, st = play_sequence(rs, [0, 3, 1, 4, 2])
     # continue to a full board
@@ -251,7 +260,7 @@ def test_majority_win_and_group_win():
     assert st.result == 0
     # group win: 3 connected orthogonally
     rs2 = normalize(
-        Ruleset(width=4, height=4, win_type="group", k=3, mode="place", max_turns=32)
+        make_program(width=4, height=4, win_type="group", k=3, mode="place", max_turns=32)
     )
     c2, st2 = play_sequence(rs2, [0, 10, 1, 11, 4])  # P0 cells 0,1,4 connected
     assert st2.result == 0
@@ -285,13 +294,13 @@ def test_asymmetric_directions():
 
 def test_asymmetric_capture_and_movement_and_misere():
     from autogamer.engine.game import State, position_key
-    from autogamer.rules import PlayerRules, with_player_rules
+    from tests.program_helpers import player_spec, with_player_rules
 
     # X flips, O does not
     rs = with_player_rules(
-        Ruleset(width=4, height=4, k=4, directions=("h", "v", "d1", "d2"), mode="place", max_turns=32),
-        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement="any", capture="flip"),
-        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement="any", capture=None),
+        make_program(width=4, height=4, k=4, directions=("h", "v", "d1", "d2"), mode="place", max_turns=32),
+        player_spec(k=4, directions=("h", "v", "d1", "d2"), placement="any", capture="flip"),
+        player_spec(k=4, directions=("h", "v", "d1", "d2"), placement="any", capture=None),
     )
     c = compile_rules(rs)
     # O to move: O at 0, X at 1, O places 2 -> no flip
@@ -307,12 +316,12 @@ def test_asymmetric_capture_and_movement_and_misere():
 
     # X may only place; O may only move step-wise; initial corners one stone each
     rs2 = with_player_rules(
-        Ruleset(
+        make_program(
             width=4, height=4, k=4, directions=("h", "v", "d1", "d2"),
             mode="both", initial="corners", max_turns=32,
         ),
-        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement="any", movement=None),
-        PlayerRules(k=4, directions=("h", "v", "d1", "d2"), placement=None, movement="step"),
+        player_spec(k=4, directions=("h", "v", "d1", "d2"), placement="any", movement=None),
+        player_spec(k=4, directions=("h", "v", "d1", "d2"), placement=None, movement="step"),
     )
     c2 = compile_rules(rs2)
     st2 = initial_state(c2)
@@ -324,9 +333,9 @@ def test_asymmetric_capture_and_movement_and_misere():
 
     # asymmetric misere: X completing a line loses, O completing one wins
     rs3 = with_player_rules(
-        Ruleset(width=3, height=3, k=3, directions=("h", "v", "d1", "d2"), mode="place", max_turns=18),
-        PlayerRules(k=3, directions=("h", "v", "d1", "d2"), placement="any", misere=True),
-        PlayerRules(k=3, directions=("h", "v", "d1", "d2"), placement="any", misere=False),
+        make_program(width=3, height=3, k=3, directions=("h", "v", "d1", "d2"), mode="place", max_turns=18),
+        player_spec(k=3, directions=("h", "v", "d1", "d2"), placement="any", misere=True),
+        player_spec(k=3, directions=("h", "v", "d1", "d2"), placement="any", misere=False),
     )
     c3 = compile_rules(rs3)
     st3 = initial_state(c3)
@@ -340,26 +349,26 @@ def test_asymmetric_capture_and_movement_and_misere():
 
 
 def test_validate_rejects_invalid_asymmetric_rulesets():
-    from autogamer.rules import PlayerRules, with_player_rules
-    from autogamer.rules.validate import structural_errors
+    from tests.program_helpers import player_spec, with_player_rules
+    from tests.program_helpers import structural_errors
 
-    base = Ruleset(width=4, height=4, mode="place", max_turns=32)
+    base = make_program(width=4, height=4, mode="place", max_turns=32)
     bad_place = with_player_rules(
         base,
-        PlayerRules(k=3, directions=("h",), placement="any"),
-        PlayerRules(k=3, directions=("h",), placement=None),
+        player_spec(k=3, directions=("h",), placement="any"),
+        player_spec(k=3, directions=("h",), placement=None),
     )
     assert any("placement" in e for e in structural_errors(bad_place))
     bad_major = with_player_rules(
-        Ruleset(width=3, height=3, win_type="majority", mode="place", max_turns=18),
-        PlayerRules(win_type="majority", k=0, directions=(), placement="any", misere=True),
-        PlayerRules(win_type="majority", k=0, directions=(), placement="any", misere=False),
+        make_program(width=3, height=3, win_type="majority", mode="place", max_turns=18),
+        player_spec(win_type="majority", k=0, directions=(), placement="any", misere=True),
+        player_spec(win_type="majority", k=0, directions=(), placement="any", misere=False),
     )
     assert any("misere" in e for e in structural_errors(bad_major))
     mixed_win = with_player_rules(
-        Ruleset(width=4, height=4, mode="place", max_turns=32),
-        PlayerRules(win_type="line", k=3, directions=("h",), placement="any"),
-        PlayerRules(win_type="group", k=3, directions=(), placement="any"),
+        make_program(width=4, height=4, mode="place", max_turns=32),
+        player_spec(win_type="line", k=3, directions=("h",), placement="any"),
+        player_spec(win_type="group", k=3, directions=(), placement="any"),
     )
     assert any("win_type" in e for e in structural_errors(mixed_win))
 
@@ -409,15 +418,15 @@ def test_simple_chess_piece_moves_and_captures():
 
 
 def test_piece_royal_capture_no_moves_and_move_limit():
-    from autogamer.rules import MovePattern, PieceDef
+    from tests.program_helpers import move_pattern, piece_def
     from autogamer.engine.game import DRAW, State
 
     # rook captures the enemy royal piece -> immediate win
-    rs = Ruleset(
+    rs = make_program(
         width=4, height=4, mode="pieces", win_type="royal", repetition_limit=None, max_turns=32,
         pieces=(
-            PieceDef("K", (MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
-            PieceDef("R", (MovePattern(rays=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=False),
+            piece_def("K", (move_pattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
+            piece_def("R", (move_pattern(rays=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=False),
         ),
         initial_pieces=((0, 0, "K"), (0, 12, "R"), (1, 15, "K")),
     )
@@ -430,11 +439,11 @@ def test_piece_royal_capture_no_moves_and_move_limit():
     assert not ((nxt.p1 >> 15) & 1)
 
     # a player with no legal moves loses (no stalemate draw)
-    rs2 = Ruleset(
+    rs2 = make_program(
         width=3, height=3, mode="pieces", win_type="royal", repetition_limit=None, max_turns=18,
         blocked=(1, 3, 4),
         pieces=(
-            PieceDef("K", (MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
+            piece_def("K", (move_pattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
         ),
         initial_pieces=((1, 0, "K"), (0, 8, "K")),
     )
@@ -446,10 +455,10 @@ def test_piece_royal_capture_no_moves_and_move_limit():
     assert nxt2.result == 0  # O is trapped and has no legal moves
 
     # only the move limit draws; repeating positions does not
-    rs3 = Ruleset(
+    rs3 = make_program(
         width=4, height=4, mode="pieces", win_type="royal", repetition_limit=None, max_turns=6,
         pieces=(
-            PieceDef("K", (MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))),), royal=True),
+            piece_def("K", (move_pattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))),), royal=True),
         ),
         initial_pieces=((0, 0, "K"), (1, 15, "K")),
     )
@@ -474,7 +483,7 @@ def test_piece_royal_capture_no_moves_and_move_limit():
 def test_place_then_move_phase_switch():
     # placement phase: while any empty cell is available, only placements are legal
     rs = normalize(
-        Ruleset(
+        make_program(
             width=4, height=4, win_type="group", k=4, mode="place_then_move",
             placement="any", movement="step", capture="replacement", initial="corners", max_turns=64,
         )
@@ -488,7 +497,7 @@ def test_place_then_move_phase_switch():
     # movement phase: P0's stone at the corner is sealed in by blockers, so it
     # has no adjacent placement; movement unlocks even though empty cells remain.
     rs_move = normalize(
-        Ruleset(
+        make_program(
             width=3, height=3, win_type="group", k=4, mode="place_then_move",
             placement="adjacent_own", movement="any", initial="corners",
             blocked=(1, 3, 4), max_turns=18,
@@ -504,7 +513,7 @@ def test_place_then_move_phase_switch():
 def test_validation_filters_trivial_and_degenerate():
     # immediate win: checkerboard 4x4 with k=3 h/v and replacement movement
     rs = normalize(
-        Ruleset(
+        make_program(
             width=4,
             height=4,
             k=3,
@@ -520,7 +529,7 @@ def test_validation_filters_trivial_and_degenerate():
     assert not ok and any("immediate" in e for e in errs)
     # stalled movement game on an empty-ish board: random playouts run to limit
     stall = normalize(
-        Ruleset(
+        make_program(
             width=3,
             height=3,
             win_type="group",
@@ -541,12 +550,12 @@ def test_validation_filters_trivial_and_degenerate():
 
 
 def test_random_rulesets_play_without_crashing():
-    from autogamer.rules import random_ruleset
+    from autogamer.rules.program_ops import random_program
 
     rng = np.random.default_rng(7)
     n = 0
     for _ in range(40):
-        rs = random_ruleset(rng)
+        rs = random_program(rng)
         c = compile_rules(rs)
         assert c.action_space == action_space_size(c.n)
         st = initial_state(c)

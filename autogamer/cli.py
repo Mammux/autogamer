@@ -16,7 +16,6 @@ from autogamer import __version__
 from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import (
     evaluate_program,
-    evaluate_ruleset,
     full_config,
     go_config,
     piece_config,
@@ -33,107 +32,63 @@ from autogamer.report import (
     format_verification_summary,
     format_verification_table,
 )
-from autogamer.rules import (
-    BUILTINS,
-    Ruleset,
-    ruleset_from_dict,
-    ruleset_to_dict,
-)
+from autogamer.rules import BUILTINS
 from autogamer.rules.program import (
     canonical_program,
     compile_program,
-    program_from_ruleset,
     program_hash,
 )
 from autogamer.rules.program_modules import program_summary
 from autogamer.rules.program_validate import validate_program_playable
-from autogamer.rules.schema import summary
-from autogamer.rules.validate import structural_errors, validate_ruleset
 from autogamer.search import RunStore, SearchConfig, parse_budget, run_search
 from autogamer.search.cache import default_cache_path
 from autogamer.search.verify import verify_run
 
 
-def _load_ruleset(spec: str) -> Ruleset:
+def _load_program(spec: str) -> dict[str, Any]:
     if spec in BUILTINS:
-        return BUILTINS[spec]
+        return canonical_program(BUILTINS[spec])
     if os.path.exists(spec):
         with open(spec) as f:
             data = json.load(f)
         if isinstance(data, dict) and data.get("schema") == "autogamer.rule-ir":
-            raise SystemExit(f"{spec} is a rule program, not a legacy ruleset JSON")
-        return ruleset_from_dict(data)
+            return canonical_program(data)
+        raise SystemExit(
+            f"{spec} is not a rule program (expected schema 'autogamer.rule-ir'); "
+            "use `autogamer import-ruleset` for legacy ruleset JSON"
+        )
     raise SystemExit(
-        f"unknown ruleset {spec!r}: not a builtin ({', '.join(sorted(BUILTINS))}) and not a file"
-    )
-
-
-def _load_program_or_ruleset(spec: str) -> tuple[Ruleset | None, dict[str, Any] | None]:
-    if spec in BUILTINS:
-        return BUILTINS[spec], None
-    if os.path.exists(spec):
-        with open(spec) as f:
-            data = json.load(f)
-        if isinstance(data, dict) and data.get("schema") == "autogamer.rule-ir":
-            return None, canonical_program(data)
-        return ruleset_from_dict(data), None
-    raise SystemExit(
-        f"unknown ruleset {spec!r}: not a builtin ({', '.join(sorted(BUILTINS))}) and not a file"
+        f"unknown rule program {spec!r}: not a builtin ({', '.join(sorted(BUILTINS))}) and not a file"
     )
 
 
 def _cmd_list_builtins(args: argparse.Namespace) -> int:
-    for name, rs in BUILTINS.items():
-        print(f"{name:22s} {summary(rs)}")
+    for name, program in BUILTINS.items():
+        print(f"{name:22s} {program_summary(program)}")
     return 0
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    rs, program = _load_program_or_ruleset(args.ruleset)
-    if program is not None:
-        prog = canonical_program(program)
-        print(program_summary(prog))
-        print(json.dumps(prog, indent=2, sort_keys=True))
-        if getattr(args, "program", False):
-            print(f"program_hash: {program_hash(prog)}")
-            print(json.dumps(compile_program(prog), indent=2, sort_keys=True))
-        ok, verrs, stats = validate_program_playable(
-            prog, playouts=args.playouts, seed=args.seed
-        )
-        print(f"valid={ok} errors={verrs}")
-        print(json.dumps(stats, indent=2))
-        return 0 if ok else 1
-    assert rs is not None
-    errs = structural_errors(rs)
-    print(summary(rs))
-    print(json.dumps(ruleset_to_dict(rs), indent=2))
-    prog = program_from_ruleset(rs)
+    prog = _load_program(args.ruleset)
+    print(program_summary(prog))
+    print(json.dumps(prog, indent=2, sort_keys=True))
     if getattr(args, "program", False):
         print(f"program_hash: {program_hash(prog)}")
-        print(json.dumps(prog, indent=2, sort_keys=True))
-        plan = compile_program(prog)
-        print(json.dumps(plan, indent=2, sort_keys=True))
-    if errs:
-        print("structural errors:")
-        for e in errs:
-            print(" -", e)
-        return 1
-    ok, verrs, stats = validate_program_playable(prog, playouts=args.playouts, seed=args.seed)
+        print(json.dumps(compile_program(prog), indent=2, sort_keys=True))
+    ok, verrs, stats = validate_program_playable(
+        prog, playouts=args.playouts, seed=args.seed
+    )
     print(f"valid={ok} errors={verrs}")
     print(json.dumps(stats, indent=2))
     return 0 if ok else 1
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    rs, program = _load_program_or_ruleset(args.ruleset)
-    if program is not None:
-        mode = (program.get("setup") or {}).get("mode", "place")
-    else:
-        assert rs is not None
-        mode = rs.mode
+    program = _load_program(args.ruleset)
+    mode = (program.get("setup") or {}).get("mode", "place")
     if mode == "go":
         cfg = go_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
-    elif mode == "pieces" or (program is not None and (program.get("setup") or {}).get("pieces")):
+    elif mode == "pieces" or (program.get("setup") or {}).get("pieces"):
         cfg = piece_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
     elif args.fidelity == "proxy":
         cfg = proxy_config()
@@ -154,19 +109,13 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     model_dir = os.path.join(args.out, "models") if args.out else None
     t0 = time.time()
     progress = (lambda msg: print(msg, file=sys.stderr)) if args.verbose else None
-    if program is not None:
-        rec = evaluate_program(
-            program, cfg, save_games=True, model_dir=model_dir, progress=progress
-        )
-    else:
-        assert rs is not None
-        rec = evaluate_ruleset(
-            rs, cfg, save_games=True, model_dir=model_dir, progress=progress
-        )
+    rec = evaluate_program(
+        program, cfg, save_games=True, model_dir=model_dir, progress=progress
+    )
     elapsed = time.time() - t0
     if args.out:
         os.makedirs(args.out, exist_ok=True)
-        path = os.path.join(args.out, f"{rec['ruleset_hash']}.json")
+        path = os.path.join(args.out, f"{rec['program_hash']}.json")
         with open(path, "w") as f:
             json.dump(rec, f, indent=2)
         print(f"saved report: {path}", file=sys.stderr)
@@ -182,18 +131,21 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     cfg = proxy_config() if args.fidelity == "proxy" else full_config()
     cfg.seed_base = args.seed
     records: list[dict[str, Any]] = []
-    for name, rs in BUILTINS.items():
-        if (rs.pieces or rs.mode == "go") and not getattr(args, "include_pieces", False):
+    for name, program in BUILTINS.items():
+        setup = program.get("setup") or {}
+        is_go = setup.get("mode") == "go"
+        is_piece = setup.get("mode") == "pieces" or bool(setup.get("pieces"))
+        if (is_piece or is_go) and not getattr(args, "include_pieces", False):
             continue
         t0 = time.time()
-        if rs.mode == "go":
+        if is_go:
             pcfg = go_config(fidelity=cfg.fidelity, seed_base=args.seed)
-            rec = evaluate_ruleset(rs, pcfg, save_games=args.fidelity == "full")
-        elif rs.pieces:
+            rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
+        elif is_piece:
             pcfg = piece_config(fidelity=cfg.fidelity, seed_base=args.seed)
-            rec = evaluate_ruleset(rs, pcfg, save_games=args.fidelity == "full")
+            rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
         else:
-            rec = evaluate_ruleset(rs, cfg, save_games=args.fidelity == "full")
+            rec = evaluate_program(program, cfg, save_games=args.fidelity == "full")
         rec["benchmark_name"] = name
         records.append(rec)
         print(
@@ -302,14 +254,14 @@ def _cmd_show(args: argparse.Namespace) -> int:
     recs = store.records(fidelity=fidelity, valid_only=args.valid_only)
     verified_records = store.records(fidelity="verified", valid_only=True)
     verified_records.sort(key=lambda r: r.get("score", 0.0), reverse=True)
-    verified_map = {r["ruleset_hash"]: r for r in verified_records}
+    verified_map = {r["program_hash"]: r for r in verified_records}
     verification_meta = store.get_meta("verification")
     rating_summaries = store.rating_summary()
     # de-duplicate across fidelities, preferring verified, then full
     priority = {"verified": 3, "full": 2, "proxy": 1}
     best_by_hash: dict[str, dict[str, Any]] = {}
     for r in recs:
-        h = r["ruleset_hash"]
+        h = r["program_hash"]
         cur = best_by_hash.get(h)
         if cur is None or priority.get(r.get("fidelity"), 0) > priority.get(cur.get("fidelity"), 0):
             best_by_hash[h] = r
@@ -388,7 +340,7 @@ def _cmd_rate(args: argparse.Namespace) -> int:
                 print(f"no evaluated ruleset with hash {args.hash}", file=sys.stderr)
                 return 1
             rating = {
-                "ruleset_hash": args.hash,
+                "program_hash": args.hash,
                 "enjoyment": args.enjoyment,
                 "would_play_again": bool(args.would_play_again),
                 "fairness": args.fairness,
@@ -396,7 +348,7 @@ def _cmd_rate(args: argparse.Namespace) -> int:
                 "comment": args.comment or "",
             }
             saved = store.add_rating(rating)
-            print(f"rated {saved['ruleset_hash']}: enjoyment={saved['enjoyment']} "
+            print(f"rated {saved['program_hash']}: enjoyment={saved['enjoyment']} "
                   f"would_play_again={saved['would_play_again']} fairness={saved['fairness']} "
                   f"verdict={saved['verdict']}")
         if args.export_path:
@@ -478,13 +430,50 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         return 0
     idx = args.index % len(games)
     game = games[idx]
-    if rec.get("program") is not None:
-        compiled = compile_rules(rec["program"])
-    else:
-        compiled = compile_rules(ruleset_from_dict(rec["ruleset"]))
+    if rec.get("program") is None:
+        print(f"record {args.hash} has no program; migrate the run first", file=sys.stderr)
+        store.close()
+        return 1
+    compiled = compile_rules(rec["program"])
     print(f"\nsample game {idx + 1}/{len(games)}:")
     print(format_game(compiled, game, show_boards=not args.moves_only))
     store.close()
+    return 0
+
+
+def _cmd_import_ruleset(args: argparse.Namespace) -> int:
+    from autogamer.legacy.migrate import import_ruleset_program
+
+    with open(args.ruleset, encoding="utf-8") as f:
+        data = json.load(f)
+    try:
+        program = import_ruleset_program(data)
+    except Exception as exc:
+        print(f"import error: {exc}", file=sys.stderr)
+        return 1
+    text = json.dumps(program, indent=2, sort_keys=True)
+    if args.out:
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"wrote rule program: {args.out}")
+    else:
+        print(text)
+    return 0
+
+
+def _cmd_migrate_run(args: argparse.Namespace) -> int:
+    from autogamer.legacy.migrate import migrate_run
+
+    progress = (lambda msg: print(msg, file=sys.stderr)) if not args.quiet else None
+    try:
+        result = migrate_run(args.old_dir, args.out, progress=progress)
+    except Exception as exc:
+        print(f"migration error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -593,6 +582,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("run_dir")
     sp.add_argument("--alpha", type=float, default=1.0, help="ridge regularization strength")
     sp.set_defaults(func=_cmd_calibrate)
+
+    sp = sub.add_parser("import-ruleset", help="convert legacy ruleset JSON to a rule program")
+    sp.add_argument("ruleset", help="path to legacy ruleset JSON")
+    sp.add_argument("--out", default=None, help="write program JSON to this path")
+    sp.set_defaults(func=_cmd_import_ruleset)
+
+    sp = sub.add_parser("migrate-run", help="migrate a legacy run directory to the program-native schema")
+    sp.add_argument("old_dir")
+    sp.add_argument("--out", required=True, help="new run directory")
+    sp.add_argument("--quiet", action="store_true")
+    sp.set_defaults(func=_cmd_migrate_run)
     return p
 
 

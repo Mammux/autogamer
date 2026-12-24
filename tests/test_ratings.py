@@ -5,6 +5,7 @@ import pytest
 from autogamer.cli import main
 from autogamer.human_ratings import calibrate_weights, normalize_rating, summarize_ratings
 from autogamer.search import RunStore
+from autogamer.rules import build_program
 
 
 def _record(h, criteria_vals):
@@ -30,8 +31,8 @@ def _record(h, criteria_vals):
         },
     }
     return {
-        "ruleset_hash": h,
-        "ruleset": {"width": 4, "height": 4, "win_type": "line", "k": 3, "mode": "place"},
+        "program_hash": h,
+        "program": build_program(width=4, height=4, k=3, mode="place", max_turns=32),
         "summary": f"ruleset {h}",
         "valid": True,
         "errors": [],
@@ -54,7 +55,7 @@ def _record(h, criteria_vals):
 def test_normalize_and_summarize_rating():
     r = normalize_rating(
         {
-            "ruleset_hash": "abc123",
+            "program_hash": "abc123",
             "enjoyment": "4",
             "would_play_again": "yes",
             "fairness": "balanced",
@@ -66,18 +67,18 @@ def test_normalize_and_summarize_rating():
     assert r["would_play_again"] is True
     assert r["comment"] == "nice pacing"
     s = summarize_ratings(
-        [r, normalize_rating({"ruleset_hash": "abc123", "enjoyment": 2, "fairness": "first"})]
+        [r, normalize_rating({"program_hash": "abc123", "enjoyment": 2, "fairness": "first"})]
     )
     assert s["count"] == 2
     assert s["enjoyment_avg"] == 3.0
     assert s["would_play_again_rate"] == 0.5
     assert s["fairness"] == {"balanced": 1, "first": 1}
     with pytest.raises(ValueError):
-        normalize_rating({"ruleset_hash": "x", "enjoyment": 9})
+        normalize_rating({"program_hash": "x", "enjoyment": 9})
     with pytest.raises(ValueError):
         normalize_rating({"enjoyment": 3})
     with pytest.raises(ValueError):
-        normalize_rating({"ruleset_hash": "x", "fairness": "sideways"})
+        normalize_rating({"program_hash": "x", "fairness": "sideways"})
 
 
 def test_calibrate_weights_recovers_enjoyment_direction():
@@ -150,7 +151,7 @@ def test_rate_import_export_calibrate_and_show_cli(tmp_path, capsys):
 
     # importing a single rating object works too
     single = str(tmp_path / "one.json")
-    json.dump({"ruleset_hash": "h3", "enjoyment": 3, "fairness": "balanced"}, open(single, "w"))
+    json.dump({"program_hash": "h3", "enjoyment": 3, "fairness": "balanced"}, open(single, "w"))
     assert main(["rate", run2, "--import", single]) == 0
     capsys.readouterr()
     store2 = RunStore(run2)

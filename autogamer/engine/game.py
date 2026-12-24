@@ -7,10 +7,10 @@ global per board size:
 * ``N .. N + N*N - 1``: move from ``(id - N) // N`` to ``(id - N) % N``
 * ``N + N*N``: pie-rule swap (swap ownership of all stones; turn still passes)
 
-Each player may have their own objective, placement, movement and capture rules
-(``Ruleset.p0_rules`` / ``p1_rules``).  ``State.history`` stores the position keys
-visited so far (including the initial position) so that threefold repetition can
-be detected as a draw.
+Rule programs carry board/setup/player specs, actions, triggers/effects,
+objectives, legality, scoring and termination.  ``State.history`` stores the
+position keys visited so far (including the initial position) so that
+repetition can be detected as a draw.
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ from autogamer.rules.program import (
     mechanics_plan_from_program,
     objective_plan_from_program,
     piece_royal_attacked,
-    program_from_ruleset,
     program_hash,
 )
 from autogamer.rules.program_modules import program_players
@@ -320,13 +319,10 @@ class CompiledRules:
 _COMPILE_CACHE: dict[str, CompiledRules] = {}
 
 
-def compile_rules(program: Any) -> CompiledRules:
-    """Compile a rule program (a Ruleset is accepted as one-way authoring import)."""
+def compile_rules(program: dict[str, Any]) -> CompiledRules:
+    """Compile a canonical rule program."""
     if not isinstance(program, dict):
-        from autogamer.rules.schema import Ruleset
-
-        if isinstance(program, Ruleset):
-            program = program_from_ruleset(program)
+        raise TypeError("compile_rules expects a rule program dict")
     prog = canonical_program(program)
     key = program_hash(prog)
     cached = _COMPILE_CACHE.get(key)

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from .schema import PlayerRules, Ruleset, effective_player_rules
-
 DIR_VECTORS = {"h": (1, 0), "v": (0, 1), "d1": (1, 1), "d2": (1, -1)}
 
 
@@ -83,17 +81,23 @@ def line_window_masks_wh(
     return tuple(sorted(set(masks)))
 
 
-def line_window_masks(rs: Ruleset, spec: PlayerRules | None = None) -> tuple[int, ...]:
+def line_window_masks(rs, spec=None) -> tuple[int, ...]:
     """All unblocked k-cell straight windows for a player's line objective."""
-    spec = spec or effective_player_rules(rs, 0)
+    if spec is None:
+        from autogamer.legacy.schema import effective_player_rules
+
+        spec = effective_player_rules(rs, 0)
     if spec.win_type != "line":
         return ()
     return line_window_masks_wh(rs.width, rs.height, rs.blocked, spec.k, spec.directions)
 
 
-def group_components(rs: Ruleset, spec: PlayerRules | None = None) -> list[list[int]]:
+def group_components(rs, spec=None) -> list[list[int]]:
     """Connected components of unblocked cells (4- or 8-connected)."""
-    spec = spec or effective_player_rules(rs, 0)
+    if spec is None:
+        from autogamer.legacy.schema import effective_player_rules
+
+        spec = effective_player_rules(rs, 0)
     w, h = rs.width, rs.height
     blocked = set(rs.blocked)
     seen: set[int] = set()
@@ -116,7 +120,7 @@ def group_components(rs: Ruleset, spec: PlayerRules | None = None) -> list[list[
     return comps
 
 
-def initial_bitboards(rs: Ruleset) -> tuple[int, int]:
+def initial_bitboards(rs) -> tuple[int, int]:
     p0 = p1 = 0
     if rs.initial == "corners":
         p0 |= 1 << 0

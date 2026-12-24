@@ -14,7 +14,7 @@ from autogamer.eval.evaluate import EvalConfig
 
 # Bump whenever evaluation semantics or the model architecture change so old
 # cached results are not silently mixed with new ones.
-CACHE_SCHEMA_VERSION = "5"
+CACHE_SCHEMA_VERSION = "6"
 
 
 def default_cache_path() -> str:
@@ -56,15 +56,15 @@ class EvalCache:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS cache (
+            CREATE TABLE IF NOT EXISTS program_cache (
                 fingerprint TEXT NOT NULL,
-                ruleset_hash TEXT NOT NULL,
+                program_hash TEXT NOT NULL,
                 fidelity TEXT NOT NULL,
                 score REAL NOT NULL,
                 valid INTEGER NOT NULL,
                 record_json TEXT NOT NULL,
                 created_at REAL NOT NULL,
-                PRIMARY KEY (fingerprint, ruleset_hash, fidelity)
+                PRIMARY KEY (fingerprint, program_hash, fidelity)
             )
             """
         )
@@ -73,29 +73,29 @@ class EvalCache:
     def close(self) -> None:
         self.conn.close()
 
-    def get(self, fingerprint: str, ruleset_hash: str, fidelity: str) -> dict[str, Any] | None:
+    def get(self, fingerprint: str, program_hash: str, fidelity: str) -> dict[str, Any] | None:
         row = self.conn.execute(
-            "SELECT record_json FROM cache WHERE fingerprint=? AND ruleset_hash=? AND fidelity=?",
-            (fingerprint, ruleset_hash, fidelity),
+            "SELECT record_json FROM program_cache WHERE fingerprint=? AND program_hash=? AND fidelity=?",
+            (fingerprint, program_hash, fidelity),
         ).fetchone()
         if row is None:
             return None
         return json.loads(row["record_json"])
 
-    def put(self, fingerprint: str, ruleset_hash: str, record: dict[str, Any]) -> None:
+    def put(self, fingerprint: str, program_hash: str, record: dict[str, Any]) -> None:
         if not cacheable_record(record):
             return
         clean = json.loads(json.dumps(record))
         clean.pop("cache_hit", None)
         clean.pop("duration_s", None)
         self.conn.execute(
-            "INSERT INTO cache(fingerprint, ruleset_hash, fidelity, score, valid, record_json, created_at) "
+            "INSERT INTO program_cache(fingerprint, program_hash, fidelity, score, valid, record_json, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(fingerprint, ruleset_hash, fidelity) DO UPDATE SET "
+            "ON CONFLICT(fingerprint, program_hash, fidelity) DO UPDATE SET "
             "score=excluded.score, valid=excluded.valid, record_json=excluded.record_json, created_at=excluded.created_at",
             (
                 fingerprint,
-                ruleset_hash,
+                program_hash,
                 record.get("fidelity", ""),
                 float(record.get("score", 0.0)),
                 1 if record.get("valid") else 0,
@@ -105,34 +105,34 @@ class EvalCache:
         )
         self.conn.commit()
 
-    def _model_path(self, fingerprint: str, ruleset_hash: str, seed: int) -> str:
-        return os.path.join(self.models_dir, f"{fingerprint}__{ruleset_hash}__s{seed}.pt")
+    def _model_path(self, fingerprint: str, program_hash: str, seed: int) -> str:
+        return os.path.join(self.models_dir, f"{fingerprint}__{program_hash}__s{seed}.pt")
 
-    def store_models(self, fingerprint: str, ruleset_hash: str, from_dir: str, seeds: int) -> None:
+    def store_models(self, fingerprint: str, program_hash: str, from_dir: str, seeds: int) -> None:
         if not from_dir:
             return
         for seed in range(seeds):
-            src = os.path.join(from_dir, f"{ruleset_hash}_s{seed}.pt")
+            src = os.path.join(from_dir, f"{program_hash}_s{seed}.pt")
             if os.path.exists(src):
                 try:
-                    shutil.copy2(src, self._model_path(fingerprint, ruleset_hash, seed))
+                    shutil.copy2(src, self._model_path(fingerprint, program_hash, seed))
                 except OSError:
                     pass
 
-    def restore_models(self, fingerprint: str, ruleset_hash: str, to_dir: str | None, seeds: int) -> int:
+    def restore_models(self, fingerprint: str, program_hash: str, to_dir: str | None, seeds: int) -> int:
         if not to_dir:
             return 0
         os.makedirs(to_dir, exist_ok=True)
         restored = 0
         for seed in range(seeds):
-            src = self._model_path(fingerprint, ruleset_hash, seed)
+            src = self._model_path(fingerprint, program_hash, seed)
             if os.path.exists(src):
                 try:
-                    shutil.copy2(src, os.path.join(to_dir, f"{ruleset_hash}_s{seed}.pt"))
+                    shutil.copy2(src, os.path.join(to_dir, f"{program_hash}_s{seed}.pt"))
                     restored += 1
                 except OSError:
                     pass
         return restored
 
     def count(self) -> int:
-        return int(self.conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0])
+        return int(self.conn.execute("SELECT COUNT(*) FROM program_cache").fetchone()[0])

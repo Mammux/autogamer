@@ -27,16 +27,19 @@ from .program_mutate import (
 )
 from .program_validate import structural_program_errors
 
+from .constants import (
+    CAPTURES,
+    DIRECTIONS,
+    INITIALS,
+    KO_RULES,
+    MOVEMENTS,
+    PLACEMENTS,
+)
+
 CLASSIC_MODES = ("place", "move", "both", "place_then_move")
 CLASSIC_WINS = ("line", "group", "majority", "connect", "expr")
 PIECE_WINS = ("royal", "line", "group", "majority", "connect", "expr")
 GO_WINS = ("area", "line", "group", "majority")
-DIRECTIONS = ("h", "v", "d1", "d2")
-PLACEMENTS = ("any", "adjacent_own", "adjacent_stones", "gravity")
-MOVEMENTS = ("step", "king", "slide", "queen", "any")
-CAPTURES = ("replacement", "custodian", "flip")
-INITIALS = ("none", "corners", "checker")
-KO_RULES = ("simple", "superko", "none")
 KOMI_CHOICES = (0.0, 0.5, 1.5, 2.5, 3.5, 5.5, 7.5, 9.5, 12.5)
 PATTERN_CAPTURES = ("any", "empty", "capture")
 ORTHO = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -1107,6 +1110,11 @@ def _op_convert_family(base, rng):
     w, h = int(base["board"]["width"]), int(base["board"]["height"])
     blocked = list(base["board"].get("blocked", []))
     if target == "classic":
+        if w > 6 or h > 6:
+            w, h = min(w, 6), min(h, 6)
+            blocked = []
+        else:
+            blocked = [c for c in blocked if c < w * h]
         return _random_classic_base(w, h, blocked, rng)
     if target == "go":
         return _random_go_base(w, h, blocked, rng)

@@ -8,12 +8,13 @@ from autogamer.cli import main
 from autogamer.eval.evaluate import DEFAULT_WEIGHTS
 from autogamer.html_report import generate_report, render_report
 from autogamer.search.store import RunStore
+from autogamer.rules import build_program
 
 
 def _record(score, hash_, summary="test ruleset", lineage_mutation=None):
     return {
-        "ruleset_hash": hash_,
-        "ruleset": {"width": 5, "height": 5, "win_type": "line", "k": 4, "mode": "place"},
+        "program_hash": hash_,
+        "program": build_program(width=5, height=5, win_type="line", k=4, mode="place", max_turns=50),
         "summary": summary,
         "valid": True,
         "errors": [],
@@ -197,7 +198,7 @@ def test_report_cli_writes_file(tmp_path, capsys):
 
 def test_render_report_handles_missing_criteria_fields():
     rec = {
-        "ruleset_hash": "minimal",
+        "program_hash": "minimal",
         "summary": "minimal ruleset",
         "valid": True,
         "fidelity": "full",

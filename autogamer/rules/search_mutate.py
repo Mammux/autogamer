@@ -6,8 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from .canonical import canonical_ruleset
-from .program import canonical_program, program_from_ruleset, program_hash
+from .program import canonical_program, program_hash
 from .program_canonical import canonicalize_program as canonicalize_program_for_search
 from .program_modules import program_summary
 from .program_ops import propose_program_base_mutation
@@ -33,13 +32,10 @@ def program_is_valid(program: dict[str, Any]) -> bool:
 
 
 def program_from_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Extract canonical program from an evaluation record (legacy fallback for old runs)."""
-    if record.get("program") is not None:
-        return canonical_program(record["program"])
-    from .schema import ruleset_from_dict
-
-    rs = ruleset_from_dict(record["ruleset"])
-    return canonical_program(program_from_ruleset(canonical_ruleset(rs)))
+    """Extract canonical program from an evaluation record."""
+    if record.get("program") is None:
+        raise ValueError("evaluation record has no rule program; migrate the run first")
+    return canonical_program(record["program"])
 
 
 def record_program_hash(record: dict[str, Any]) -> str:

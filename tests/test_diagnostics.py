@@ -7,8 +7,8 @@ from autogamer.eval.diagnostics import (
     tension_details,
     trajectory_metrics,
 )
-from autogamer.eval.evaluate import EvalConfig, evaluate_ruleset
-from autogamer.rules import BUILTINS, Ruleset, normalize
+from autogamer.eval.evaluate import EvalConfig, evaluate_program
+from autogamer.rules import BUILTINS, build_program
 
 
 def test_declared_mechanisms_by_family():
@@ -37,17 +37,15 @@ def test_utilization_detects_dead_movement_in_place_then_move():
     # On a full 3x3 board with no captures, movement can never be played:
     # placement is available until the board is full, and by then there is no
     # empty destination for a step move.  This mirrors the dead-rule failure.
-    rs = normalize(
-        Ruleset(
-            width=3,
-            height=3,
-            win_type="line",
-            k=3,
-            mode="place_then_move",
-            placement="any",
-            movement="step",
-            max_turns=18,
-        )
+    rs = build_program(
+        width=3,
+        height=3,
+        win_type="line",
+        k=3,
+        mode="place_then_move",
+        placement="any",
+        movement="step",
+        max_turns=18,
     )
     compiled = compile_rules(rs)
     usage = analyze_utilization(compiled, random_playouts=8, seed=0)
@@ -75,17 +73,15 @@ def test_trajectory_metrics_and_tension_details():
 
 
 def test_evaluation_penalizes_dead_mechanics():
-    rs = normalize(
-        Ruleset(
-            width=3,
-            height=3,
-            win_type="line",
-            k=3,
-            mode="place_then_move",
-            placement="any",
-            movement="step",
-            max_turns=18,
-        )
+    rs = build_program(
+        width=3,
+        height=3,
+        win_type="line",
+        k=3,
+        mode="place_then_move",
+        placement="any",
+        movement="step",
+        max_turns=18,
     )
     cfg = EvalConfig(
         fidelity="test",
@@ -99,7 +95,7 @@ def test_evaluation_penalizes_dead_mechanics():
         use_solver=False,
         train_overrides={"games_per_round": 16, "updates_per_round": 2},
     )
-    rec = evaluate_ruleset(rs, cfg, save_games=True)
+    rec = evaluate_program(rs, cfg, save_games=True)
     assert rec["valid"] is True
     assert "movement" in rec["descriptors"]["rule_usage"]["dead"]
     assert "movement" not in rec["descriptors"]["live_modules"]

@@ -32,7 +32,7 @@ def verify_run(
     store = RunStore(run_dir)
     full_valid = store.records(fidelity="full", valid_only=True)
     full_valid.sort(
-        key=lambda r: (float(r.get("score", 0.0)), str(r.get("ruleset_hash", ""))),
+        key=lambda r: (float(r.get("score", 0.0)), str(r.get("program_hash", ""))),
         reverse=True,
     )
     candidates = full_valid[: max(0, top)]
@@ -65,7 +65,7 @@ def verify_run(
 
     try:
         for idx, rec in enumerate(candidates):
-            h = rec["ruleset_hash"]
+            h = rec["program_hash"]
             hit: dict[str, Any] | None = None
             if cache is not None:
                 hit = cache.get(fingerprint, h, "verified")
@@ -80,7 +80,6 @@ def verify_run(
                 continue
             payload = {
                 "program": rec.get("program"),
-                "ruleset": rec.get("ruleset"),
                 "config": cfg.to_dict(),
                 "model_dir": models_dir,
             }
@@ -101,9 +100,7 @@ def verify_run(
                 try:
                     raw = fut.result()
                 except BaseException as exc:
-                    raw = error_record(
-                        meta.get("ruleset"), cfg.to_dict(), exc, program=meta.get("program")
-                    )
+                    raw = error_record(cfg.to_dict(), exc, program=meta.get("program"))
                     raw["duration_s"] = 0.0
                 if cache is not None:
                     cache.put(fingerprint, h, raw)
@@ -122,23 +119,23 @@ def verify_run(
 
     # annotate records and compute rankings among the verified finalists
     verified_valid = [
-        collected[r["ruleset_hash"]]
+        collected[r["program_hash"]]
         for r in candidates
-        if r["ruleset_hash"] in collected and collected[r["ruleset_hash"]].get("valid")
+        if r["program_hash"] in collected and collected[r["program_hash"]].get("valid")
     ]
     verified_order = [
-        r["ruleset_hash"]
+        r["program_hash"]
         for r in sorted(
             verified_valid,
-            key=lambda r: (float(r.get("score", 0.0)), str(r.get("ruleset_hash", ""))),
+            key=lambda r: (float(r.get("score", 0.0)), str(r.get("program_hash", ""))),
             reverse=True,
         )
     ]
     verified_rank = {h: i + 1 for i, h in enumerate(verified_order)}
-    full_order = [r["ruleset_hash"] for r in candidates if r["ruleset_hash"] in verified_rank]
+    full_order = [r["program_hash"] for r in candidates if r["program_hash"] in verified_rank]
     records_out: list[dict[str, Any]] = []
     for idx, cand in enumerate(candidates):
-        h = cand["ruleset_hash"]
+        h = cand["program_hash"]
         rec = collected.get(h)
         if rec is None:
             continue

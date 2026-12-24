@@ -13,7 +13,6 @@ import numpy as np
 from autogamer.engine import compile_rules, initial_state, legal_actions, step
 from autogamer.engine.game import ONGOING
 from autogamer.rules import BUILTINS
-from autogamer.rules.program import program_from_ruleset
 from autogamer.rules.program_canonical import canonicalize_program
 
 EXPECTED = {
@@ -60,7 +59,6 @@ def _digest(program):
 
 def test_builtin_program_golden_traces():
     actual = {}
-    for name, rs in BUILTINS.items():
-        prog = canonicalize_program(program_from_ruleset(rs))
-        actual[name] = _digest(prog)
+    for name, program in BUILTINS.items():
+        actual[name] = _digest(canonicalize_program(program))
     assert actual == EXPECTED

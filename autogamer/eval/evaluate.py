@@ -21,13 +21,11 @@ from autogamer.engine.game import (
 from autogamer.learn.features import batch_features
 from autogamer.learn.model import PolicyValueNet
 from autogamer.learn.train import TrainingConfig, TrainingResult, train
-from autogamer.rules import Ruleset, canonical_ruleset
 from autogamer.rules.complexity import program_complexity
 from autogamer.rules.program import (
     IR_SCHEMA,
     IR_SCHEMA_VERSION,
     canonical_program,
-    program_from_ruleset,
     program_hash,
 )
 from autogamer.rules.program_modules import program_summary
@@ -306,7 +304,6 @@ def _invalid_record(
     p_hash = program_hash(prog)
     return _jsonable(
         {
-            "ruleset_hash": p_hash,
             "program_hash": p_hash,
             "program": prog,
             "summary": program_summary(prog),
@@ -646,7 +643,6 @@ def evaluate_program(
     p0_spec = prog["players"][0]
     p1_spec = prog["players"][1]
     record = {
-        "ruleset_hash": r_hash,
         "program_hash": r_hash,
         "program": prog,
         "summary": program_summary(prog),
@@ -764,25 +760,3 @@ def evaluate_program(
         "config": cfg.to_dict(),
     }
     return _jsonable(record)
-
-
-def evaluate_ruleset(
-    rs: Ruleset,
-    cfg: EvalConfig | None = None,
-    save_games: bool = False,
-    model_dir: str | None = None,
-    progress: Callable[[str], None] | None = None,
-    model_config_override: dict | None = None,
-    program: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Authoring compatibility wrapper: import a legacy Ruleset to a program."""
-    if program is None:
-        program = program_from_ruleset(canonical_ruleset(rs))
-    return evaluate_program(
-        program,
-        cfg,
-        save_games=save_games,
-        model_dir=model_dir,
-        progress=progress,
-        model_config_override=model_config_override,
-    )
