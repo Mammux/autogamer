@@ -82,7 +82,7 @@ def test_connect_mutation_can_switch_to_and_from_connect():
     for _ in range(20):
         cand = _op_misere(connect, rng)
         assert not structural_errors(cand)
-        assert cand.win_type in ("line", "group", "majority", "connect")
+        assert cand.win_type in ("line", "group", "majority", "connect", "expr")
 
 
 def test_complexity_descriptor():

@@ -23,6 +23,8 @@ from autogamer.engine.game import (
     legal_actions,
     step,
 )
+from autogamer.rules.expr import primitive_names
+from autogamer.rules.program import piece_royal_attacked, piece_royal_count
 
 TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie")
 
@@ -61,6 +63,21 @@ def _opp_count(state, mover: int) -> int:
     return state.p1.bit_count() if mover == 0 else state.p0.bit_count()
 
 
+def _own_count(state, mover: int) -> int:
+    return state.p0.bit_count() if mover == 0 else state.p1.bit_count()
+
+
+def _program_trigger_exprs(compiled: CompiledRules) -> dict[str, Any]:
+    program = getattr(compiled, "program", None) or {}
+    exprs: dict[str, Any] = {}
+    for key in ("objectives", "legality", "triggers", "scoring"):
+        for entry in program.get(key, []) or []:
+            for field in ("when", "value"):
+                if entry.get(field) is not None:
+                    exprs[f"{key}:{entry.get('id')}:{field}"] = entry[field]
+    return exprs
+
+
 def _play_random_sequence(compiled: CompiledRules, rng: np.random.Generator) -> list[int]:
     st = initial_state(compiled)
     actions: list[int] = []
@@ -92,6 +109,15 @@ def analyze_utilization(
     rng = np.random.default_rng(seed)
     declared = declared_mechanisms(compiled)
     sequences: list[list[int]] = [list(seq) for seq in action_sequences]
+    capture_any = False
+    capture_kinds: set[str] = set()
+    pie_seen = False
+    pass_seen = False
+    royal_capture_seen = False
+    suicide_seen = False
+    check_seen = False
+    checkmate_seen = False
+    is_check_game = bool(getattr(compiled, "piece_mode", False) and getattr(compiled, "royal_check", False))
     for _ in range(max(0, random_playouts)):
         sequences.append(_play_random_sequence(compiled, rng))
 
@@ -163,9 +189,24 @@ def analyze_utilization(
                 ):
                     reachable["capture"] = True
 
+            if is_check_game:
+                try:
+                    if piece_royal_attacked(
+                        compiled, 0, st.pieces0, st.pieces1
+                    ) or piece_royal_attacked(compiled, 1, st.pieces0, st.pieces1):
+                        check_seen = True
+                except Exception:
+                    pass
+
             kind, _x, _y = decode_action(compiled, int(a))
             mover = st.turn
             before = _opp_count(st, mover)
+            before_own = _own_count(st, mover)
+            before_royal_opp = (
+                piece_royal_count(compiled, 1 - mover, st.pieces0, st.pieces1)
+                if getattr(compiled, "piece_mode", False)
+                else 0
+            )
             try:
                 nxt = step(compiled, st, int(a))
             except Exception as exc:  # defensive: count sequence up to failure
@@ -177,10 +218,36 @@ def analyze_utilization(
                 exercised_counts["movement"] += 1
             elif kind == "swap":
                 exercised_counts["pie"] += 1
+                pie_seen = True
             elif kind == "pass":
                 exercised_counts["pass"] += 1
+                pass_seen = True
             if _opp_count(nxt, mover) < before:
                 exercised_counts["capture"] += 1
+                capture_any = True
+                effect = getattr(compiled, "capture_effect", (None, None))[mover]
+                if effect:
+                    capture_kinds.add(effect)
+            if getattr(compiled, "piece_mode", False) and (
+                piece_royal_count(compiled, 1 - mover, nxt.pieces0, nxt.pieces1)
+                < before_royal_opp
+            ):
+                royal_capture_seen = True
+            if (
+                getattr(compiled, "go_mode", False)
+                and getattr(compiled, "plan_allow_suicide", False)
+                and kind == "place"
+                and _own_count(nxt, mover) <= before_own
+            ):
+                suicide_seen = True
+            if is_check_game:
+                try:
+                    if piece_royal_attacked(
+                        compiled, nxt.turn, nxt.pieces0, nxt.pieces1
+                    ) and nxt.result in (0, 1):
+                        checkmate_seen = True
+                except Exception:
+                    pass
             st = nxt
         if error:
             break
@@ -209,6 +276,34 @@ def analyze_utilization(
         utilization = 1.0
         exercised_fraction = 1.0
 
+    program = getattr(compiled, "program", None) or {}
+    trigger_ids = [str(t.get("id")) for t in program.get("triggers", [])]
+    fired_ids: set[str] = set()
+    for tid in trigger_ids:
+        if tid == "pie_swap" and pie_seen:
+            fired_ids.add(tid)
+        elif tid == "go_pass" and pass_seen:
+            fired_ids.add(tid)
+        elif tid == "go_suicide" and suicide_seen:
+            fired_ids.add(tid)
+        elif tid in ("go_capture", "piece_capture") and capture_any:
+            fired_ids.add(tid)
+        elif tid == "piece_royal_capture" and royal_capture_seen:
+            fired_ids.add(tid)
+        elif tid.startswith("capture_"):
+            kind_name = tid[len("capture_"):]
+            if kind_name in capture_kinds:
+                fired_ids.add(tid)
+        elif tid == "royal_safety" and check_seen:
+            fired_ids.add(tid)
+        elif tid == "checkmate" and checkmate_seen:
+            fired_ids.add(tid)
+        elif tid == "phase_placement_then_movement" and exercised.get("movement"):
+            fired_ids.add(tid)
+    declared_primitives: set[str] = set()
+    for expr in _program_trigger_exprs(compiled).values():
+        declared_primitives |= primitive_names(expr)
+
     # Dead mechanics get a steep penalty; declared-but-unexercised modules a
     # smaller one.  The multiplier is applied to the final scalar score.
     multiplier = 0.5 ** len(dead) * (0.85 ** len(unexercised))
@@ -225,6 +320,10 @@ def analyze_utilization(
         "sampled_states": states_seen,
         "simulations": simulated,
         "games": len(sequences),
+        "triggers_declared": trigger_ids,
+        "triggers_fired": sorted(fired_ids),
+        "triggers_unfired": sorted(set(trigger_ids) - fired_ids),
+        "declared_primitives": sorted(declared_primitives),
         "error": error,
     }
 

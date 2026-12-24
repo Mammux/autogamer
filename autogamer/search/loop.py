@@ -29,6 +29,7 @@ from autogamer.rules import (
     ruleset_hash,
     ruleset_to_dict,
 )
+from autogamer.rules.complexity import rule_complexity
 from .archive import Archive, archive_key
 from .cache import EvalCache, config_fingerprint
 from .store import RunStore
@@ -73,6 +74,7 @@ class SearchConfig:
     adapt_operators: bool = True
     operator_reward: float = 0.25
     operator_decay: float = 0.08
+    max_complexity_score: int = 12
     workers: int = 1
     cache_path: str | None = None
     # optional calibrated profiles for special families reached by mutation;
@@ -398,6 +400,9 @@ def run_search(
                     "changed": _diff_rulesets(parent_rs, cand),
                 }
             cand = canonical_ruleset(cand)
+            if cfg.max_complexity_score is not None and cfg.max_complexity_score >= 0:
+                if rule_complexity(cand)["score"] > cfg.max_complexity_score:
+                    continue
             h = ruleset_hash(cand)
             if h in known:
                 continue

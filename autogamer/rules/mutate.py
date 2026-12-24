@@ -34,12 +34,18 @@ from .schema import (
     normalize,
     with_player_rules,
 )
+from .program_mutate import (
+    combine_exprs,
+    mutate_objective_expr,
+    objective_expr_from_spec,
+    random_objective_expr,
+)
 from .validate import structural_errors
 
 CLASSIC_MODES = ("place", "move", "both", "place_then_move")
-CLASSIC_WINS = ("line", "group", "majority", "connect")
+CLASSIC_WINS = ("line", "group", "majority", "connect", "expr")
 GO_WINS = ("area", "line", "group", "majority")
-PIECE_WINS = ("royal", "line", "group", "majority", "connect")
+PIECE_WINS = ("royal", "line", "group", "majority", "connect", "expr")
 
 _ORTHO = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DIAG = ((1, 1), (1, -1), (-1, 1), (-1, -1))
@@ -123,7 +129,7 @@ def _op_classic_mode(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
 
 def _op_k(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
     spec0, spec1 = _specs(rs)
-    if spec0.win_type in ("majority", "connect"):
+    if spec0.win_type in ("majority", "connect", "expr"):
         return _op_classic_win_type(rs, rng)
     hi = max(rs.width, rs.height) if spec0.win_type == "line" else rs.n_cells - len(rs.blocked)
     choices = [k for k in range(3, hi + 1) if not (k == spec0.k and k == spec1.k)]
@@ -182,6 +188,19 @@ def _op_classic_win_type(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
             replace(spec0, win_type=t, k=0, directions=(), group_diagonal=False, misere=False),
             replace(spec1, win_type=t, k=0, directions=(), group_diagonal=False, misere=False),
         )
+    if t == "expr":
+        def conv(spec: PlayerRules) -> PlayerRules:
+            base = objective_expr_from_spec(spec, rs, rng)
+            if rng.random() < 0.5:
+                base = combine_exprs(base, random_objective_expr(rs, rng), rng)
+            return replace(
+                spec, win_type="expr", k=0, directions=(), group_diagonal=False, misere=False, expr=base
+            )
+
+        if spec0 == spec1:
+            c0 = conv(spec0)
+            return with_player_rules(rs, c0, c0)
+        return with_player_rules(rs, conv(spec0), conv(spec1))
     mis = spec0.misere
     return with_player_rules(
         rs,
@@ -192,9 +211,55 @@ def _op_classic_win_type(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
 
 def _op_misere(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
     spec0, spec1 = _specs(rs)
-    if spec0.win_type in ("connect",):
+    if spec0.win_type in ("connect", "expr"):
         return _op_classic_win_type(rs, rng)
     return with_player_rules(rs, replace(spec0, misere=not spec0.misere), replace(spec1, misere=not spec1.misere))
+
+
+def _op_objective_expr(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
+    """Convert an objective to a bounded expression or mutate its AST."""
+    spec0, spec1 = _specs(rs)
+
+    def convert(spec: PlayerRules) -> PlayerRules:
+        if spec.win_type == "expr" and spec.expr is not None:
+            new_expr = mutate_objective_expr(spec.expr, rs, rng)
+        else:
+            base = objective_expr_from_spec(spec, rs, rng)
+            if rng.random() < 0.45:
+                base = combine_exprs(base, random_objective_expr(rs, rng), rng)
+            new_expr = base
+        return replace(
+            spec,
+            win_type="expr",
+            k=0,
+            directions=(),
+            group_diagonal=False,
+            misere=False,
+            expr=new_expr,
+        )
+
+    if spec0 == spec1:
+        c0 = convert(spec0)
+        return with_player_rules(rs, c0, c0)
+    return with_player_rules(rs, convert(spec0), convert(spec1))
+
+
+def _op_piece_expr(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
+    if rs.win_type == "expr" and rs.expr is not None:
+        new_expr = mutate_objective_expr(rs.expr, rs, rng)
+    else:
+        new_expr = random_objective_expr(rs, rng)
+    return normalize(
+        replace(
+            rs,
+            win_type="expr",
+            k=0,
+            directions=(),
+            group_diagonal=False,
+            misere=False,
+            expr=new_expr,
+        )
+    )
 
 
 def _op_placement(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
@@ -271,9 +336,13 @@ def _tweak_spec(spec: PlayerRules, rs: Ruleset, rng: np.random.Generator) -> Pla
         options += ["k", "directions", "k"]
     elif spec.win_type == "group":
         options += ["k", "group_diagonal"]
+    if spec.win_type == "expr":
+        options += ["expr", "expr"]
+    else:
+        options.append("expr")
     if spec.win_type == "majority":
         pass
-    elif spec.win_type != "connect":
+    elif spec.win_type not in ("connect", "expr"):
         options.append("misere")
     options += ["capture", "placement", "movement"]
     field = _pick(rng, options)
@@ -306,6 +375,21 @@ def _tweak_spec(spec: PlayerRules, rs: Ruleset, rng: np.random.Generator) -> Pla
         else:
             choices = [m for m in (None,) + MOVEMENTS if m != spec.movement]
         return replace(spec, movement=_pick(rng, choices))
+    if field == "expr":
+        if spec.win_type == "expr" and spec.expr is not None:
+            return replace(spec, expr=mutate_objective_expr(spec.expr, rs, rng))
+        base = objective_expr_from_spec(spec, rs, rng)
+        if rng.random() < 0.45:
+            base = combine_exprs(base, random_objective_expr(rs, rng), rng)
+        return replace(
+            spec,
+            win_type="expr",
+            k=0,
+            directions=(),
+            group_diagonal=False,
+            misere=False,
+            expr=base,
+        )
     return spec
 
 
@@ -479,13 +563,13 @@ def _make_classic_like(
             height=height,
             blocked=blocked,
             win_type=wt,
-            k=0 if wt in ("majority", "connect") else int(rng.integers(3, max(4, max(width, height) + 1))),
+            k=0 if wt in ("majority", "connect", "expr") else int(rng.integers(3, max(4, max(width, height) + 1))),
             directions=DIRECTIONS if wt == "line" else (),
             group_diagonal=bool(rng.integers(2)) if wt == "group" else False,
             misere=(
                 bool(rng.random() < 0.15)
                 if wt == "majority"
-                else (False if wt == "connect" else bool(rng.random() < 0.25))
+                else (False if wt in ("connect", "expr") else bool(rng.random() < 0.25))
             ),
             placement=_pick(rng, PLACEMENTS) if rng.random() < 0.8 else None,
             movement=_pick(rng, MOVEMENTS) if rng.random() < 0.75 else None,
@@ -495,6 +579,8 @@ def _make_classic_like(
             initial=_pick(rng, INITIALS) if mode != "place" and rng.random() < 0.4 else "none",
             max_turns=2 * n,
         )
+        if wt == "expr":
+            rs = replace(rs, expr=random_objective_expr(rs, rng))
         rs = _clamp_max_turns(_fix_mode(rs, mode))
         if rs.mode == "place":
             rs = replace(rs, initial="none", movement=None)
@@ -555,7 +641,7 @@ def _make_piece_like(
     n = width * height
     for _ in range(50):
         rs_base = Ruleset(width=width, height=height, blocked=blocked, mode="pieces")
-        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority", "connect"))
+        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority", "connect", "expr"))
         obj = _pick_objective(rng, rs_base, (wt,))
         if wt == "royal":
             obj = {"win_type": "royal", "k": 0, "directions": (), "group_diagonal": False, "misere": False}
@@ -600,7 +686,10 @@ def _make_piece_like(
                 cell = _pick(rng, free)
                 occupied.add(cell)
                 initial.append((pl, cell, _pick(rng, extra_types)))
-        rs = normalize(replace(rs, initial_pieces=tuple(initial)))
+        rs = replace(rs, initial_pieces=tuple(initial))
+        if wt == "expr":
+            rs = replace(rs, expr=random_objective_expr(rs, rng))
+        rs = normalize(rs)
         if not structural_errors(rs) and _piece_position_sane(rs):
             return rs
     return None
@@ -795,10 +884,12 @@ def _ensure_royals(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
 def _op_piece_objective(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
     choices = [w for w in PIECE_WINS if w != rs.win_type]
     wt = _pick(rng, choices)
+    if wt == "expr":
+        return _op_piece_expr(rs, rng)
     obj = _pick_objective(rng, rs, (wt,))
     if wt == "royal":
         obj = {"win_type": "royal", "k": 0, "directions": (), "group_diagonal": False, "misere": False}
-    out = normalize(replace(rs, **obj))
+    out = normalize(replace(rs, **obj, expr=None))
     if wt == "royal":
         out = _ensure_royals(out, rng)
     return out
@@ -887,6 +978,7 @@ _CLASSIC_OPERATORS = (
     ("pie", _op_pie, 0.3),
     ("group_diagonal", _op_group_diagonal, 0.4),
     ("asymmetric", _op_asymmetric, 1.4),
+    ("objective_expr", _op_objective_expr, 0.9),
 )
 
 _GO_OPERATORS = (
@@ -902,6 +994,7 @@ _PIECE_OPERATORS = (
     ("piece_moves", _op_piece_moves, 2.0),
     ("piece_set", _op_piece_set, 1.2),
     ("piece_layout", _op_piece_layout, 1.8),
+    ("piece_objective_expr", _op_piece_expr, 0.7),
 )
 
 OPERATOR_NAMES = tuple(
