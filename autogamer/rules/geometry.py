@@ -49,15 +49,17 @@ def ray_cells(cell: int, w: int, h: int, directions: list[tuple[int, int]]) -> l
     return rays
 
 
-def line_window_masks(rs: Ruleset, spec: PlayerRules | None = None) -> tuple[int, ...]:
-    """All unblocked k-cell straight windows for a player's line objective."""
-    spec = spec or effective_player_rules(rs, 0)
-    if spec.win_type != "line":
-        return ()
-    blocked = set(rs.blocked)
-    w, h, k = rs.width, rs.height, spec.k
+def line_window_masks_wh(
+    w: int,
+    h: int,
+    blocked_cells,
+    k: int,
+    directions,
+) -> tuple[int, ...]:
+    """All unblocked k-cell straight windows for given board geometry."""
+    blocked = set(int(c) for c in blocked_cells)
     masks: list[int] = []
-    for d in spec.directions:
+    for d in directions:
         dx, dy = DIR_VECTORS[d]
         for y in range(h):
             for x in range(w):
@@ -79,6 +81,14 @@ def line_window_masks(rs: Ruleset, spec: PlayerRules | None = None) -> tuple[int
                         m |= 1 << c
                     masks.append(m)
     return tuple(sorted(set(masks)))
+
+
+def line_window_masks(rs: Ruleset, spec: PlayerRules | None = None) -> tuple[int, ...]:
+    """All unblocked k-cell straight windows for a player's line objective."""
+    spec = spec or effective_player_rules(rs, 0)
+    if spec.win_type != "line":
+        return ()
+    return line_window_masks_wh(rs.width, rs.height, rs.blocked, spec.k, spec.directions)
 
 
 def group_components(rs: Ruleset, spec: PlayerRules | None = None) -> list[list[int]]:

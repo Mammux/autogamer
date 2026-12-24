@@ -36,7 +36,7 @@ def test_generate_play_page_for_any_ruleset(tmp_path):
     out = generate_play_page(run_dir, ruleset_hash(ttt))
     assert out == os.path.join(run_dir, f"play-{ruleset_hash(ttt)}.html")
     text = open(out, encoding="utf-8").read()
-    assert "window.__RULESET_DATA__ = " in text
+    assert "window.__RULE_PROGRAM__ = " in text
     assert "AutogamerPlay" in text
     assert "__CSS__" not in text and "__ENGINE_JS__" not in text and "__RULES_HTML__" not in text
     assert "How to play" in text
@@ -49,7 +49,7 @@ def test_generate_play_page_for_any_ruleset(tmp_path):
     assert "http://" not in text and "https://" not in text  # fully self-contained
     assert "<script src" not in text
     assert ruleset_hash(ttt) in text
-    json.loads(text.split("window.__RULESET_DATA__ = ", 1)[1].split(";</script>", 1)[0].replace("<\\/", "</"))
+    json.loads(text.split("window.__RULE_PROGRAM__ = ", 1)[1].split(";</script>", 1)[0].replace("<\\/", "</"))
 
     # asymmetric rules generate per-player rules text
     out2 = generate_play_page(run_dir, ruleset_hash(asym), out_path=str(tmp_path / "asym.html"))
@@ -82,7 +82,7 @@ def test_render_play_page_escapes_summary_and_has_movement_rules():
     assert "<b>pie</b>" not in text
     assert "pie rule" in text.lower()
     assert "Swap sides" in text
-    assert "ruleset details" in text.lower()
+    assert "rule program" in text.lower()
 
 
 def test_place_then_move_rules_wording_and_phase_indicator():

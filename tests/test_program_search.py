@@ -1,16 +1,13 @@
 import numpy as np
 
-from autogamer.eval.evaluate import EvalConfig, evaluate_ruleset
-from autogamer.rules import BUILTINS, ruleset_hash
-from autogamer.rules.program import (
-    canonical_program,
-    program_from_ruleset,
-    program_hash,
-    ruleset_from_program,
-)
+from autogamer.engine import compile_rules, initial_state, step
+from autogamer.eval.evaluate import EvalConfig, evaluate_program
+from autogamer.rules import BUILTINS
+from autogamer.rules.program import canonical_program, program_from_ruleset, program_hash
+from autogamer.rules.program_validate import validate_program_playable
 from autogamer.rules.search_mutate import (
     canonicalize_program_for_search,
-    program_roundtrips,
+    program_is_valid,
     propose_program_mutation,
 )
 from autogamer.search import RunStore, SearchConfig, run_search
@@ -49,7 +46,7 @@ def _tiny_search(**kw):
     return SearchConfig(**base)
 
 
-def test_program_mutation_paths_are_canonical_and_roundtrip():
+def test_program_mutation_paths_are_canonical_and_executable():
     rng = np.random.default_rng(0)
     ttt_prog = canonicalize_program_for_search(program_from_ruleset(BUILTINS["tic_tac_toe"]))
     saw_expr = False
@@ -59,53 +56,53 @@ def test_program_mutation_paths_are_canonical_and_roundtrip():
         prog, ops = res
         assert ops
         assert prog == canonical_program(prog)
-        assert program_roundtrips(prog)
+        assert program_is_valid(prog)
         assert program_hash(prog) != program_hash(ttt_prog)
-        rs = ruleset_from_program(prog)
-        if rs.win_type == "expr":
+        if prog["players"][0]["win_type"] == "expr":
             saw_expr = True
+        assert compile_rules(prog) is not None
     assert saw_expr
 
     # program-native check/royal-safety toggle on a piece program
     chess_prog = canonicalize_program_for_search(program_from_ruleset(BUILTINS["simple_chess"]))
     found_check = False
     for _ in range(50):
-        res = propose_program_mutation(
-            chess_prog,
-            rng,
-            operator_weights={"legacy": 0.001, "program_check": 1000.0},
-        )
+        res = propose_program_mutation(chess_prog, rng, operator_weights={"check_toggle": 1000.0})
         assert res is not None
         prog, ops = res
-        if ops == ["program_check"]:
+        if ops == ["check_toggle"]:
             found_check = True
-            assert program_roundtrips(prog)
-            assert ruleset_from_program(prog).royal_check is True
+            assert program_is_valid(prog)
             assert prog["setup"]["royal_check"] is True
+            assert any(l.get("id") == "royal_safety" for l in prog["legality"])
             break
     assert found_check
 
-    # program-native Go trigger parameter mutation keeps setup and triggers in sync
+    # Go trigger parameter mutation keeps setup and trigger effects in sync
     go_prog = canonicalize_program_for_search(program_from_ruleset(BUILTINS["mini_go_7x7"]))
     res = None
     for _ in range(30):
-        res = propose_program_mutation(
-            go_prog,
-            rng,
-            operator_weights={"legacy": 0.001, "program_trigger": 1000.0},
-        )
-        if res is not None and res[1] == ["program_trigger"]:
+        res = propose_program_mutation(go_prog, rng, operator_weights={"go_passes": 1000.0})
+        if res is not None and res[1] == ["go_passes"]:
             break
-    assert res is not None and res[1] == ["program_trigger"]
+    assert res is not None and res[1] == ["go_passes"]
     prog, _ops = res
-    assert program_roundtrips(prog)
-    rs = ruleset_from_program(prog)
+    assert program_is_valid(prog)
     setup = prog["setup"]
-    assert (rs.passes_to_end, rs.ko_rule, rs.allow_suicide) == (
-        setup["passes_to_end"],
-        setup["ko_rule"],
-        setup["allow_suicide"],
-    )
+    pass_trigger = next(t for t in prog["triggers"] if t["id"] == "go_pass")
+    assert pass_trigger["effects"][0]["passes_to_end"] == setup["passes_to_end"]
+
+    # direct trigger/effect module mutation: change a capture trigger effect
+    flip_prog = canonicalize_program_for_search(program_from_ruleset(BUILTINS["flip_4x4"]))
+    res = None
+    for _ in range(30):
+        res = propose_program_mutation(flip_prog, rng, operator_weights={"capture_trigger": 1000.0})
+        if res is not None and res[1] == ["capture_trigger"]:
+            break
+    assert res is not None and res[1] == ["capture_trigger"]
+    prog, _ops = res
+    assert program_is_valid(prog)
+    assert compile_rules(prog) is not None
 
 
 def test_search_uses_program_as_primary_identity_and_record(tmp_path):
@@ -121,11 +118,9 @@ def test_search_uses_program_as_primary_identity_and_record(tmp_path):
         p_hash = program_hash(prog)
         assert rec["program_hash"] == p_hash
         assert rec["ruleset_hash"] == p_hash
-        assert rec["legacy_ruleset_hash"] == ruleset_hash(ruleset_from_program(prog))
-        assert program_roundtrips(prog)
-        # legacy hash alias resolves back to the program-identified record
-        assert store.record_for(rec["legacy_ruleset_hash"])["program_hash"] == p_hash
-        assert store.has(rec["legacy_ruleset_hash"], rec["fidelity"])
+        assert "ruleset" not in rec
+        assert "legacy_ruleset_hash" not in rec
+        assert program_is_valid(prog)
     for rec in full:
         assert rec["descriptors"]["rule_program"]["hash"] == rec["program_hash"]
         lin = store.lineage(rec["program_hash"])
@@ -136,20 +131,31 @@ def test_search_uses_program_as_primary_identity_and_record(tmp_path):
     store.close()
 
 
-def test_evaluate_ruleset_accepts_program_and_rejects_unrepresentable():
+def test_program_evaluation_and_objective_mutation_are_honored():
     rs = BUILTINS["tic_tac_toe"]
     prog = canonicalize_program_for_search(program_from_ruleset(rs))
     cfg = _tiny("test")
-    rec = evaluate_ruleset(rs, cfg, program=prog)
+    rec = evaluate_program(prog, cfg)
     assert rec["valid"] is True
     assert rec["program_hash"] == program_hash(prog)
     assert rec["ruleset_hash"] == rec["program_hash"]
-    assert rec["legacy_ruleset_hash"] == ruleset_hash(rs)
+    assert "ruleset" not in rec
     assert canonical_program(rec["program"]) == prog
 
-    # mutating a module the engine compatibility layer does not encode is rejected
+    # mutate the program objective directly; the engine consumes the program
     bad = canonical_program(prog)
     bad["objectives"][0]["when"] = {"op": "const", "value": False}
-    bad_rec = evaluate_ruleset(rs, cfg, program=bad)
-    assert bad_rec["valid"] is False
-    assert any("not representable" in e for e in bad_rec["errors"])
+    ok, errs, _stats = validate_program_playable(bad, playouts=4, seed=0)
+    assert ok and not errs
+    c = compile_rules(bad)
+    st = initial_state(c)
+    for a in (0, 1, 4, 2, 8):  # X completes the diagonal, but objective was disabled
+        st = step(c, st, a)
+    assert st.result == -1
+
+    # unsupported trigger conditions are rejected by program validation
+    flip_prog = canonicalize_program_for_search(program_from_ruleset(BUILTINS["flip_4x4"]))
+    invalid = canonical_program(flip_prog)
+    invalid["triggers"][0]["when"] = {"op": "const", "value": False}
+    ok2, errs2, _ = validate_program_playable(invalid, playouts=4, seed=0)
+    assert not ok2 and any("unsupported condition" in e for e in errs2)

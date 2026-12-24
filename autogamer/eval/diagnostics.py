@@ -30,8 +30,9 @@ TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie")
 
 
 def declared_mechanisms(compiled: CompiledRules) -> list[str]:
-    """Mechanics explicitly declared by the ruleset (whether or not they fire)."""
-    rs = compiled.rs
+    """Mechanics explicitly declared by the program (whether or not they fire)."""
+    setup = compiled.program.get("setup") or {}
+    pieces = setup.get("pieces") or []
     mechs: list[str] = []
     if compiled.go_mode:
         mechs.append("placement")
@@ -40,11 +41,11 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
     if compiled.piece_mode:
         mechs.append("movement")
         can_capture = any(
-            pat.capture in ("any", "capture")
-            for piece in rs.pieces
-            for pat in piece.moves
+            str(pat.get("capture", "any")) in ("any", "capture")
+            for piece in pieces
+            for pat in piece.get("moves", [])
         )
-        if can_capture or rs.win_type == "royal":
+        if can_capture or compiled.win_type == "royal":
             mechs.append("capture")
         return mechs
     specs = compiled.specs
@@ -54,7 +55,7 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
         mechs.append("movement")
     if any(spec.capture is not None for spec in specs):
         mechs.append("capture")
-    if rs.pie_rule:
+    if compiled.pie_rule:
         mechs.append("pie")
     return mechs
 

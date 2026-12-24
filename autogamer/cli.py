@@ -15,6 +15,7 @@ import torch
 from autogamer import __version__
 from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import (
+    evaluate_program,
     evaluate_ruleset,
     full_config,
     go_config,
@@ -38,6 +39,14 @@ from autogamer.rules import (
     ruleset_from_dict,
     ruleset_to_dict,
 )
+from autogamer.rules.program import (
+    canonical_program,
+    compile_program,
+    program_from_ruleset,
+    program_hash,
+)
+from autogamer.rules.program_modules import program_summary
+from autogamer.rules.program_validate import validate_program_playable
 from autogamer.rules.schema import summary
 from autogamer.rules.validate import structural_errors, validate_ruleset
 from autogamer.search import RunStore, SearchConfig, parse_budget, run_search
@@ -51,7 +60,23 @@ def _load_ruleset(spec: str) -> Ruleset:
     if os.path.exists(spec):
         with open(spec) as f:
             data = json.load(f)
+        if isinstance(data, dict) and data.get("schema") == "autogamer.rule-ir":
+            raise SystemExit(f"{spec} is a rule program, not a legacy ruleset JSON")
         return ruleset_from_dict(data)
+    raise SystemExit(
+        f"unknown ruleset {spec!r}: not a builtin ({', '.join(sorted(BUILTINS))}) and not a file"
+    )
+
+
+def _load_program_or_ruleset(spec: str) -> tuple[Ruleset | None, dict[str, Any] | None]:
+    if spec in BUILTINS:
+        return BUILTINS[spec], None
+    if os.path.exists(spec):
+        with open(spec) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("schema") == "autogamer.rule-ir":
+            return None, canonical_program(data)
+        return ruleset_from_dict(data), None
     raise SystemExit(
         f"unknown ruleset {spec!r}: not a builtin ({', '.join(sorted(BUILTINS))}) and not a file"
     )
@@ -64,18 +89,26 @@ def _cmd_list_builtins(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    rs = _load_ruleset(args.ruleset)
+    rs, program = _load_program_or_ruleset(args.ruleset)
+    if program is not None:
+        prog = canonical_program(program)
+        print(program_summary(prog))
+        print(json.dumps(prog, indent=2, sort_keys=True))
+        if getattr(args, "program", False):
+            print(f"program_hash: {program_hash(prog)}")
+            print(json.dumps(compile_program(prog), indent=2, sort_keys=True))
+        ok, verrs, stats = validate_program_playable(
+            prog, playouts=args.playouts, seed=args.seed
+        )
+        print(f"valid={ok} errors={verrs}")
+        print(json.dumps(stats, indent=2))
+        return 0 if ok else 1
+    assert rs is not None
     errs = structural_errors(rs)
     print(summary(rs))
     print(json.dumps(ruleset_to_dict(rs), indent=2))
+    prog = program_from_ruleset(rs)
     if getattr(args, "program", False):
-        from autogamer.rules.program import (
-            compile_program,
-            program_from_ruleset,
-            program_hash,
-        )
-
-        prog = program_from_ruleset(rs)
         print(f"program_hash: {program_hash(prog)}")
         print(json.dumps(prog, indent=2, sort_keys=True))
         plan = compile_program(prog)
@@ -85,17 +118,22 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         for e in errs:
             print(" -", e)
         return 1
-    ok, verrs, stats = validate_ruleset(rs, playouts=args.playouts, seed=args.seed)
+    ok, verrs, stats = validate_program_playable(prog, playouts=args.playouts, seed=args.seed)
     print(f"valid={ok} errors={verrs}")
     print(json.dumps(stats, indent=2))
     return 0 if ok else 1
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    rs = _load_ruleset(args.ruleset)
-    if rs.mode == "go":
+    rs, program = _load_program_or_ruleset(args.ruleset)
+    if program is not None:
+        mode = (program.get("setup") or {}).get("mode", "place")
+    else:
+        assert rs is not None
+        mode = rs.mode
+    if mode == "go":
         cfg = go_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
-    elif rs.pieces:
+    elif mode == "pieces" or (program is not None and (program.get("setup") or {}).get("pieces")):
         cfg = piece_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
     elif args.fidelity == "proxy":
         cfg = proxy_config()
@@ -115,13 +153,16 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     cfg.seed_base = args.seed
     model_dir = os.path.join(args.out, "models") if args.out else None
     t0 = time.time()
-    rec = evaluate_ruleset(
-        rs,
-        cfg,
-        save_games=True,
-        model_dir=model_dir,
-        progress=(lambda msg: print(msg, file=sys.stderr)) if args.verbose else None,
-    )
+    progress = (lambda msg: print(msg, file=sys.stderr)) if args.verbose else None
+    if program is not None:
+        rec = evaluate_program(
+            program, cfg, save_games=True, model_dir=model_dir, progress=progress
+        )
+    else:
+        assert rs is not None
+        rec = evaluate_ruleset(
+            rs, cfg, save_games=True, model_dir=model_dir, progress=progress
+        )
     elapsed = time.time() - t0
     if args.out:
         os.makedirs(args.out, exist_ok=True)
@@ -437,8 +478,10 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         return 0
     idx = args.index % len(games)
     game = games[idx]
-    rs = ruleset_from_dict(rec["ruleset"])
-    compiled = compile_rules(rs)
+    if rec.get("program") is not None:
+        compiled = compile_rules(rec["program"])
+    else:
+        compiled = compile_rules(ruleset_from_dict(rec["ruleset"]))
     print(f"\nsample game {idx + 1}/{len(games)}:")
     print(format_game(compiled, game, show_boards=not args.moves_only))
     store.close()

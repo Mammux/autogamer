@@ -238,16 +238,28 @@ def mutate_objective_expr(
     return fallback if fallback != canon else canon
 
 
+class _BoardCtx:
+    def __init__(self, program: dict[str, Any]):
+        board = program.get("board") or {}
+        self.width = int(board.get("width", 3))
+        self.height = int(board.get("height", 3))
+        self.blocked = tuple(int(c) for c in board.get("blocked", []))
+
+    @property
+    def n_cells(self) -> int:
+        return self.width * self.height
+
+
 def mutate_program(
     program: dict[str, Any],
     rng: np.random.Generator,
     max_nodes: int = MAX_EXPR_NODES,
 ) -> dict[str, Any]:
     """Apply a generic module/expression mutation to a canonical rule program."""
-    from .program import canonical_program, program_hash, ruleset_from_program, validate_program
+    from .program import canonical_program, program_hash, validate_program
 
     p = canonical_program(program)
-    rs = ruleset_from_program(p)
+    rs = _BoardCtx(p)
     choices: list[str] = []
     if p.get("objectives"):
         choices.append("objective")

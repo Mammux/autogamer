@@ -55,10 +55,9 @@ def test_evaluate_simple_chess_and_report(tmp_path):
     assert "royal-capture" in text
     assert "rio" not in text  # sanity: no crash from classic-only fields
 
-    # replay/board formatting uses piece letters (replay from the record's ruleset)
-    from autogamer.rules import ruleset_from_dict
-
-    c = compile_rules(ruleset_from_dict(rec["ruleset"]))
+    # replay/board formatting uses piece letters (replay direct from the program)
+    assert "ruleset" not in rec
+    c = compile_rules(rec["program"])
     st = initial_state(c)
     board = format_board(c, st)
     lines = board.splitlines()
@@ -82,12 +81,12 @@ def test_evaluate_simple_chess_and_report(tmp_path):
     assert "piece" in html_text.lower()
 
     # the generic JS play page now supports piece rulesets
-    play_path = generate_play_page(run_dir, ruleset_hash(rs))
+    play_path = generate_play_page(run_dir, rec["program_hash"])
     play_text = open(play_path, encoding="utf-8").read()
     assert "Pieces:" in play_text
     assert "K (royal)" in play_text and "one step in any direction" in play_text
     assert "knight&#x27;s jump" in play_text or "knight's jump" in play_text
-    assert "window.__RULESET_DATA__ = " in play_text
+    assert "window.__RULE_PROGRAM__ = " in play_text
     assert '"mode": "pieces"' in play_text
 
 

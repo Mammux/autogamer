@@ -23,7 +23,6 @@ from autogamer.rules.program import (
     compile_program,
     program_from_ruleset,
     program_hash,
-    ruleset_from_program,
     validate_program,
 )
 from autogamer.rules.schema import MovePattern, PieceDef
@@ -70,7 +69,8 @@ def test_program_roundtrip_hash_and_compile_for_builtins():
         assert prog["schema"] == "autogamer.rule-ir"
         assert prog["version"] == IR_SCHEMA_VERSION
         assert validate_program(prog) == [], (name, validate_program(prog))
-        assert ruleset_from_program(prog) == normalize(rs), name
+        compiled = compile_rules(prog)
+        assert compiled.w == rs.width and compiled.h == rs.height
         plan = compile_program(prog)
         assert plan["program_hash"] == program_hash(prog)
         plan2 = compile_program(prog)
@@ -142,6 +142,7 @@ def test_expr_objective_engine_and_play_page():
     text = render_play_page(rec, run_name="demo")
     assert "custom objective" in text
     assert "window.__RULE_PLAN__" in text
+    assert "window.__RULE_PROGRAM__" in text
     assert "__RULE_PLAN_JSON__" not in text
     assert "evalRuleCode" in text
 

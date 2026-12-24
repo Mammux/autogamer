@@ -192,40 +192,51 @@ benchmark (`benchmark --include-pieces` includes special-rule builtins), but sea
 convert classic rulesets into piece and Go families. Connection goals are also reachable by
 classic and piece mutations.
 
-### Generic rule language, canonical IR and bytecode VM
+### Rule program, native engine and bytecode VM
 
-The legacy JSON fields remain the human-facing compatibility record, but every ruleset now
-desugars into a generic, versioned rule program (`autogamer/rules/program.py`):
+The canonical, versioned **rule program** (`autogamer/rules/program.py`, schema
+`autogamer.rule-ir` v2) is the only runtime, search and storage representation. The old
+`Ruleset` classes remain only as an authoring/import front-end: `program_from_ruleset` is a
+one-way converter (`autogamer validate`/`eval`/`search` seeds/import can use it), and there is
+no reverse `ruleset_from_program` projection. Programs contain:
 
-- **Board/setup/players/actions** — explicit board, setup options, per-player specs and action
-  templates.
+- **Board/setup/players/actions** — explicit board, setup options, per-player specs, action
+  templates and explicit `termination` rules (ply limit, no-actions, full-board, repetition).
 - **Triggers and effects** — capture replacement/custodian/flip, Go capture/suicide/ko/pass, pie
-  swap, royal-capture, phase unlocking and check/royal-safety are represented as event triggers
-  with condition expressions and ordered effects. The compiled engine reads its capture, ko,
-  suicide, pass, pie and legality plans from these triggers while keeping the optimized fast paths.
-- **Objectives and legality conditions** — bounded boolean/arithmetic expressions over board
+  swap, royal-capture, phase unlocking and check/royal-safety are event triggers with condition
+  expressions and ordered effects. The engine compiles capture, ko, suicide, pass, pie and
+  legality plans from these triggers; program-native mutations can edit capture effects/players
+  and Go trigger parameters directly.
+- **Objectives, legality and scoring** — bounded boolean/arithmetic expressions over board
   primitives (`line`, `group`, `connect`, `ring`, `stone_count`, `piece_count`, `area_score`,
   `royal_count`, `royal_attacked`, `has_legal_move`, `cell_owner`, `cell_is_edge`, `opponent`)
-  plus boolean/comparison/arithmetic combinators and bounded `any`/`all`/`count` quantifiers over
-  cells. The language is deliberately non-Turing-complete (no recursion or unbounded loops), so
-  validation and evaluation always terminate.
-- **Expressions as objectives** — `win_type="expr"` stores an expression AST in `expr` (shared) or
-  per-player rules. Mutation operators can convert any objective into an expression and mutate its
-  AST subtrees (swap primitives, change `k`/directions, combine with and/or, tweak thresholds),
-  so novel composite objectives are searchable without adding engine enum branches.
+  plus combinators and bounded `any`/`all`/`count` quantifiers over cells. The engine evaluates
+  program objective expressions (with fast paths for simple line/group/connect patterns), program
+  legality conditions and program scoring expressions for majority/Go resolution. The language is
+  deliberately non-Turing-complete (no recursion or unbounded loops), so validation always
+  terminates.
+- **Expressions as objectives** — `win_type="expr"` (or a program objective module edit) stores an
+  expression AST; mutation operators convert objectives into expressions and mutate AST subtrees
+  (swap primitives, change `k`/directions, combine with and/or, tweak thresholds, mutate scoring
+  expressions), so composite objectives and module edits are searchable without engine enum
+  branches.
 - **Canonical hash + bytecode compiler** — expressions are canonicalized (sorted commutative args,
   flattening, constant normalization), serialized deterministically and hashed with a schema
   version. `compile_expr` lowers them to a small stack bytecode (`PUSH`, `LOAD`, `CALL`, `QUANT`)
-  with nested quantified subroutines; `compile_program` compiles all objectives, legality,
-  scoring and trigger conditions. The Python VM (`ProgramRuntime`) and a matching JavaScript VM
-  embedded in the play page execute the same bytecode. Evaluations record
-  `descriptors.rule_program` (`schema`, `version`, `hash`); `autogamer validate <ruleset>
-  --program` prints the canonical program and compiled plan. Legacy `Ruleset` hashes are unchanged
-  for existing records, while programs have their own versioned hash (`program_hash`).
-- **Mutations and diagnostics over modules/AST** — mutation operators cover expression subtrees
-  and program modules; complexity is budgeted in search (`max_complexity_score`, default 12) and
-  rule-utilization diagnostics report declared/fired program triggers and declared expression
-  primitives.
+  with nested quantified subroutines; `compile_program` compiles objectives, legality, scoring and
+  trigger conditions plus mechanics/termination plans. The Python VM (`ProgramRuntime`) and a
+  matching JavaScript VM embedded in the play page execute the same bytecode and program schema.
+  Board-symmetry canonicalization is program-native (`rules/program_canonical.py`).
+  Evaluations record `descriptors.rule_program` (`schema`, `version`, `hash`);
+  `autogamer validate <ruleset> --program` prints the canonical program and compiled plan.
+- **Mutations and diagnostics over modules/AST** — program-native mutators edit board/setup,
+  players/objectives, piece definitions/layouts, Go and capture trigger/effect modules, scoring
+  expressions and objective ASTs directly; complexity is budgeted in search
+  (`max_complexity_score`, default 12) and rule-utilization diagnostics report declared/fired
+  program triggers and declared expression primitives.
+- **Golden program corpus** — deterministic seeded playout traces for all builtins are locked in
+  `tests/test_program_golden.py` as state-transition digests, alongside differential Python↔JS
+  checks over the program schema.
 
 ### Rule-utilization and complexity diagnostics
 
@@ -323,17 +334,18 @@ recalibrated if the learner changes.
 
 ## Search loop
 
-- **Program-primary representation**: search, lineage, archive, deduplication, cache keys and
-  candidate identity use the canonical versioned rule program (`program_hash`). Evaluation records
-  store `program`/`program_hash` as the primary identity plus the verified legacy `ruleset`/
-  `legacy_ruleset_hash` projection; `ruleset_hash` in search records is the primary program hash,
-  and legacy hashes resolve through a store alias table for compatibility with `play`, `show` and
-  `rate`. Every proposal must round-trip exactly through the engine compatibility projection.
-- **Program-centric mutation**: the loop mutates canonical programs via
-  `propose_program_mutation`, mixing the full structured operator suite (family conversion,
-  mechanics, pieces/Go and expression-objective AST edits) with program-native module operators
-  (Go trigger parameter edits and piece `royal_check` legality toggles). Program hashes and
-  trigger/primitive module signatures feed archive behavioral bins.
+- **Program-only representation**: search, lineage, archive, deduplication, cache keys, worker
+  payloads and candidate identity use the canonical rule program (`program_hash`). New evaluation
+  records store `program`/`program_hash` and a program summary only (no legacy `ruleset` field);
+  `ruleset_hash` is kept as the primary record-id field and equals `program_hash`. Old runs with
+  legacy records remain readable through the store's hash-alias table.
+- **Program-native mutation**: the loop mutates canonical programs via
+  `propose_program_mutation` and `program_ops`, covering board resize/blocked/max-turns, classic
+  modes/objectives/k/directions/placement/movement/capture/pie/asymmetry, piece objectives/move
+  patterns/sets/layouts, Go objectives/komi/ko/suicide/passes, check toggle, family conversion,
+  objective-expression AST mutations, scoring expressions, and direct capture trigger/effect edits.
+  Every proposal is validated structurally and by the program-native engine (no round-trip
+  requirement); program hashes and trigger/primitive module signatures feed archive bins.
 - **Proxy** evaluation (default 8 rounds, 1 seed, 14–20 arena games, 5k solver cap, ~1–3 s) screens
   fresh mutations; **full** evaluation (16 rounds, 2 seeds, 28–40 arena games, 20k solver cap,
   ~8–20 s) runs for seed builtins and promoted candidates.
@@ -464,10 +476,11 @@ cache reuse, verification/ranking reporting, HTML report generation, generic pla
 (including piece and Go rules text/rulesets), tiny end-to-end search/evaluation with resume,
 `show`, and `replay`, plus mutation coverage across classic/Go/piece families, family conversions,
 combined piece/Go objectives and family-specific search profiles, bounded expression ASTs and
-bytecode VM, canonical rule-program round trips, program-native mutations/round trips, piece
-check/royal-safety rules, program-primary search records/lineage/aliases and rule-context learner
-features. The embedded JS engine is cross-checked against Python on random games for piece, Go and
-combined-objective rulesets, expression objectives and check mode. The embedded JavaScript engine
+bytecode VM, program-native engine execution, golden program traces, program-native mutations,
+piece check/royal-safety rules, program-only search records/lineage, program-native
+capture-trigger/scoring mutations, and rule-context learner features. The embedded JS engine is
+cross-checked against Python on random games for piece, Go and combined-objective rulesets,
+expression objectives, check mode and mutated program modules. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
 transitions) and the page UI was exercised with a DOM stub.
 
@@ -480,9 +493,10 @@ transitions) and the page UI was exercised with a DOM stub.
   (X top-bottom, O left-right).
 - Piece check/royal-safety mode (`royal_check`) is implemented; planned grammar extensions not yet
   implemented include a per-turn place-then-move tempo mode distinct from phase-based
-  `place_then_move`, territory scoring beyond area scoring, and exposing arbitrary program-level
-  triggers/effects directly through the legacy `Ruleset` JSON (the IR already carries them and is
-  used by the engine/diagnostics/play page).
+  `place_then_move`, territory scoring beyond area scoring, and arbitrary new trigger condition
+  logic beyond the supported engine trigger vocabulary. Program-native capture effects, Go
+  trigger parameters, check, objectives, scoring and expressions are edited directly and executed
+  from the program.
 - Human ratings are pooled by ruleset hash with a simple per-browser panel; criterion calibration
   is a linear ridge fit and has no active-learning loop for choosing which rulesets to play next.
 - Piece rulesets use capturable royals only (no check/checkmate legality, no castling, en passant,

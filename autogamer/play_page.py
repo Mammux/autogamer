@@ -13,30 +13,100 @@ import json
 import os
 from typing import Any
 
-from autogamer.rules import (
-    Ruleset,
-    effective_player_rules,
-    normalize,
-    ruleset_from_dict,
-    ruleset_hash,
-    ruleset_to_dict,
-)
+from autogamer.rules import ruleset_from_dict
 from autogamer.rules.expr import describe_expr
-from autogamer.rules.program import compile_program, program_from_ruleset
-from autogamer.rules.schema import PlayerRules, summary
+from autogamer.rules.program import canonical_program, compile_program, program_from_ruleset
+from autogamer.rules.program_modules import program_summary
 from autogamer.search.store import RunStore
+
+
+def effective_player_rules(rs: Any, player: int):
+    """Read a player spec from a program view (or convertible authoring record)."""
+    p0 = getattr(rs, "p0_rules", None)
+    p1 = getattr(rs, "p1_rules", None)
+    if p0 is not None or p1 is not None:
+        return p0 if player == 0 else p1
+    return rs
+
+
+class _SpecView:
+    def __init__(self, spec: dict[str, Any]):
+        self.win_type = str(spec.get("win_type", "line"))
+        self.k = int(spec.get("k", 3))
+        self.directions = tuple(str(d) for d in spec.get("directions", ()))
+        self.group_diagonal = bool(spec.get("group_diagonal", False))
+        self.misere = bool(spec.get("misere", False))
+        self.placement = spec.get("placement", "any")
+        self.movement = spec.get("movement")
+        self.capture = spec.get("capture")
+        self.expr = spec.get("expr")
+
+
+class _PatternView:
+    def __init__(self, pat: dict[str, Any]):
+        self.steps = tuple((int(s[0]), int(s[1])) for s in pat.get("steps", ()))
+        self.rays = tuple((int(r[0]), int(r[1])) for r in pat.get("rays", ()))
+        self.max_range = pat.get("max_range")
+        self.capture = str(pat.get("capture", "any"))
+        self.relative = bool(pat.get("relative", False))
+
+
+class _PieceView:
+    def __init__(self, piece: dict[str, Any]):
+        self.id = str(piece.get("id", ""))
+        self.royal = bool(piece.get("royal", False))
+        self.moves = tuple(_PatternView(m) for m in piece.get("moves", ()))
+
+
+class _ProgramView:
+    def __init__(self, program: dict[str, Any]):
+        p = canonical_program(program)
+        board = p["board"]
+        setup = p["setup"]
+        self.width = int(board["width"])
+        self.height = int(board["height"])
+        self.blocked = tuple(int(c) for c in board.get("blocked", ()))
+        self.mode = str(setup.get("mode", "place"))
+        self.initial = str(setup.get("initial", "none"))
+        self.pie_rule = bool(setup.get("pie_rule", False))
+        self.max_turns = int(setup.get("max_turns", 2 * self.width * self.height))
+        self.repetition_limit = setup.get("repetition_limit")
+        self.komi = float(setup.get("komi", 0.0))
+        self.ko_rule = str(setup.get("ko_rule", "simple"))
+        self.allow_suicide = bool(setup.get("allow_suicide", False))
+        self.passes_to_end = int(setup.get("passes_to_end", 2))
+        self.royal_check = bool(setup.get("royal_check", False))
+        self.pieces = tuple(_PieceView(piece) for piece in setup.get("pieces", ()))
+        self.initial_pieces = tuple(
+            (int(i[0]), int(i[1]), str(i[2])) for i in setup.get("initial_pieces", ())
+        )
+        players = p.get("players") or []
+        spec0 = _SpecView(players[0]) if players else _SpecView({})
+        spec1 = _SpecView(players[1]) if len(players) > 1 else spec0
+        self.win_type = spec0.win_type
+        self.k = spec0.k
+        self.directions = spec0.directions
+        self.group_diagonal = spec0.group_diagonal
+        self.misere = spec0.misere
+        self.placement = spec0.placement
+        self.movement = spec0.movement
+        self.capture = spec0.capture
+        self.expr = spec0.expr
+        self.p0_rules = None if spec0.__dict__ == spec1.__dict__ else spec0
+        self.p1_rules = None if spec0.__dict__ == spec1.__dict__ else spec1
+        self.has_movement = self.mode in ("move", "both", "place_then_move") or self.mode == "pieces"
 
 
 def _esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _dirs_label(spec: PlayerRules) -> str:
+def _dirs_label(spec: Any) -> str:
     names = {"h": "horizontal", "v": "vertical", "d1": "diagonal ↘", "d2": "diagonal ↗"}
     return ", ".join(names.get(d, d) for d in spec.directions)
 
 
-def _goal_text(spec: PlayerRules) -> str:
+def _goal_text(spec: Any) -> str:
     if spec.win_type == "line":
         text = f"get {spec.k} of your stones in a row ({_dirs_label(spec)})"
     elif spec.win_type == "group":
@@ -216,7 +286,7 @@ def _go_rules_bullets(rs: Ruleset) -> list[str]:
     return bullets
 
 
-def _placement_text(spec: PlayerRules) -> str:
+def _placement_text(spec: Any) -> str:
     p = spec.placement
     if p is None:
         return "cannot place stones"
@@ -231,7 +301,7 @@ def _placement_text(spec: PlayerRules) -> str:
     return f"place using {p}"
 
 
-def _movement_text(spec: PlayerRules) -> str:
+def _movement_text(spec: Any) -> str:
     m = spec.movement
     if m is None:
         return "cannot move stones"
@@ -248,7 +318,7 @@ def _movement_text(spec: PlayerRules) -> str:
     return f"move using {m}"
 
 
-def _capture_text(spec: PlayerRules) -> str:
+def _capture_text(spec: Any) -> str:
     c = spec.capture
     if c == "replacement":
         return "landing on an opponent stone replaces it"
@@ -265,7 +335,7 @@ def _capture_text(spec: PlayerRules) -> str:
     return "no capture"
 
 
-def _move_text(spec: PlayerRules, mode: str) -> str:
+def _move_text(spec: Any, mode: str) -> str:
     has_place = spec.placement is not None
     has_move = spec.movement is not None
     if mode == "place":
@@ -295,8 +365,7 @@ def _move_text(spec: PlayerRules, mode: str) -> str:
     return "you have no legal moves"
 
 
-def _rules_bullets(rs: Ruleset) -> list[str]:
-    rs = normalize(rs)
+def _rules_bullets(rs) -> list[str]:
     if rs.mode == "pieces":
         return _piece_rules_bullets(rs)
     if rs.mode == "go":
@@ -400,23 +469,29 @@ def _rules_bullets(rs: Ruleset) -> list[str]:
 
 
 def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
-    rs_dict = record["ruleset"]
-    rs = ruleset_from_dict(rs_dict)
-    h = record.get("ruleset_hash") or ruleset_hash(rs)
-    title = f"Play · {record.get('summary', summary(rs))}"
+    if record.get("program") is not None:
+        program = canonical_program(record["program"])
+    else:
+        # read-only legacy record fallback
+        rs_legacy = ruleset_from_dict(record["ruleset"])
+        program = canonical_program(program_from_ruleset(rs_legacy))
+    rs = _ProgramView(program)
+    h = record.get("program_hash") or record.get("ruleset_hash") or ""
+    page_summary = record.get("summary") or program_summary(program)
+    title = f"Play · {page_summary}"
     rules_html = "".join(f"<li>{b}</li>" for b in _rules_bullets(rs))
-    ruleset_json = json.dumps(ruleset_to_dict(rs), sort_keys=True).replace("</", "<\\/")
+    program_json = json.dumps(program, sort_keys=True).replace("</", "<\\/")
     plan_json = json.dumps(
-        compile_program(program_from_ruleset(rs)), sort_keys=True
+        compile_program(program), sort_keys=True
     ).replace("</", "<\\/")
     page = _TEMPLATE
     replacements = {
         "__TITLE__": _esc(title),
         "__RUN_NAME__": _esc(run_name),
         "__HASH__": _esc(h),
-        "__SUMMARY__": _esc(record.get("summary", summary(rs))),
+        "__SUMMARY__": _esc(page_summary),
         "__RULES_HTML__": rules_html,
-        "__RULESET_JSON__": ruleset_json,
+        "__PROGRAM_JSON__": program_json,
         "__RULE_PLAN_JSON__": plan_json,
         "__CSS__": _CSS,
         "__ENGINE_JS__": PLAY_ENGINE_JS,
@@ -531,7 +606,54 @@ PLAY_ENGINE_JS = r"""
     return out;
   }
 
-  function createGame(rs) {
+  function programToView(program) {
+    var board = program.board || {}, setup = program.setup || {};
+    var players = program.players || [];
+    var specs = players.map(function (s) {
+      return {
+        win_type: s.win_type,
+        k: s.k,
+        directions: s.directions || [],
+        group_diagonal: !!s.group_diagonal,
+        misere: !!s.misere,
+        placement: s.placement === undefined ? null : s.placement,
+        movement: s.movement === undefined ? null : s.movement,
+        capture: s.capture === undefined ? null : s.capture
+      };
+    });
+    while (specs.length < 2) specs.push(Object.assign({}, specs[0] || {}));
+    var plan = (typeof root !== "undefined" && root.__RULE_PLAN__) ? root.__RULE_PLAN__ : null;
+    var mech = plan && plan.mechanics ? plan.mechanics : null;
+    if (mech && mech.capture_effect) {
+      specs[0].capture = mech.capture_effect[0];
+      specs[1].capture = mech.capture_effect[1];
+    }
+    var legal = mech && mech.legality ? mech.legality : [];
+    var hasRoyalSafety = false;
+    for (var i = 0; i < legal.length; i++) if (legal[i].id === "royal_safety") hasRoyalSafety = true;
+    return {
+      width: board.width, height: board.height, blocked: board.blocked || [],
+      win_type: specs[0].win_type, k: specs[0].k, directions: specs[0].directions || [],
+      group_diagonal: !!specs[0].group_diagonal, misere: !!specs[0].misere,
+      placement: specs[0].placement, movement: specs[0].movement, capture: specs[0].capture,
+      mode: setup.mode || "place",
+      pie_rule: mech ? !!mech.pie_swap : !!setup.pie_rule,
+      initial: setup.initial || "none",
+      max_turns: setup.max_turns,
+      pieces: setup.pieces || [],
+      initial_pieces: setup.initial_pieces || [],
+      komi: Number(setup.komi || 0),
+      ko_rule: mech ? mech.ko_rule : (setup.ko_rule || "simple"),
+      allow_suicide: mech ? !!mech.allow_suicide : !!setup.allow_suicide,
+      passes_to_end: mech ? mech.passes_to_end : Number(setup.passes_to_end || 2),
+      royal_check: mech ? hasRoyalSafety : !!setup.royal_check,
+      p0_rules: specs[0], p1_rules: specs[1]
+    };
+  }
+
+  function createGame(input) {
+    var program = (input && input.board && input.setup && input.players) ? input : null;
+    var rs = program ? programToView(program) : input;
     var W = rs.width, H = rs.height, N = W * H;
     var game = {
       rs: rs, W: W, H: H, N: N,
@@ -547,7 +669,9 @@ PLAY_ENGINE_JS = r"""
       koRule: rs.ko_rule || "simple", komi: Number(rs.komi || 0),
       allowSuicide: !!rs.allow_suicide, passesToEnd: Number(rs.passes_to_end || 2),
       royalCheck: !!rs.royal_check,
-      plan: (typeof root !== "undefined" && root.__RULE_PLAN__) ? root.__RULE_PLAN__ : null,
+      plan: (typeof root !== "undefined" && root.__RULE_PLAN__)
+        ? root.__RULE_PLAN__
+        : ((input && input.plan) ? input.plan : null),
       lineWindowsCache: {}
     };
     for (var bi = 0; bi < rs.blocked.length; bi++) game.blocked[rs.blocked[bi]] = true;
@@ -1143,7 +1267,27 @@ PLAY_ENGINE_JS = r"""
     return true;
   }
 
+  function planScoreWinner(game, board) {
+    var plan = game.plan;
+    if (!plan || !plan.scoring || !plan.scoring.length) return null;
+    var vals = { 0: 0, 1: 0 };
+    for (var i = 0; i < plan.scoring.length; i++) {
+      var e = plan.scoring[i];
+      var pl = Number(e.player || 0);
+      var env = { player: pl, mover: pl, opponent: 1 - pl, turn: pl, ply: 0 };
+      var val = evalRuleCode(game, e.code, env, { board: board, pieceType: null, state: null });
+      vals[pl] = Number(val) || 0;
+    }
+    var s0 = vals[0] || 0, s1 = vals[1] || 0;
+    if (Math.abs(s0 - s1) < 1e-9) return "draw";
+    var winner = s0 > s1 ? 0 : 1;
+    if (game.specs[0].misere) winner = 1 - winner;
+    return winner;
+  }
+
   function majorityWinner(game, board) {
+    var scored = planScoreWinner(game, board);
+    if (scored !== null) return scored;
     var c1 = 0, c2 = 0;
     for (var c = 0; c < game.N; c++) { if (board[c] === 1) c1++; else if (board[c] === 2) c2++; }
     if (c1 === c2) return "draw";
@@ -1398,6 +1542,8 @@ PLAY_ENGINE_JS = r"""
   }
 
   function goEndResult(game, board) {
+    var scored = planScoreWinner(game, board);
+    if (scored !== null) return scored;
     var wt = game.rs.win_type || "area";
     if (wt === "majority") {
       var c0 = 0, c1 = 0;
@@ -1822,7 +1968,7 @@ PLAY_APP_JS = r"""
 (function () {
   "use strict";
   var P = window.AutogamerPlay;
-  var RULESET = window.__RULESET_DATA__;
+  var RULESET = window.__RULE_PROGRAM__;
   var RULESET_HASH = document.getElementById("rulesetHash").textContent;
   var game = P.createGame(RULESET);
   var HUMAN = 0, BOT = 1;
@@ -2472,8 +2618,8 @@ __CSS__
           <h2>How to play</h2>
           <ul class="rules">__RULES_HTML__</ul>
           <details class="ruleset-block">
-            <summary>Ruleset details</summary>
-            <pre>__RULESET_JSON__</pre>
+            <summary>Rule program</summary>
+            <pre>__PROGRAM_JSON__</pre>
           </details>
         </div>
 
@@ -2529,7 +2675,7 @@ __CSS__
       Autogamer · ruleset <span class="hash" id="rulesetHash">__HASH__</span> · <code>__SUMMARY__</code>
     </footer>
   </main>
-  <script>window.__RULESET_DATA__ = __RULESET_JSON__;</script>
+  <script>window.__RULE_PROGRAM__ = __PROGRAM_JSON__;</script>
   <script>window.__RULE_PLAN__ = __RULE_PLAN_JSON__;</script>
   <script>
 __ENGINE_JS__

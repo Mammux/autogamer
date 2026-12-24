@@ -21,19 +21,17 @@ from autogamer.engine.game import (
 from autogamer.learn.features import batch_features
 from autogamer.learn.model import PolicyValueNet
 from autogamer.learn.train import TrainingConfig, TrainingResult, train
-from autogamer.rules import Ruleset, canonical_ruleset, ruleset_hash, ruleset_to_dict
-from autogamer.rules.complexity import rule_complexity
+from autogamer.rules import Ruleset, canonical_ruleset
+from autogamer.rules.complexity import program_complexity
 from autogamer.rules.program import (
     IR_SCHEMA,
     IR_SCHEMA_VERSION,
     canonical_program,
     program_from_ruleset,
     program_hash,
-    ruleset_from_program,
-    validate_program,
 )
-from autogamer.rules.schema import summary
-from autogamer.rules.validate import validate_ruleset
+from autogamer.rules.program_modules import program_summary
+from autogamer.rules.program_validate import validate_program_playable
 from .arena import GreedyAgent, NeuralAgent, RandomAgent, play_games
 from .diagnostics import analyze_utilization, tension_details, trajectory_metrics
 from .ratings import fit_elo, match_record
@@ -299,23 +297,19 @@ def _jsonable(obj: Any) -> Any:
 
 
 def _invalid_record(
-    rs: Ruleset,
+    program: dict[str, Any],
     cfg: EvalConfig,
     errors: list[str],
     stats: dict,
-    program: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    prog = program if program is not None else program_from_ruleset(rs)
+    prog = canonical_program(program)
     p_hash = program_hash(prog)
-    legacy_hash = ruleset_hash(rs)
     return _jsonable(
         {
             "ruleset_hash": p_hash,
             "program_hash": p_hash,
-            "legacy_ruleset_hash": legacy_hash,
             "program": prog,
-            "ruleset": ruleset_to_dict(rs),
-            "summary": summary(rs),
+            "summary": program_summary(prog),
             "valid": False,
             "errors": errors,
             "fidelity": cfg.fidelity,
@@ -330,55 +324,27 @@ def _invalid_record(
     )
 
 
-def evaluate_ruleset(
-    rs: Ruleset,
+def evaluate_program(
+    program: dict[str, Any],
     cfg: EvalConfig | None = None,
     save_games: bool = False,
     model_dir: str | None = None,
     progress: Callable[[str], None] | None = None,
     model_config_override: dict | None = None,
-    program: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate, train and score one ruleset (or canonical rule program).
-
-    Returns a JSON-serializable record.  If ``model_dir`` is given the final
-    checkpoint of each seed is saved there as ``<program_hash>_s<seed>.pt``.
-    Records carry the canonical ``program``/``program_hash`` as the primary
-    identity, plus a legacy ``ruleset``/``legacy_ruleset_hash`` projection.
-    """
+    """Validate, train and score one canonical rule program."""
     cfg = cfg or full_config()
-    rs_canon = canonical_ruleset(rs)
-    if program is None:
-        prog = program_from_ruleset(rs_canon)
-    else:
-        prog = canonical_program(program)
-        perrs = validate_program(prog)
-        if perrs:
-            return _invalid_record(rs_canon, cfg, perrs, {}, program=prog)
-        try:
-            rs_canon = canonical_ruleset(ruleset_from_program(prog))
-            if canonical_program(program_from_ruleset(rs_canon)) != prog:
-                return _invalid_record(
-                    rs_canon,
-                    cfg,
-                    ["rule program is not representable by the engine compatibility layer"],
-                    {},
-                    program=prog,
-                )
-        except Exception as exc:
-            return _invalid_record(
-                rs_canon, cfg, [f"invalid rule program: {exc}"], {}, program=prog
-            )
+    prog = canonical_program(program)
     p_hash = program_hash(prog)
-    legacy_hash = ruleset_hash(rs_canon)
-    ok, errors, stats = validate_ruleset(rs_canon, playouts=cfg.playouts, seed=cfg.seed_base)
+    ok, errors, stats = validate_program_playable(
+        prog, playouts=cfg.playouts, seed=cfg.seed_base
+    )
     if not ok:
-        return _invalid_record(rs_canon, cfg, errors, stats, program=prog)
-
-    compiled = compile_rules(rs_canon)
+        return _invalid_record(prog, cfg, errors, stats)
+    compiled = compile_rules(prog)
     r_hash = p_hash
     if progress:
-        progress(f"[{r_hash}] {summary(rs_canon)}")
+        progress(f"[{r_hash}] {program_summary(prog)}")
 
     piece_mode = bool(getattr(compiled, "piece_mode", False))
     go_mode = bool(getattr(compiled, "go_mode", False))
@@ -408,7 +374,7 @@ def evaluate_ruleset(
             payload = {
                 "model_config": res.model_config,
                 "state_dict": res.checkpoints[-1],
-                "ruleset": ruleset_to_dict(rs_canon),
+                "program": prog,
                 "seed": si,
             }
             torch.save(payload, os.path.join(model_dir, f"{r_hash}_s{si}.pt"))
@@ -675,13 +641,15 @@ def evaluate_ruleset(
     score = max(0.0, min(1.0, raw_score * utilization["multiplier"]))
 
     last_train_stats = trained[-1].stats[-1] if trained and trained[-1].stats else {}
+    board = prog["board"]
+    setup = prog["setup"]
+    p0_spec = prog["players"][0]
+    p1_spec = prog["players"][1]
     record = {
         "ruleset_hash": r_hash,
         "program_hash": r_hash,
-        "legacy_ruleset_hash": legacy_hash,
         "program": prog,
-        "ruleset": ruleset_to_dict(rs_canon),
-        "summary": summary(rs_canon),
+        "summary": program_summary(prog),
         "valid": True,
         "errors": [],
         "fidelity": cfg.fidelity,
@@ -746,33 +714,29 @@ def evaluate_ruleset(
             },
         },
         "descriptors": {
-            "board": f"{rs_canon.width}x{rs_canon.height}",
-            "win_type": rs_canon.win_type,
-            "k": rs_canon.k,
-            "mode": rs_canon.mode,
-            "placement": rs_canon.placement,
-            "movement": rs_canon.movement,
-            "capture": rs_canon.capture,
-            "pie_rule": rs_canon.pie_rule,
-            "misere": rs_canon.misere,
-            "asymmetric": bool(
-                rs_canon.p0_rules is not None
-                and rs_canon.p1_rules is not None
-                and rs_canon.p0_rules != rs_canon.p1_rules
-            ),
+            "board": f"{board['width']}x{board['height']}",
+            "win_type": p0_spec.get("win_type", "line"),
+            "k": p0_spec.get("k", 0),
+            "mode": setup["mode"],
+            "placement": p0_spec.get("placement"),
+            "movement": p0_spec.get("movement"),
+            "capture": p0_spec.get("capture"),
+            "pie_rule": bool(setup.get("pie_rule", False)),
+            "misere": bool(p0_spec.get("misere", False)),
+            "asymmetric": bool(p0_spec != p1_spec),
             "piece_mode": piece_mode,
-            "piece_types": [p.id for p in rs_canon.pieces] if piece_mode else [],
-            "initial_piece_count": len(rs_canon.initial_pieces) if piece_mode else 0,
+            "piece_types": [str(p.get("id", "")) for p in setup.get("pieces", [])] if piece_mode else [],
+            "initial_piece_count": len(setup.get("initial_pieces", [])) if piece_mode else 0,
             "go_mode": go_mode,
-            "komi": rs_canon.komi if go_mode else None,
-            "ko_rule": rs_canon.ko_rule if go_mode else None,
-            "allow_suicide": bool(rs_canon.allow_suicide) if go_mode else None,
-            "passes_to_end": rs_canon.passes_to_end if go_mode else None,
-            "repetition_limit": rs_canon.repetition_limit,
-            "max_turns": rs_canon.max_turns,
+            "komi": setup.get("komi", 0.0) if go_mode else None,
+            "ko_rule": setup.get("ko_rule", "simple") if go_mode else None,
+            "allow_suicide": bool(setup.get("allow_suicide", False)) if go_mode else None,
+            "passes_to_end": setup.get("passes_to_end", 2) if go_mode else None,
+            "repetition_limit": setup.get("repetition_limit"),
+            "max_turns": setup.get("max_turns"),
             "live_modules": [m for m in utilization["declared"] if m not in utilization["dead"]],
             "rule_usage": utilization,
-            "complexity": rule_complexity(rs_canon),
+            "complexity": program_complexity(prog),
             "rule_program": {
                 "schema": IR_SCHEMA,
                 "version": IR_SCHEMA_VERSION,
@@ -800,3 +764,25 @@ def evaluate_ruleset(
         "config": cfg.to_dict(),
     }
     return _jsonable(record)
+
+
+def evaluate_ruleset(
+    rs: Ruleset,
+    cfg: EvalConfig | None = None,
+    save_games: bool = False,
+    model_dir: str | None = None,
+    progress: Callable[[str], None] | None = None,
+    model_config_override: dict | None = None,
+    program: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Authoring compatibility wrapper: import a legacy Ruleset to a program."""
+    if program is None:
+        program = program_from_ruleset(canonical_ruleset(rs))
+    return evaluate_program(
+        program,
+        cfg,
+        save_games=save_games,
+        model_dir=model_dir,
+        progress=progress,
+        model_config_override=model_config_override,
+    )

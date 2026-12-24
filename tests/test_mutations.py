@@ -273,8 +273,9 @@ def test_search_uses_family_profiles_and_reaches_special_families(tmp_path):
     )
     run_search(d1, cfg1)
     store = RunStore(d1)
-    rec = store.record_for(ruleset_hash(BUILTINS["mini_go_7x7"]), "proxy")
+    rec = store.top(1, fidelity="proxy")[0]
     assert rec is not None and rec["config"]["rounds"] == 3
+    assert rec["program_hash"] == rec["ruleset_hash"]
     store.close()
 
     # a mutation search seeded from tic_tac_toe reaches Go and piece families
@@ -298,7 +299,7 @@ def test_search_uses_family_profiles_and_reaches_special_families(tmp_path):
     store = RunStore(d2)
     fams = set()
     for r in store.records(fidelity="proxy", valid_only=True):
-        mode = r["ruleset"].get("mode")
+        mode = r["program"]["setup"].get("mode")
         fams.add("go" if mode == "go" else "pieces" if mode == "pieces" else "classic")
     store.close()
     assert {"classic", "go", "pieces"}.issubset(fams)

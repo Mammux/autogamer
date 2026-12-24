@@ -80,14 +80,15 @@ def verify_run(
                 continue
             payload = {
                 "program": rec.get("program"),
-                "ruleset": rec["ruleset"],
+                "ruleset": rec.get("ruleset"),
                 "config": cfg.to_dict(),
                 "model_dir": models_dir,
             }
             fut = executor.submit(evaluate_worker, payload)
             inflight[fut] = {
                 "hash": h,
-                "ruleset": rec["ruleset"],
+                "ruleset": rec.get("ruleset"),
+                "program": rec.get("program"),
                 "summary": rec.get("summary", ""),
                 "full_score": float(rec.get("score", 0.0)),
             }
@@ -100,7 +101,9 @@ def verify_run(
                 try:
                     raw = fut.result()
                 except BaseException as exc:
-                    raw = error_record(meta["ruleset"], cfg.to_dict(), exc)
+                    raw = error_record(
+                        meta.get("ruleset"), cfg.to_dict(), exc, program=meta.get("program")
+                    )
                     raw["duration_s"] = 0.0
                 if cache is not None:
                     cache.put(fingerprint, h, raw)

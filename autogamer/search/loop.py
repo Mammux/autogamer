@@ -19,20 +19,10 @@ import numpy as np
 from autogamer.eval.evaluate import EvalConfig, go_config, piece_config
 from autogamer.eval.evaluate import full_config as make_full_config
 from autogamer.eval.evaluate import proxy_config as make_proxy_config
-from autogamer.rules import (
-    BUILTINS,
-    Ruleset,
-    canonical_ruleset,
-    random_ruleset,
-    ruleset_to_dict,
-)
-from autogamer.rules.complexity import rule_complexity
-from autogamer.rules.program import (
-    canonical_program,
-    program_from_ruleset,
-    program_hash,
-    ruleset_from_program,
-)
+from autogamer.rules import BUILTINS, Ruleset
+from autogamer.rules.complexity import program_complexity
+from autogamer.rules.program import canonical_program, program_from_ruleset, program_hash
+from autogamer.rules.program_ops import random_program
 from autogamer.rules.search_mutate import (
     canonicalize_program_for_search,
     program_family,
@@ -108,10 +98,58 @@ def record_key(rec: dict[str, Any]) -> str:
 
 
 def builtin_program(rs: Ruleset) -> dict[str, Any]:
-    return canonicalize_program_for_search(program_from_ruleset(canonical_ruleset(rs)))
+    return canonicalize_program_for_search(program_from_ruleset(rs))
+
+
+def _program_diff_view(program: dict[str, Any]) -> dict[str, Any]:
+    p = canonical_program(program)
+    board = p.get("board") or {}
+    setup = p.get("setup") or {}
+    players = p.get("players") or []
+    s0 = players[0] if players else {}
+    s1 = players[1] if len(players) > 1 else {}
+    view: dict[str, Any] = {
+        "width": board.get("width"),
+        "height": board.get("height"),
+        "blocked": list(board.get("blocked", [])),
+        "mode": setup.get("mode"),
+        "initial": setup.get("initial"),
+        "pie_rule": bool(setup.get("pie_rule", False)),
+        "win_type": s0.get("win_type"),
+        "k": s0.get("k"),
+        "directions": list(s0.get("directions", [])),
+        "misere": bool(s0.get("misere", False)),
+        "placement": s0.get("placement"),
+        "movement": s0.get("movement"),
+        "capture": s0.get("capture"),
+        "max_turns": setup.get("max_turns"),
+        "komi": setup.get("komi"),
+        "ko_rule": setup.get("ko_rule"),
+        "allow_suicide": bool(setup.get("allow_suicide", False)),
+        "passes_to_end": setup.get("passes_to_end"),
+        "royal_check": bool(setup.get("royal_check", False)),
+        "pieces": setup.get("pieces", []),
+        "initial_pieces": setup.get("initial_pieces", []),
+    }
+    if s0 != s1:
+        view["p0_rules"] = s0
+        view["p1_rules"] = s1
+    return view
+
+
+def _diff_programs(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
+    a = _program_diff_view(parent)
+    b = _program_diff_view(child)
+    out: dict[str, Any] = {}
+    for k in sorted(set(a) | set(b)):
+        if a.get(k) != b.get(k):
+            out[k] = [a.get(k), b.get(k)]
+    return out
 
 
 def _record_family(rec: dict[str, Any]) -> str:
+    if rec.get("program"):
+        return program_family(rec["program"])
     rsd = rec.get("ruleset") or {}
     if rsd.get("mode") == "go":
         return "go"
@@ -137,17 +175,6 @@ def parse_budget(text: str | float | int) -> float:
         mult = 3600.0
         s = s[:-1]
     return float(s) * mult
-
-
-def _diff_rulesets(parent: Ruleset, child: Ruleset) -> dict[str, Any]:
-    a = ruleset_to_dict(parent)
-    b = ruleset_to_dict(child)
-    out: dict[str, Any] = {}
-    for k in sorted(set(a) | set(b)):
-        if a.get(k) != b.get(k):
-            va, vb = a.get(k), b.get(k)
-            out[k] = [list(va) if isinstance(va, tuple) else va, list(vb) if isinstance(vb, tuple) else vb]
-    return out
 
 
 def run_search(
@@ -313,11 +340,8 @@ def run_search(
         family = program_family(prog)
         eval_cfg = family_config(family, fidelity)
         fp = config_fingerprint(eval_cfg)
-        rs = ruleset_from_program(prog)
-        rs_dict = ruleset_to_dict(rs)
         task = {
             "program": prog,
-            "ruleset": rs_dict,
             "hash": h,
             "fidelity": fidelity,
             "family": family,
@@ -335,7 +359,6 @@ def run_search(
         if fut is None:
             payload = {
                 "program": prog,
-                "ruleset": rs_dict,
                 "config": eval_cfg.to_dict(),
                 "model_dir": model_dir if fidelity in ("full", "verified") else None,
             }
@@ -355,7 +378,7 @@ def run_search(
                 raw, from_cache = out, False
         except BaseException as exc:
             raw = error_record(
-                task.get("ruleset"), task["config"].to_dict(), exc, program=task.get("program")
+                None, task["config"].to_dict(), exc, program=task.get("program")
             )
             raw["duration_s"] = 0.0
             from_cache = False
@@ -408,12 +431,9 @@ def run_search(
                     probs /= probs.sum()
                     parent_rec = exploit_entries[int(rng.choice(len(exploit_entries), p=probs))]
             if parent_rec is None:
-                cand_rs = random_ruleset(rng)
-                cand_prog = canonicalize_program_for_search(
-                    program_from_ruleset(canonical_ruleset(cand_rs))
-                )
+                cand_prog = canonicalize_program_for_search(random_program(rng))
                 if cfg.max_complexity_score is not None and cfg.max_complexity_score >= 0:
-                    if rule_complexity(ruleset_from_program(cand_prog))["score"] > cfg.max_complexity_score:
+                    if program_complexity(cand_prog)["score"] > cfg.max_complexity_score:
                         continue
                 ph: str | None = None
                 mut: dict[str, Any] = {"type": "random"}
@@ -429,13 +449,11 @@ def run_search(
                 if res is None:
                     continue
                 cand_prog, ops_used = res
-                parent_rs = ruleset_from_program(parent_prog)
-                cand_rs = ruleset_from_program(cand_prog)
                 ph = record_key(parent_rec)
                 mut = {
                     "type": "refine" if local else "mutate",
                     "ops": ops_used,
-                    "changed": _diff_rulesets(parent_rs, cand_rs),
+                    "changed": _diff_programs(parent_prog, cand_prog),
                 }
             h = program_hash(cand_prog)
             if h in known:

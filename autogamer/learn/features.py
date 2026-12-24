@@ -15,9 +15,11 @@ CONTEXT_DIM = 16
 
 def rule_context_features(compiled: CompiledRules) -> np.ndarray:
     """Static rule-description vector so the network can condition on the game."""
-    from autogamer.rules.complexity import rule_complexity
+    from autogamer.rules.complexity import program_complexity
 
-    rs = compiled.rs
+    program = compiled.program
+    setup = program.get("setup") or {}
+    pieces = setup.get("pieces") or []
     ctx = np.zeros(CONTEXT_DIM, dtype=np.float32)
     ctx[0] = 1.0 if compiled.piece_mode else 0.0
     ctx[1] = 1.0 if compiled.go_mode else 0.0
@@ -25,28 +27,22 @@ def rule_context_features(compiled: CompiledRules) -> np.ndarray:
     capture = any(spec.capture is not None for spec in compiled.specs)
     if compiled.piece_mode:
         capture = capture or any(
-            pat.capture in ("any", "capture")
-            for piece in rs.pieces
-            for pat in piece.moves
+            str(pat.get("capture", "any")) in ("any", "capture")
+            for piece in pieces
+            for pat in piece.get("moves", [])
         )
     ctx[3] = 1.0 if capture else 0.0
-    ctx[4] = 1.0 if getattr(compiled, "plan_pie_swap", rs.pie_rule) else 0.0
+    ctx[4] = 1.0 if getattr(compiled, "plan_pie_swap", False) else 0.0
     ctx[5] = 1.0 if getattr(compiled, "royal_check", False) else 0.0
-    ctx[6] = (
-        1.0
-        if (
-            rs.p0_rules is not None
-            and rs.p1_rules is not None
-            and rs.p0_rules != rs.p1_rules
-        )
-        else 0.0
-    )
+    ctx[6] = 1.0 if compiled.specs[0] != compiled.specs[1] else 0.0
+    win_type = compiled.specs[0].win_type
     for idx, wt in enumerate(_WIN_TYPE_FEATURES):
-        if rs.win_type == wt:
+        if win_type == wt:
             ctx[7 + idx] = 1.0
-    cx = rule_complexity(rs)
+    cx = program_complexity(program)
     ctx[14] = min(1.0, float(cx.get("score", 1)) / 10.0)
-    ctx[15] = float(len(rs.blocked)) / max(1, compiled.n)
+    blocked = (program.get("board") or {}).get("blocked") or []
+    ctx[15] = float(len(blocked)) / max(1, compiled.n)
     return ctx
 
 

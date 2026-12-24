@@ -200,9 +200,8 @@ def test_go_eval_report_and_replay(tmp_path):
     assert len(rec["sample_games"]) >= 1
     json.dumps(rec)
 
-    from autogamer.rules import ruleset_from_dict
-
-    c = compile_rules(ruleset_from_dict(rec["ruleset"]))
+    assert "ruleset" not in rec
+    c = compile_rules(rec["program"])
     st = initial_state(c)
     board = format_board(c, st)
     assert len(board.splitlines()) == 7 + 1
@@ -219,14 +218,14 @@ def test_go_eval_report_and_replay(tmp_path):
     assert "Go rules" in html_text
     assert "not supported" in html_text
 
-    play_path = generate_play_page(run_dir, ruleset_hash(rs))
+    play_path = generate_play_page(run_dir, rec["program_hash"])
     play_text = open(play_path, encoding="utf-8").read()
     assert "Moves and capture:" in play_text
     assert "Suicide is forbidden" in play_text
     assert "Simple ko" in play_text
     assert "2 consecutive passes end the game" in play_text
     assert "area scoring" in play_text
-    assert "window.__RULESET_DATA__ = " in play_text
+    assert "window.__RULE_PROGRAM__ = " in play_text
     assert '"mode": "go"' in play_text
 
 

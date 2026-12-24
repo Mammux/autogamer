@@ -3,8 +3,8 @@
 ``program_from_ruleset`` desugars the legacy :class:`Ruleset` record into a
 modular, expression-based rule program: board/setup, player abilities, action
 templates, event triggers with condition/effects, objective expressions,
-legality conditions and scoring expressions.  ``ruleset_from_program`` is the
-reverse compatibility path for the legacy subset.
+legality conditions and scoring expressions.  ``program_from_ruleset`` is a
+one-way import utility for legacy authoring records.
 
 The canonical program (including canonicalized expressions) is hashable and
 versioned.  Objective/legality expressions compile to the small bytecode VM in
@@ -31,20 +31,19 @@ from .expr import (
     validate_expr,
     var,
 )
+from .program_modules import ProgramPlayer, program_players, sync_program_modules
 from .schema import (
     DIRECTIONS,
     PlayerRules,
     Ruleset,
     effective_player_rules,
     normalize,
-    piece_def_from_dict,
     piece_def_to_dict,
-    player_rules_from_dict,
     player_rules_to_dict,
 )
 
 IR_SCHEMA = "autogamer.rule-ir"
-IR_SCHEMA_VERSION = 1
+IR_SCHEMA_VERSION = 2
 
 _EDGE_NAMES = ("top", "bottom", "left", "right")
 
@@ -234,8 +233,10 @@ class ProgramRuntime:
         key = (int(k), tuple(sorted(directions)))
         masks = self._mask_cache.get(key)
         if masks is None:
-            spec = PlayerRules(win_type="line", k=int(k), directions=key[1])
-            masks = geometry.line_window_masks(self.compiled.rs, spec)
+            blocked = (self.compiled.program.get("board") or {}).get("blocked", [])
+            masks = geometry.line_window_masks_wh(
+                self.compiled.w, self.compiled.h, blocked, int(k), key[1]
+            )
             self._mask_cache[key] = masks
         return masks
 
@@ -422,6 +423,7 @@ def _objective_expr_for(rs: Ruleset, player: int, spec: PlayerRules) -> dict[str
 
 
 def program_from_ruleset(rs: Ruleset) -> dict[str, Any]:
+    """One-way import/conversion from the legacy authoring schema to a program."""
     rs = normalize(rs)
     specs = (effective_player_rules(rs, 0), effective_player_rules(rs, 1))
     setup: dict[str, Any] = {
@@ -438,216 +440,7 @@ def program_from_ruleset(rs: Ruleset) -> dict[str, Any]:
         "passes_to_end": int(rs.passes_to_end),
         "royal_check": bool(rs.royal_check),
     }
-
-    triggers: list[dict[str, Any]] = []
-    actions: list[dict[str, Any]] = []
-    legality: list[dict[str, Any]] = []
-    objectives: list[dict[str, Any]] = []
-    scoring: list[dict[str, Any]] = []
-
-    if rs.mode == "go":
-        actions.append({"kind": "place", "target": "empty"})
-        actions.append({"kind": "pass"})
-        triggers.append(
-            {
-                "id": "go_capture",
-                "event": "after_place",
-                "when": const(True),
-                "effects": [{"effect": "remove_zero_liberty_opponent_groups"}],
-            }
-        )
-        triggers.append(
-            {
-                "id": "go_suicide",
-                "event": "after_place",
-                "when": const(True),
-                "effects": [
-                    {
-                        "effect": "remove_own_zero_liberty_group",
-                        "allowed": bool(rs.allow_suicide),
-                    }
-                ],
-            }
-        )
-        triggers.append(
-            {
-                "id": "go_ko",
-                "event": "before_place",
-                "when": const(True),
-                "effects": [{"effect": "forbid_repeated_position", "rule": rs.ko_rule}],
-            }
-        )
-        triggers.append(
-            {
-                "id": "go_pass",
-                "event": "on_action",
-                "when": const(True),
-                "effects": [
-                    {
-                        "effect": "increment_pass_counter",
-                        "passes_to_end": int(rs.passes_to_end),
-                    }
-                ],
-            }
-        )
-    elif rs.mode == "pieces":
-        actions.append({"kind": "move", "source": "own_piece", "target": "move_pattern"})
-        triggers.append(
-            {
-                "id": "piece_capture",
-                "event": "after_move",
-                "when": const(True),
-                "effects": [{"effect": "remove_destination_opponent_piece"}],
-            }
-        )
-        if any(p.royal for p in rs.pieces):
-            triggers.append(
-                {
-                    "id": "piece_royal_capture",
-                    "event": "after_move",
-                    "when": const(True),
-                    "effects": [{"effect": "royal_capture_wins"}],
-                }
-            )
-        if rs.royal_check:
-            triggers.append(
-                {
-                    "id": "royal_safety",
-                    "event": "before_action",
-                    "when": not_(call("royal_attacked", var("player"))),
-                    "effects": [{"effect": "forbid_action"}],
-                }
-            )
-            triggers.append(
-                {
-                    "id": "checkmate",
-                    "event": "after_action",
-                    "when": call(
-                        "and",
-                        call("royal_attacked", var("opponent")),
-                        not_(call("has_legal_move", var("opponent"))),
-                    ),
-                    "effects": [{"effect": "declare_mover_win"}],
-                }
-            )
-            legality.append(
-                {
-                    "id": "royal_safety",
-                    "applies_to": "mover",
-                    "when": not_(call("royal_attacked", var("player"))),
-                }
-            )
-    else:
-        if rs.mode in ("place", "both", "place_then_move"):
-            if any(s.placement is not None for s in specs):
-                actions.append(
-                    {
-                        "kind": "place",
-                        "placement": sorted({s.placement for s in specs if s.placement is not None}),
-                    }
-                )
-        if rs.mode in ("move", "both", "place_then_move"):
-            if any(s.movement is not None for s in specs):
-                actions.append(
-                    {
-                        "kind": "move",
-                        "movement": sorted({s.movement for s in specs if s.movement is not None}),
-                    }
-                )
-        if rs.pie_rule:
-            actions.append({"kind": "swap", "condition": "pie_rule"})
-            triggers.append(
-                {
-                    "id": "pie_swap",
-                    "event": "on_turn_start",
-                    "when": const(True),
-                    "effects": [{"effect": "swap_sides"}],
-                }
-            )
-        captures: dict[str, list[int]] = {}
-        for pl, spec in enumerate(specs):
-            if spec.capture:
-                captures.setdefault(spec.capture, []).append(pl)
-        for kind, players in sorted(captures.items()):
-            effect_name = {
-                "replacement": "replace_destination_piece",
-                "custodian": "remove_bracketed_run",
-                "flip": "flip_bracketed_run",
-            }.get(kind, f"capture_{kind}")
-            triggers.append(
-                {
-                    "id": f"capture_{kind}",
-                    "event": "after_action",
-                    "players": players,
-                    "when": const(True),
-                    "effects": [{"effect": effect_name}],
-                }
-            )
-        if rs.mode == "place_then_move":
-            triggers.append(
-                {
-                    "id": "phase_placement_then_movement",
-                    "event": "on_turn_start",
-                    "when": const(True),
-                    "effects": [{"effect": "unlock_movement_when_no_placement"}],
-                }
-            )
-
-    for pl, spec in enumerate(specs):
-        expr = _objective_expr_for(rs, pl, spec)
-        if spec.win_type == "expr":
-            if expr is not None:
-                objectives.append(
-                    {
-                        "id": f"constructor_{pl}",
-                        "player": pl,
-                        "when": expr,
-                        "outcome": "win",
-                    }
-                )
-        elif spec.win_type in ("line", "group", "connect"):
-            assert expr is not None
-            objectives.append(
-                {
-                    "id": f"pattern_{pl}",
-                    "player": pl,
-                    "when": expr,
-                    "outcome": "win",
-                }
-            )
-        elif spec.win_type == "royal":
-            objectives.append(
-                {
-                    "id": f"royal_capture_{pl}",
-                    "player": pl,
-                    "when": call("eq", call("royal_count", const(1 - pl)), const(0)),
-                    "outcome": "win",
-                }
-            )
-    if rs.mode == "pieces" and any(p.royal for p in rs.pieces):
-        for pl, spec in enumerate(specs):
-            if spec.win_type != "royal":
-                objectives.append(
-                    {
-                        "id": f"royal_capture_{pl}",
-                        "player": pl,
-                        "when": call("eq", call("royal_count", const(1 - pl)), const(0)),
-                        "outcome": "win",
-                    }
-                )
-
-    # Scoring expressions (majority or Go area scoring / fallback).
-    if rs.win_type == "majority" or rs.mode == "go":
-        for pl in (0, 1):
-            if rs.mode == "go":
-                value = call("area_score", const(pl))
-                if pl == 1 and rs.komi:
-                    value = {"op": "add", "args": [value, const(float(rs.komi))]}
-            else:
-                value = call("stone_count", const(pl))
-            scoring.append({"id": f"score_{pl}", "player": pl, "value": value})
-
-    program = {
+    base = {
         "schema": IR_SCHEMA,
         "version": IR_SCHEMA_VERSION,
         "board": {
@@ -657,18 +450,19 @@ def program_from_ruleset(rs: Ruleset) -> dict[str, Any]:
         },
         "setup": setup,
         "players": [_spec_dict(s) for s in specs],
-        "actions": actions,
-        "triggers": triggers,
-        "objectives": objectives,
-        "legality": legality,
-        "scoring": scoring,
     }
-    return canonical_program(program)
+    return canonical_program(sync_program_modules(base))
 
 
 def _norm_expr_field(node: dict[str, Any], key: str) -> None:
     if node.get(key) is not None:
         node[key] = canonical_expr(node[key])
+
+
+def _default_termination_for(p: dict[str, Any]) -> dict[str, Any]:
+    from .program_modules import _default_termination
+
+    return _default_termination(p.get("setup") or {}, p.get("players") or [])
 
 
 def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
@@ -721,6 +515,10 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
     for s in scoring:
         _norm_expr_field(s, "value")
     p["scoring"] = sorted(scoring, key=lambda s: str(s.get("id", "")))
+    termination = p.get("termination")
+    if not isinstance(termination, dict) or not termination:
+        termination = _default_termination_for(p)
+    p["termination"] = {str(k): str(v) for k, v in sorted(termination.items())}
     return p
 
 
@@ -779,6 +577,7 @@ def compile_program(program: dict[str, Any]) -> dict[str, Any]:
     if errors:
         raise ValueError("invalid rule program: " + "; ".join(errors))
     p = canonical_program(program)
+    mechanics = mechanics_plan_from_program(p)
     plan: dict[str, Any] = {
         "schema": IR_SCHEMA,
         "version": IR_SCHEMA_VERSION,
@@ -788,6 +587,8 @@ def compile_program(program: dict[str, Any]) -> dict[str, Any]:
         "triggers": [],
         "scoring": [],
         "actions": p["actions"],
+        "mechanics": mechanics,
+        "termination": p.get("termination") or {},
     }
     for o in p["objectives"]:
         plan["objectives"].append(
@@ -930,56 +731,6 @@ def _fast_from_expr(expr: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def ruleset_from_program(program: dict[str, Any]) -> Ruleset:
-    """Compatibility layer: reconstruct a legacy Ruleset from a program."""
-    errors = validate_program(program)
-    if errors:
-        raise ValueError("invalid rule program: " + "; ".join(errors))
-    p = canonical_program(program)
-    board = p["board"]
-    setup = p["setup"]
-    specs = [player_rules_from_dict(s) for s in p.get("players", [])]
-    if len(specs) != 2:
-        raise ValueError("program must have two player specs")
-    width, height = int(board["width"]), int(board["height"])
-    base_kwargs: dict[str, Any] = {
-        "width": width,
-        "height": height,
-        "blocked": tuple(int(c) for c in board.get("blocked", [])),
-        "mode": str(setup["mode"]),
-        "pie_rule": bool(setup.get("pie_rule", False)),
-        "initial": str(setup.get("initial", "none")),
-        "max_turns": int(setup["max_turns"]),
-        "repetition_limit": setup.get("repetition_limit"),
-        "pieces": tuple(piece_def_from_dict(x) for x in setup.get("pieces", [])),
-        "initial_pieces": tuple(
-            (int(i[0]), int(i[1]), str(i[2])) for i in setup.get("initial_pieces", [])
-        ),
-        "komi": float(setup.get("komi", 0.0)),
-        "ko_rule": str(setup.get("ko_rule", "simple")),
-        "allow_suicide": bool(setup.get("allow_suicide", False)),
-        "passes_to_end": int(setup.get("passes_to_end", 2)),
-        "royal_check": bool(setup.get("royal_check", False)),
-        "expr": specs[0].expr if specs[0].win_type == "expr" else None,
-    }
-    s0, s1 = specs
-    symmetric = s0 == s1
-    rs = Ruleset(
-        **base_kwargs,
-        win_type=s0.win_type,
-        k=s0.k,
-        directions=s0.directions,
-        group_diagonal=s0.group_diagonal,
-        misere=s0.misere,
-        placement=s0.placement,
-        movement=s0.movement,
-        capture=s0.capture,
-        p0_rules=None if symmetric else s0,
-        p1_rules=None if symmetric else s1,
-    )
-    return normalize(rs)
-
-
 __all__ = [
     "IR_SCHEMA",
     "IR_SCHEMA_VERSION",
@@ -995,6 +746,5 @@ __all__ = [
     "program_from_ruleset",
     "program_hash",
     "program_json",
-    "ruleset_from_program",
     "validate_program",
 ]

@@ -94,7 +94,8 @@ def test_evaluate_record_structure_and_artifacts(tmp_path):
         BUILTINS["tic_tac_toe"], cfg, save_games=True, model_dir=str(tmp_path)
     )
     assert rec["valid"] is True
-    assert rec["ruleset_hash"] and rec["ruleset"]["width"] == 3
+    assert rec["ruleset_hash"] and rec["program"]["board"]["width"] == 3
+    assert "ruleset" not in rec
     assert 0.0 <= rec["score"] <= 1.0
     assert set(rec["criteria"]) == {
         "depth",
@@ -127,8 +128,8 @@ def test_evaluate_asymmetric_ruleset():
     rec = evaluate_ruleset(BUILTINS["directional_lines_5x5"], cfg)
     assert rec["valid"] is True
     assert rec["descriptors"]["asymmetric"] is True
-    assert rec["ruleset"]["p0_rules"]["directions"] == ["h"]
-    assert rec["ruleset"]["p1_rules"]["directions"] == ["v"]
+    assert rec["program"]["players"][0]["directions"] == ["h"]
+    assert rec["program"]["players"][1]["directions"] == ["v"]
     json.dumps(rec)
 
 

@@ -1,0 +1,66 @@
+"""Golden state-transition digests for canonical rule programs.
+
+These lock the program-native engine's behaviour across all builtin families
+(placement, capture, asymmetry, Go, pieces, check/connection/expression goals)
+against deterministic random playouts.
+"""
+
+import hashlib
+import json
+
+import numpy as np
+
+from autogamer.engine import compile_rules, initial_state, legal_actions, step
+from autogamer.engine.game import ONGOING
+from autogamer.rules import BUILTINS
+from autogamer.rules.program import program_from_ruleset
+from autogamer.rules.program_canonical import canonicalize_program
+
+EXPECTED = {
+    "checker_war_4x4": "0d4f3870d0691a41",
+    "connect_5x5": "0b3a811d17d5f3da",
+    "custodian_4x4": "0d0c51ddc929f24e",
+    "directional_lines_5x5": "1c62badcd78ca28d",
+    "five_in_row_6x6": "aedcfcf29fcef531",
+    "flip_4x4": "c8206876962b1301",
+    "four_in_row_5x5": "245fa763dc1b9fbf",
+    "mini_go_7x7": "b26be8bfa3370e1e",
+    "misere_tic_tac_toe": "0b4a9aa53d98e52f",
+    "place_or_move_4x4": "8aa9394de127ae6c",
+    "race_5x5": "574b5ed3106a4542",
+    "simple_chess": "9f566d4d42c0dc11",
+    "three_in_row_4x4": "f3f249f5d902dfdf",
+    "tic_tac_toe": "14e9fb0532ac4696",
+    "unequal_lines_5x5": "245fa763dc1b9fbf",
+}
+
+
+def _digest(program):
+    compiled = compile_rules(program)
+    rng = np.random.default_rng(0)
+    trace = []
+    for _ in range(3):
+        st = initial_state(compiled)
+        steps = 0
+        cap = min(compiled.max_turns + 2, 120)
+        while st.result == ONGOING and steps < cap:
+            legal = legal_actions(compiled, st)
+            if not legal:
+                break
+            action = int(legal[int(rng.integers(len(legal)))])
+            steps += 1
+            st = step(compiled, st, action)
+            trace.append(
+                [st.p0, st.p1, st.turn, st.ply, st.result, st.passes, len(legal)]
+            )
+        trace.append([st.result, steps])
+    blob = json.dumps(trace, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def test_builtin_program_golden_traces():
+    actual = {}
+    for name, rs in BUILTINS.items():
+        prog = canonicalize_program(program_from_ruleset(rs))
+        actual[name] = _digest(prog)
+    assert actual == EXPECTED
