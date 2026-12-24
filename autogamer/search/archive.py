@@ -1,17 +1,22 @@
 """Quality-diversity archive of full evaluations.
 
 Bins combine structural family descriptors with coarse behavioural descriptors
-(strong-play game length and draw rate), so the search keeps incumbents from
-several styles of game instead of only the highest-scoring family.
+(strong-play game length and draw rate), plus a finer behavioural signature
+(utilization pattern, tension bucket and state diversity) so the search keeps
+incumbents from several styles of game instead of only the highest-scoring
+family.  The archive also tracks the Pareto front over the six evaluation
+criteria so parent selection can draw from different trade-off fronts.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+CRITERIA_ORDER = ("depth", "skill", "balance", "decisiveness", "tension", "diversity")
+
 
 def descriptor(record: dict[str, Any]) -> str:
-    """Coarse descriptor used as a quality-diversity bin."""
+    """Coarse structural/behavioural descriptor used as a quality-diversity bin."""
     rs = record.get("ruleset", record)
     w, h = int(rs.get("width", 3)), int(rs.get("height", 3))
     size = "small" if w * h <= 16 else ("medium" if w * h <= 25 else "large")
@@ -53,30 +58,100 @@ def descriptor(record: dict[str, Any]) -> str:
     )
 
 
+def behavior_key(record: dict[str, Any]) -> str:
+    """Finer observed-play bin: live/dead rules, tension and state variety."""
+    d = record.get("descriptors") or {}
+    criteria = record.get("criteria") or {}
+    usage = d.get("rule_usage") or {}
+    dead = tuple(sorted(usage.get("dead") or ()))
+    dead_bucket = "live" if not dead else "dead:" + ",".join(dead)
+    ten = (criteria.get("tension") or {}).get("score")
+    try:
+        ten = float(ten)
+    except (TypeError, ValueError):
+        ten_bucket = "ten=?"
+    else:
+        ten_bucket = "lowten" if ten < 0.35 else ("midten" if ten < 0.6 else "highten")
+    div = (criteria.get("diversity") or {}).get("unique_state_ratio")
+    try:
+        div = float(div)
+    except (TypeError, ValueError):
+        div_bucket = "var=?"
+    else:
+        div_bucket = "rep" if div < 0.6 else ("mixed" if div < 0.9 else "rich")
+    return f"{dead_bucket}|{ten_bucket}|{div_bucket}"
+
+
+def archive_key(record: dict[str, Any]) -> str:
+    """Full bin key (coarse descriptor plus finer behavioural signature)."""
+    return f"{descriptor(record)}#{behavior_key(record)}"
+
+
+def criteria_vector(record: dict[str, Any]) -> tuple[float, ...]:
+    c = record.get("criteria") or {}
+    vec: list[float] = []
+    for name in CRITERIA_ORDER:
+        entry = c.get(name) or {}
+        val = entry.get("score")
+        if val is None and name == "skill":
+            val = entry.get("band_score")
+        try:
+            vec.append(float(val))
+        except (TypeError, ValueError):
+            vec.append(0.0)
+    return tuple(vec)
+
+
+def pareto_front(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return non-dominated records over the criteria vector."""
+    valid = [r for r in records if r.get("valid")]
+    vectors = [(r, criteria_vector(r)) for r in valid]
+    front: list[dict[str, Any]] = []
+    for i, (ri, vi) in enumerate(vectors):
+        dominated = False
+        for j, (_rj, vj) in enumerate(vectors):
+            if i == j:
+                continue
+            if all(b >= a for a, b in zip(vi, vj)) and any(b > a for a, b in zip(vi, vj)):
+                dominated = True
+                break
+        if not dominated:
+            front.append(ri)
+    front.sort(key=lambda r: r.get("score", 0.0), reverse=True)
+    return front
+
+
 class Archive:
-    """Best full evaluation per descriptor bin plus a global top list."""
+    """Best full evaluation per behavioural bin plus Pareto front and top list."""
 
     def __init__(self, top_n: int = 20):
         self.top_n = top_n
         self.bins: dict[str, dict[str, Any]] = {}
         self.top: list[dict[str, Any]] = []
+        self.front: list[dict[str, Any]] = []
 
     def add(self, record: dict[str, Any]) -> bool:
         """Add a full record; returns True if it became a bin incumbent."""
         if not record.get("valid"):
             return False
-        key = descriptor(record)
+        key = archive_key(record)
         cur = self.bins.get(key)
         if cur is not None and cur.get("score", 0.0) >= record.get("score", 0.0):
             return False
         self.bins[key] = record
         by_hash = {r["ruleset_hash"]: r for r in self.bins.values()}
-        self.top = sorted(by_hash.values(), key=lambda r: r.get("score", 0.0), reverse=True)[: self.top_n]
+        entries = list(by_hash.values())
+        self.top = sorted(entries, key=lambda r: r.get("score", 0.0), reverse=True)[: self.top_n]
+        self.front = pareto_front(entries)
         return True
 
     def entries(self) -> list[dict[str, Any]]:
         """All bin incumbents (not just the global top list)."""
         return sorted(self.bins.values(), key=lambda r: r.get("score", 0.0), reverse=True)
+
+    def front_entries(self) -> list[dict[str, Any]]:
+        """Pareto-front incumbents across the six criteria."""
+        return list(self.front)
 
     def __len__(self) -> int:
         return len(self.bins)

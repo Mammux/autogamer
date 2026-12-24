@@ -28,7 +28,14 @@ from .schema import (
 )
 from .canonical import canonical_ruleset, canonical_key, ruleset_hash
 from .builtin import BUILTINS, get_builtin
-from .mutate import mutate, propose_mutation, random_ruleset
+from .mutate import (
+    OPERATOR_NAMES,
+    mutate,
+    mutate_with_names,
+    propose_mutation,
+    propose_mutation_named,
+    random_ruleset,
+)
 from .validate import structural_errors
 
 __all__ = [
@@ -42,6 +49,7 @@ __all__ = [
     "MIN_SIZE",
     "MODES",
     "MOVEMENTS",
+    "OPERATOR_NAMES",
     "PLACEMENTS",
     "WIN_TYPES",
     "MovePattern",
@@ -57,8 +65,10 @@ __all__ = [
     "get_builtin",
     "is_asymmetric",
     "mutate",
+    "mutate_with_names",
     "normalize",
     "propose_mutation",
+    "propose_mutation_named",
     "random_ruleset",
     "ruleset_from_dict",
     "ruleset_hash",

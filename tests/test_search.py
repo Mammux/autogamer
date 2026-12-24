@@ -5,7 +5,7 @@ import torch
 from autogamer.cli import main
 from autogamer.eval.evaluate import EvalConfig
 from autogamer.search import Archive, RunStore, SearchConfig, parse_budget, run_search
-from autogamer.search.archive import descriptor
+from autogamer.search.archive import Archive, archive_key, descriptor, pareto_front
 
 
 def _tiny(fidelity):
@@ -99,6 +99,39 @@ def test_descriptor_behavior_buckets_and_archive_keeps_all_bins():
     assert len(arch.top) == 2
 
 
+def test_pareto_front_and_behavioral_archive_key():
+    crit = lambda d, s, b, de, t, di: {
+        "depth": {"score": d},
+        "skill": {"score": s},
+        "balance": {"score": b},
+        "decisiveness": {"score": de},
+        "tension": {"score": t},
+        "diversity": {"score": di},
+    }
+    base = {"valid": True, "ruleset": {"width": 4, "height": 4, "win_type": "line", "k": 3, "mode": "place"}}
+    a = dict(base, ruleset_hash="a", score=0.6, criteria=crit(0.9, 0.3, 0.5, 0.5, 0.5, 0.5), descriptors={})
+    b = dict(
+        base,
+        ruleset_hash="b",
+        score=0.55,
+        criteria=crit(0.2, 0.8, 0.5, 0.5, 0.5, 0.5),
+        descriptors={},
+        ruleset={**base["ruleset"], "capture": "flip"},
+    )
+    c = dict(base, ruleset_hash="c", score=0.4, criteria=crit(0.1, 0.2, 0.2, 0.2, 0.2, 0.2), descriptors={})
+    front = pareto_front([a, b, c])
+    assert {r["ruleset_hash"] for r in front} == {"a", "b"}
+    arch = Archive(top_n=1)
+    assert arch.add(c)
+    assert arch.add(a)
+    assert arch.add(b)
+    assert {r["ruleset_hash"] for r in arch.front_entries()} == {"a", "b"}
+
+    live = dict(a, descriptors={"rule_usage": {"dead": []}})
+    dead = dict(a, ruleset_hash="d", descriptors={"rule_usage": {"dead": ["movement"]}})
+    assert archive_key(live) != archive_key(dead)
+
+
 def test_search_with_full_exploration(tmp_path):
     run_dir = str(tmp_path / "explore")
     res = run_search(run_dir, _tiny_search(max_candidates=2, exploration_prob=1.0))
@@ -142,6 +175,40 @@ def test_search_creates_archive_lineage_and_resumes(tmp_path):
     assert store2.count("proxy") == before_proxy + 1
     assert store2.count("full") >= before_full
     store2.close()
+
+
+def test_search_local_refinement_and_operator_weights(tmp_path):
+    run_dir = str(tmp_path / "refine")
+    res = run_search(
+        run_dir,
+        _tiny_search(max_candidates=3, refine_prob=1.0, exploration_prob=0.0),
+    )
+    assert res["pareto_front"] >= 1
+    store = RunStore(run_dir)
+    lineages = [store.lineage(r["ruleset_hash"]) for r in store.records(fidelity="full")]
+    lineages = [lin for lin in lineages if lin]
+    assert any(
+        lin["mutation"].get("type") == "refine" and lin["mutation"].get("ops")
+        for lin in lineages
+    )
+    assert any(
+        lin["parent_hash"] for lin in lineages if lin["mutation"].get("type") == "refine"
+    )
+    store.close()
+    assert isinstance(res["operator_weights"], dict)
+
+
+def test_propose_mutation_named_reports_operators():
+    import numpy as np
+
+    from autogamer.rules import BUILTINS, propose_mutation_named
+
+    rng = np.random.default_rng(4)
+    out = propose_mutation_named(BUILTINS["three_in_row_4x4"], rng)
+    assert out is not None
+    cand, ops = out
+    assert ops and all(isinstance(o, str) for o in ops)
+    assert cand is not None
 
 
 def test_cli_show_and_replay(tmp_path, capsys):

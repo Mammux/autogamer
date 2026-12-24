@@ -23,13 +23,13 @@ from autogamer.rules import (
     BUILTINS,
     Ruleset,
     canonical_ruleset,
-    propose_mutation,
+    propose_mutation_named,
     random_ruleset,
     ruleset_from_dict,
     ruleset_hash,
     ruleset_to_dict,
 )
-from .archive import Archive, descriptor
+from .archive import Archive, archive_key
 from .cache import EvalCache, config_fingerprint
 from .store import RunStore
 from .worker import error_record, evaluate_worker
@@ -66,6 +66,13 @@ class SearchConfig:
     initial_full_estimate: float = 14.0
     parent_temperature: float = 0.12
     exploration_prob: float = 0.3
+    # Pareto-front parent sampling and focused single-op local refinement
+    pareto_fraction: float = 0.2
+    refine_prob: float = 0.15
+    # adaptive operator weights updated from full-evaluation outcomes
+    adapt_operators: bool = True
+    operator_reward: float = 0.25
+    operator_decay: float = 0.08
     workers: int = 1
     cache_path: str | None = None
     # optional calibrated profiles for special families reached by mutation;
@@ -147,7 +154,7 @@ def run_search(
         if rh in counted_valid:
             continue
         counted_valid.add(rh)
-        key = descriptor(rec)
+        key = archive_key(rec)
         bin_counts[key] = bin_counts.get(key, 0) + 1
     full_durations: list[float] = []
     full_durations_by_family: dict[str, list[float]] = {}
@@ -167,6 +174,11 @@ def run_search(
     executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else SyncExecutor()
     inflight: dict[Future, dict[str, Any]] = {}
     pending: list[dict[str, Any]] = []
+    proposal_meta: dict[str, dict[str, Any]] = {}
+    loaded_weights = store.get_meta("operator_weights", {}) or {}
+    operator_weights: dict[str, float] = {
+        str(k): float(v) for k, v in loaded_weights.items()
+    }
 
     def remaining() -> float:
         return deadline - time.time()
@@ -223,9 +235,29 @@ def run_search(
                 full_durations_by_family.setdefault(fam, []).append(dur)
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
+        # Adaptive operator weights: reward operators behind successful full
+        # evaluations, decay those behind failures/very weak candidates.
+        if cfg.adapt_operators:
+            mut = task.get("mutation") or {}
+            ops = mut.get("ops") or []
+            if ops:
+                score_v = float(rec.get("score", 0.0))
+                if fidelity == "full":
+                    if rec.get("valid") and score_v >= cfg.promote_threshold:
+                        for op in ops:
+                            w = operator_weights.get(str(op), 1.0)
+                            operator_weights[str(op)] = min(5.0, w * (1.0 + cfg.operator_reward))
+                    elif not rec.get("valid") or score_v < cfg.promote_threshold - 0.15:
+                        for op in ops:
+                            w = operator_weights.get(str(op), 1.0)
+                            operator_weights[str(op)] = max(0.1, w * (1.0 - cfg.operator_decay))
+                elif fidelity == "proxy" and rec.get("valid") and score_v < 0.15:
+                    for op in ops:
+                        w = operator_weights.get(str(op), 1.0)
+                        operator_weights[str(op)] = max(0.1, w * 0.995)
         if rec.get("valid") and h not in counted_valid:
             counted_valid.add(h)
-            bkey = descriptor(rec)
+            bkey = archive_key(rec)
             bin_counts[bkey] = bin_counts.get(bkey, 0) + 1
         if fidelity == "proxy":
             counters["proxy"] += 1
@@ -279,6 +311,8 @@ def run_search(
                 "model_dir": model_dir if fidelity in ("full", "verified") else None,
             }
             fut = executor.submit(evaluate_worker, payload)
+        if fidelity == "proxy" and (parent_hash is not None or mutation is not None):
+            proposal_meta[h] = {"parent_hash": parent_hash, "mutation": mutation}
         inflight[fut] = task
         return fut, task
 
@@ -302,19 +336,35 @@ def run_search(
             entries = archive_entries if archive_entries else list(proxy_by_hash.values())
             do_restart = (not entries) or rng.random() < cfg.restart_prob
             parent_rec: dict[str, Any] | None = None
+            local = False
             if not do_restart:
-                if rng.random() < cfg.exploration_prob:
+                local = rng.random() < cfg.refine_prob
+                if local:
+                    # Local refinement: pick from the Pareto front (or archive top)
+                    # and apply a single focused operator.
+                    front = archive.front_entries() if archive_entries else []
+                    pool = front or entries
+                    pool = sorted(
+                        pool, key=lambda r: r.get("score", 0.0), reverse=True
+                    )[: max(1, min(8, len(pool)))]
+                    parent_rec = pool[int(rng.integers(len(pool)))]
+                elif rng.random() < cfg.exploration_prob:
                     # novelty-weighted pick across all archive bins (or the proxy pool
                     # before full incumbents exist): rarer behavioral bins are favoured.
                     weights = np.array(
                         [
-                            1.0 / math.sqrt(1.0 + bin_counts.get(descriptor(e), 0))
+                            1.0 / math.sqrt(1.0 + bin_counts.get(archive_key(e), 0))
                             for e in entries
                         ],
                         dtype=float,
                     )
                     probs = weights / weights.sum()
                     parent_rec = entries[int(rng.choice(len(entries), p=probs))]
+                elif archive_entries and rng.random() < cfg.pareto_fraction:
+                    # Pareto parent selection: draw from the non-dominated front
+                    # so different criteria trade-offs keep contributing.
+                    front = archive.front_entries() or archive_entries
+                    parent_rec = front[int(rng.integers(len(front)))]
                 else:
                     exploit_entries = entries
                     if not archive_entries:
@@ -332,11 +382,21 @@ def run_search(
                 mut: dict[str, Any] = {"type": "random"}
             else:
                 parent_rs = ruleset_from_dict(parent_rec["ruleset"])
-                cand = propose_mutation(parent_rs, rng)
-                if cand is None:
+                res = propose_mutation_named(
+                    parent_rs,
+                    rng,
+                    operator_weights=operator_weights if cfg.adapt_operators else None,
+                    n_ops=1 if local else None,
+                )
+                if res is None:
                     continue
+                cand, ops_used = res
                 ph = parent_rec["ruleset_hash"]
-                mut = {"type": "mutate", "changed": _diff_rulesets(parent_rs, cand)}
+                mut = {
+                    "type": "refine" if local else "mutate",
+                    "ops": ops_used,
+                    "changed": _diff_rulesets(parent_rs, cand),
+                }
             cand = canonical_ruleset(cand)
             h = ruleset_hash(cand)
             if h in known:
@@ -416,7 +476,14 @@ def run_search(
                         pending.clear()
                         h = best["ruleset_hash"]
                         if not store.has(h, "full"):
-                            submit(best_rs, "full", precomputed_hash=h)
+                            meta = proposal_meta.get(h, {})
+                            submit(
+                                best_rs,
+                                "full",
+                                parent_hash=meta.get("parent_hash"),
+                                mutation=meta.get("mutation"),
+                                precomputed_hash=h,
+                            )
 
             # fill free worker slots with fresh proxy candidates
             while (
@@ -453,6 +520,8 @@ def run_search(
                 cache.close()
 
     store.set_meta("last_finished_at", time.time())
+    if cfg.adapt_operators:
+        store.set_meta("operator_weights", operator_weights)
     full_records = store.records(fidelity="full", valid_only=True)
     best_rec: dict[str, Any] | None = None
     if full_records:
@@ -464,6 +533,12 @@ def run_search(
         "total_proxy": store.count("proxy"),
         "total_full": store.count("full"),
         "archive_bins": len(archive),
+        "pareto_front": len(archive.front_entries()),
+        "operator_weights": (
+            {k: round(v, 3) for k, v in sorted(operator_weights.items())}
+            if cfg.adapt_operators
+            else {}
+        ),
         "best": (
             {
                 "hash": best_rec["ruleset_hash"],

@@ -854,40 +854,47 @@ def _op_piece_layout(rs: Ruleset, rng: np.random.Generator) -> Ruleset:
 # ---------------------------------------------------------------------------
 
 _COMMON_OPERATORS = (
-    (_op_convert_family, 1.8),
-    (_op_resize, 1.0),
-    (_op_blocked, 0.6),
-    (_op_max_turns, 0.5),
+    ("convert_family", _op_convert_family, 1.8),
+    ("resize", _op_resize, 1.0),
+    ("blocked", _op_blocked, 0.6),
+    ("max_turns", _op_max_turns, 0.5),
 )
 
 _CLASSIC_OPERATORS = (
-    (_op_classic_mode, 0.8),
-    (_op_k, 1.4),
-    (_op_classic_directions, 1.3),
-    (_op_classic_win_type, 0.8),
-    (_op_misere, 0.5),
-    (_op_placement, 0.9),
-    (_op_movement, 0.8),
-    (_op_capture, 0.9),
-    (_op_initial, 0.5),
-    (_op_pie, 0.3),
-    (_op_group_diagonal, 0.4),
-    (_op_asymmetric, 1.4),
+    ("classic_mode", _op_classic_mode, 0.8),
+    ("k", _op_k, 1.4),
+    ("classic_directions", _op_classic_directions, 1.3),
+    ("classic_win_type", _op_classic_win_type, 0.8),
+    ("misere", _op_misere, 0.5),
+    ("placement", _op_placement, 0.9),
+    ("movement", _op_movement, 0.8),
+    ("capture", _op_capture, 0.9),
+    ("initial", _op_initial, 0.5),
+    ("pie", _op_pie, 0.3),
+    ("group_diagonal", _op_group_diagonal, 0.4),
+    ("asymmetric", _op_asymmetric, 1.4),
 )
 
 _GO_OPERATORS = (
-    (_op_go_objective, 1.2),
-    (_op_go_komi, 1.0),
-    (_op_go_ko, 0.9),
-    (_op_go_suicide, 0.5),
-    (_op_go_passes, 0.7),
+    ("go_objective", _op_go_objective, 1.2),
+    ("go_komi", _op_go_komi, 1.0),
+    ("go_ko", _op_go_ko, 0.9),
+    ("go_suicide", _op_go_suicide, 0.5),
+    ("go_passes", _op_go_passes, 0.7),
 )
 
 _PIECE_OPERATORS = (
-    (_op_piece_objective, 1.0),
-    (_op_piece_moves, 2.0),
-    (_op_piece_set, 1.2),
-    (_op_piece_layout, 1.8),
+    ("piece_objective", _op_piece_objective, 1.0),
+    ("piece_moves", _op_piece_moves, 2.0),
+    ("piece_set", _op_piece_set, 1.2),
+    ("piece_layout", _op_piece_layout, 1.8),
+)
+
+OPERATOR_NAMES = tuple(
+    name
+    for name, _fn, _w in (
+        _COMMON_OPERATORS + _CLASSIC_OPERATORS + _GO_OPERATORS + _PIECE_OPERATORS
+    )
 )
 
 
@@ -900,22 +907,46 @@ def _ops_for(rs: Ruleset):
         ops += list(_PIECE_OPERATORS)
     else:
         ops += list(_CLASSIC_OPERATORS)
-    weights = np.array([w for _, w in ops], dtype=float)
+    weights = np.array([w for _, _, w in ops], dtype=float)
     weights /= weights.sum()
-    return [op for op, _ in ops], weights
+    return [(name, fn) for name, fn, _w in ops], weights
 
 
-def mutate(rs: Ruleset, rng: np.random.Generator, n_ops: int | None = None) -> Ruleset:
-    """Apply one to three random operators; caller validates the result."""
+def mutate_with_names(
+    rs: Ruleset,
+    rng: np.random.Generator,
+    n_ops: int | None = None,
+    operator_weights: dict[str, float] | None = None,
+) -> tuple[Ruleset, list[str]]:
+    """Apply one to three operators, returning the ruleset and applied op names."""
     rs = normalize(rs)
     if n_ops is None:
         r = rng.random()
         n_ops = 1 if r < 0.6 else (2 if r < 0.9 else 3)
+    used: list[str] = []
     for _ in range(n_ops):
         ops, weights = _ops_for(rs)
+        weights = np.array(weights, dtype=float)
+        if operator_weights:
+            for i, (name, _fn) in enumerate(ops):
+                weights[i] *= max(0.05, min(10.0, float(operator_weights.get(name, 1.0))))
+            weights /= weights.sum()
         idx = int(rng.choice(len(ops), p=weights))
-        rs = normalize(ops[idx](rs, rng))
-    return _clamp_max_turns(rs)
+        name, fn = ops[idx]
+        rs = normalize(fn(rs, rng))
+        used.append(name)
+    return _clamp_max_turns(rs), used
+
+
+def mutate(
+    rs: Ruleset,
+    rng: np.random.Generator,
+    n_ops: int | None = None,
+    operator_weights: dict[str, float] | None = None,
+) -> Ruleset:
+    """Apply one to three random operators; caller validates the result."""
+    out, _used = mutate_with_names(rs, rng, n_ops=n_ops, operator_weights=operator_weights)
+    return out
 
 
 def random_ruleset(rng: np.random.Generator, max_attempts: int = 200) -> Ruleset:
@@ -943,13 +974,39 @@ def random_ruleset(rng: np.random.Generator, max_attempts: int = 200) -> Ruleset
     raise RuntimeError("could not sample a valid random ruleset")
 
 
-def propose_mutation(rs: Ruleset, rng: np.random.Generator, max_attempts: int = 40) -> Ruleset | None:
-    """Mutate and return the first structurally valid candidate, or None."""
+def propose_mutation_named(
+    rs: Ruleset,
+    rng: np.random.Generator,
+    max_attempts: int = 40,
+    operator_weights: dict[str, float] | None = None,
+    n_ops: int | None = None,
+) -> tuple[Ruleset, list[str]] | None:
+    """Mutate and return the first structurally valid (candidate, ops) or None."""
     for _ in range(max_attempts):
-        cand = mutate(rs, rng)
+        cand, used = mutate_with_names(
+            rs, rng, n_ops=n_ops, operator_weights=operator_weights
+        )
         if structural_errors(cand):
             continue
         if (cand.mode == "pieces" or cand.pieces) and not _piece_position_sane(cand):
             continue
-        return cand
+        return cand, used
     return None
+
+
+def propose_mutation(
+    rs: Ruleset,
+    rng: np.random.Generator,
+    max_attempts: int = 40,
+    operator_weights: dict[str, float] | None = None,
+    n_ops: int | None = None,
+) -> Ruleset | None:
+    """Mutate and return the first structurally valid candidate, or None."""
+    res = propose_mutation_named(
+        rs,
+        rng,
+        max_attempts=max_attempts,
+        operator_weights=operator_weights,
+        n_ops=n_ops,
+    )
+    return res[0] if res is not None else None
