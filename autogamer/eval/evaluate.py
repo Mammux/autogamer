@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
@@ -24,6 +25,7 @@ from autogamer.rules import Ruleset, canonical_ruleset, ruleset_hash, ruleset_to
 from autogamer.rules.schema import summary
 from autogamer.rules.validate import validate_ruleset
 from .arena import GreedyAgent, NeuralAgent, RandomAgent, play_games
+from .diagnostics import analyze_utilization, tension_details, trajectory_metrics
 from .ratings import fit_elo, match_record
 from .solver import SolveResult, solve
 
@@ -220,6 +222,17 @@ def _gap_pairs(rounds: int) -> list[tuple[int, int]]:
     return pairs
 
 
+def wilson_interval(wins: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for a binomial proportion."""
+    if n <= 0:
+        return 0.0, 1.0
+    p = wins / n
+    denom = 1.0 + z * z / n
+    centre = (p + z * z / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)) / denom
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
 def _tension_from_traces(traces: list[list[float]]) -> tuple[float, int]:
     per_game: list[float] = []
     for tr in traces:
@@ -238,19 +251,25 @@ def _tension_from_traces(traces: list[list[float]]) -> tuple[float, int]:
 
 def _initial_q_viability(
     model: PolicyValueNet, compiled: CompiledRules, margin: float
-) -> tuple[float, int, int]:
+) -> tuple[float, int, int, float]:
     st0 = initial_state(compiled)
     legal = legal_actions(compiled, st0)
     if not legal:
-        return 0.0, 0, 0
+        return 0.0, 0, 0, 0.0
     x, s = batch_features(compiled, [st0])
     with torch.no_grad():
         q, _ = model(torch.from_numpy(x), torch.from_numpy(s))
     q_np = q[0].numpy()
-    q_legal = np.array([q_np[a] for a in legal])
+    q_legal = np.round(np.array([q_np[a] for a in legal], dtype=float), 6)
     best = float(q_legal.max())
     viable = int((q_legal >= best - margin).sum())
-    return viable / len(legal), viable, len(legal)
+    if len(q_legal) > 1:
+        ordered = np.sort(q_legal)[::-1]
+        spread = float(ordered[0] - ordered[-1])
+        gap_norm = float(ordered[0] - ordered[1]) / spread if spread > 1e-6 else 0.0
+    else:
+        gap_norm = 0.0
+    return viable / len(legal), viable, len(legal), max(0.0, min(1.0, gap_norm))
 
 
 def _jsonable(obj: Any) -> Any:
@@ -359,6 +378,8 @@ def evaluate_ruleset(
     final_agents: list[NeuralAgent] = []
     viable_fracs: list[float] = []
     nearest_open: list[int] = []
+    decision_margins: list[float] = []
+    gap_pair_stats: dict[str, dict[str, int]] = {}
 
     for si in range(cfg.seeds):
         models = models_by_seed[si]
@@ -411,15 +432,25 @@ def evaluate_ruleset(
             gap_wins += rgap["a_wins"]
             gap_losses += rgap["b_wins"]
             gap_draws += rgap["draws"]
+            pkey = f"{hi}-{lo}"
+            pstat = gap_pair_stats.setdefault(pkey, {"wins": 0, "losses": 0, "draws": 0})
+            pstat["wins"] += rgap["a_wins"]
+            pstat["losses"] += rgap["b_wins"]
+            pstat["draws"] += rgap["draws"]
             matches.append(match_record(ids[hi], ids[lo], rgap))
-        frac, n_viable, n_legal = _initial_q_viability(models[-1], compiled, cfg.diversity_q_margin)
+        frac, n_viable, n_legal, margin_norm = _initial_q_viability(
+            models[-1], compiled, cfg.diversity_q_margin
+        )
         viable_fracs.append(frac)
         nearest_open.append(n_viable)
+        decision_margins.append(margin_norm)
 
     # strong-vs-strong matches
     p0_wins = p1_wins = strong_draws = 0
     strong_lengths: list[int] = []
     strong_traces: list[list[float]] = []
+    strong_results: list[int] = []
+    strong_records: list[dict[str, Any]] = []
     sample_games: list[dict[str, Any]] = []
     if cfg.seeds >= 2:
         strong_pairs = [
@@ -447,8 +478,10 @@ def evaluate_ruleset(
         p1_wins += rs_match["p1_wins"]
         strong_draws += rs_match["draws"]
         records = rs_match.get("records", [])
+        strong_records.extend(records)
         strong_lengths.extend(int(x["length"]) for x in records)
         strong_traces.extend(rs_match.get("values", []))
+        strong_results.extend(int(x["result"]) for x in records)
         if save_games and len(sample_games) < cfg.save_games_max:
             for rec in records[: max(0, cfg.save_games_max - len(sample_games))]:
                 sample_games.append(
@@ -481,35 +514,81 @@ def evaluate_ruleset(
                 cnt += 1
                 best = curve[r]
         per_seed_counts.append(cnt)
-    depth_count = float(np.mean(per_seed_counts)) if per_seed_counts else 0.0
-    depth_frac = depth_count / max(1, cfg.rounds - 1)
-    # A game small enough for the exact solver gets little credit for "depth":
-    # whatever learning curve it shows is within a solved, small state space.
-    solved_factor = 0.25 if solver.solved else 1.0
-    depth_score = max(0.0, min(1.0, depth_frac * solved_factor))
+    raw_depth_count = float(np.mean(per_seed_counts)) if per_seed_counts else 0.0
     mean_best = mean_curve[0]
     mean_curve_count = 0
     for r in range(1, cfg.rounds):
         if mean_curve[r] > mean_best + cfg.depth_min_gain:
             mean_curve_count += 1
             mean_best = mean_curve[r]
+    # Robust depth: with multiple training seeds, an improving round only
+    # counts if the average curve improves and at least half of the seeds show a
+    # meaningful gain of their own.  This prevents one lucky seed from making a
+    # noisy ruleset look deep.
+    if cfg.seeds >= 2:
+        best_by_seed = [curve[0] for curve in seed_curves]
+        best_mean = mean_curve[0]
+        robust_count = 0
+        for r in range(1, cfg.rounds):
+            seed_gains = [curve[r] - best for curve, best in zip(seed_curves, best_by_seed)]
+            improved = sum(1 for g in seed_gains if g > 0.5 * cfg.depth_min_gain)
+            mean_gain = mean_curve[r] - best_mean
+            if (
+                mean_gain > cfg.depth_min_gain
+                and improved >= (cfg.seeds + 1) // 2
+                and max(seed_gains) > cfg.depth_min_gain
+            ):
+                robust_count += 1
+                best_mean = mean_curve[r]
+            for i in range(cfg.seeds):
+                if seed_curves[i][r] > best_by_seed[i]:
+                    best_by_seed[i] = seed_curves[i][r]
+        depth_count = float(robust_count)
+    else:
+        depth_count = float(mean_curve_count)
+    depth_frac = depth_count / max(1, cfg.rounds - 1)
+    # A game small enough for the exact solver gets little credit for "depth":
+    # whatever learning curve it shows is within a solved, small state space.
+    solved_factor = 0.25 if solver.solved else 1.0
+    depth_score = max(0.0, min(1.0, depth_frac * solved_factor))
 
     # ---- criteria -------------------------------------------------------
     gap_games = gap_wins + gap_losses + gap_draws
     gap_win_rate = gap_wins / max(1, gap_games)
     gap_draw_rate = gap_draws / max(1, gap_games)
     gap_loss_rate = gap_losses / max(1, gap_games)
-    skill_band = band_score(gap_win_rate)
+    skill_band_raw = band_score(gap_win_rate)
+    skill_ci = wilson_interval(gap_wins, gap_games)
+    # Fewer arena games make the skill estimate noisier; shrink toward zero
+    # confidence when the sample is very small (matters for reduced profiles).
+    skill_reliability = min(1.0, math.sqrt(gap_games / 40.0)) if gap_games > 0 else 0.0
+    skill_band = skill_band_raw * skill_reliability
 
     decisive = p0_wins + p1_wins
     balance_raw = 1.0 - abs(p0_wins - p1_wins) / decisive if decisive > 0 else 1.0
     solver_forced = bool(solver.solved and solver.value not in (None, 0))
     balance = min(balance_raw, 0.25) if solver_forced else balance_raw
+    balance_ci = wilson_interval(p0_wins, decisive) if decisive > 0 else (0.0, 1.0)
     decisiveness = 1.0 - strong_draw_rate
     # if exact play is a draw, top-level games are draw-dominated
     if solver.solved and solver.value == 0:
         decisiveness *= 0.5
-    tension, tension_games = _tension_from_traces(strong_traces)
+
+    base_tension, tension_games = _tension_from_traces(strong_traces)
+    tdetails = tension_details(strong_traces, strong_results)
+    tension = max(
+        0.0,
+        min(
+            1.0,
+            0.55 * base_tension
+            + 0.20 * min(1.0, tdetails["mean_lead_changes"] / 2.0)
+            + 0.15 * tdetails["comeback_rate"]
+            + 0.10 * (1.0 - tdetails["early_decided_rate"]),
+        ),
+    )
+
+    strong_sequences = [rec.get("actions", []) for rec in strong_records]
+    traj = trajectory_metrics(compiled, strong_sequences)
     viable_fraction = float(np.mean(viable_fracs)) if viable_fracs else 0.0
     solver_opt_fraction: float | None = None
     if solver.solved and solver.optimal_actions is not None:
@@ -517,7 +596,23 @@ def evaluate_ruleset(
         n0 = len(legal_actions(compiled, st0))
         if n0 > 0:
             solver_opt_fraction = len(solver.optimal_actions) / n0
-    diversity = solver_opt_fraction if solver_opt_fraction is not None else viable_fraction
+    decision_margin = float(np.mean(decision_margins)) if decision_margins else 0.0
+    behavior_diversity = (
+        0.50 * max(0.0, min(1.0, traj["unique_state_ratio"]))
+        + 0.25 * max(0.0, min(1.0, traj["opening_diversity"]))
+        + 0.25 * decision_margin
+    )
+    primary_diversity = solver_opt_fraction if solver_opt_fraction is not None else viable_fraction
+    diversity = 0.65 * primary_diversity + 0.35 * behavior_diversity
+
+    # Rule-utilization diagnostics: reward live rules and penalize modules that
+    # are declared but can never fire in sampled play.
+    utilization = analyze_utilization(
+        compiled,
+        strong_sequences,
+        random_playouts=4 if (piece_mode or go_mode) else 8,
+        seed=cfg.seed_base,
+    )
 
     criteria_vals = {
         "depth": depth_score,
@@ -527,8 +622,9 @@ def evaluate_ruleset(
         "tension": max(0.0, min(1.0, tension)),
         "diversity": max(0.0, min(1.0, diversity)),
     }
-    score = float(sum(cfg.weights.get(k, 0.0) * v for k, v in criteria_vals.items()))
-    score = max(0.0, min(1.0, score))
+    raw_score = float(sum(cfg.weights.get(k, 0.0) * v for k, v in criteria_vals.items()))
+    raw_score = max(0.0, min(1.0, raw_score))
+    score = max(0.0, min(1.0, raw_score * utilization["multiplier"]))
 
     last_train_stats = trained[-1].stats[-1] if trained and trained[-1].stats else {}
     record = {
@@ -539,6 +635,8 @@ def evaluate_ruleset(
         "errors": [],
         "fidelity": cfg.fidelity,
         "score": score,
+        "score_before_utilization": raw_score,
+        "utilization_multiplier": utilization["multiplier"],
         "interesting": bool(score >= cfg.interesting_threshold),
         "criteria": {
             "depth": {
@@ -547,6 +645,8 @@ def evaluate_ruleset(
                 "frac": depth_frac,
                 "solved_factor": solved_factor,
                 "per_seed_counts": per_seed_counts,
+                "raw_depth_count": raw_depth_count,
+                "robust": bool(cfg.seeds >= 2),
                 "mean_curve_count": mean_curve_count,
                 "mean_curve": mean_curve,
                 "curves": seed_curves,
@@ -557,7 +657,12 @@ def evaluate_ruleset(
                 "win_rate": gap_win_rate,
                 "draw_rate": gap_draw_rate,
                 "loss_rate": gap_loss_rate,
+                "decisive_rate": (gap_wins + gap_losses) / max(1, gap_games),
                 "band_score": skill_band,
+                "band_raw": skill_band_raw,
+                "reliability": skill_reliability,
+                "ci95": list(skill_ci),
+                "per_pair": gap_pair_stats,
                 "games": gap_games,
                 "wins": gap_wins,
                 "losses": gap_losses,
@@ -569,15 +674,24 @@ def evaluate_ruleset(
                 "p0_win_rate": strong_p0_rate,
                 "p1_win_rate": strong_p1_rate,
                 "draw_rate": strong_draw_rate,
+                "seat_ci95": list(balance_ci),
                 "solver_forced_win": solver_forced,
             },
             "decisiveness": {"score": decisiveness, "draw_rate": strong_draw_rate},
-            "tension": {"score": tension, "games_with_trace": tension_games},
+            "tension": {
+                "score": tension,
+                "base_score": base_tension,
+                "games_with_trace": tension_games,
+                **tdetails,
+            },
             "diversity": {
                 "score": diversity,
                 "viable_fraction": viable_fraction,
                 "viable_openings": nearest_open,
                 "solver_optimal_fraction": solver_opt_fraction,
+                "decision_margin": decision_margin,
+                "unique_state_ratio": traj["unique_state_ratio"],
+                "opening_diversity": traj["opening_diversity"],
             },
         },
         "descriptors": {
@@ -605,6 +719,9 @@ def evaluate_ruleset(
             "passes_to_end": rs_canon.passes_to_end if go_mode else None,
             "repetition_limit": rs_canon.repetition_limit,
             "max_turns": rs_canon.max_turns,
+            "live_modules": [m for m in utilization["declared"] if m not in utilization["dead"]],
+            "rule_usage": utilization,
+            "trajectory": traj,
             "random": stats,
             "solver": {
                 "solved": solver.solved,

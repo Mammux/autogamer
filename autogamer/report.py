@@ -93,25 +93,39 @@ def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
     lines.append(
         f"  depth        score={depth['score']:.2f}  improving_rounds={depth['count']:.1f} "
         f"of {rec['training']['rounds'] - 1}  (per-seed {depth['per_seed_counts']}, "
-        f"solved_factor={depth['solved_factor']})"
+        f"robust={depth.get('robust', False)}, solved_factor={depth['solved_factor']})"
     )
+    ci = skill.get("ci95")
+    ci_txt = f" CI95=[{ci[0] * 100:.0f}%, {ci[1] * 100:.0f}%]" if ci else ""
     lines.append(
         f"  skill        score={skill['band_score']:.2f}  stronger wins {skill['win_rate']*100:.1f}% "
-        f"(W{skill['wins']}/L{skill['losses']}/D{skill['draws']}, band 70-90%)"
+        f"(W{skill['wins']}/L{skill['losses']}/D{skill['draws']}, band 70-90%,{ci_txt})"
     )
     lines.append(
         f"  balance      score={bal['score']:.2f}  strong-play X={bal['p0_win_rate']:.2f} "
         f"O={bal['p1_win_rate']:.2f} draw={bal['draw_rate']:.2f} forced_win={bal['solver_forced_win']}"
     )
     lines.append(f"  decisiveness score={c['decisiveness']['score']:.2f}  draw_rate={c['decisiveness']['draw_rate']:.2f}")
+    ten = c["tension"]
     lines.append(
-        f"  tension      score={c['tension']['score']:.2f}  (traced games {c['tension']['games_with_trace']})"
+        f"  tension      score={ten['score']:.2f}  (traced games {ten['games_with_trace']}, "
+        f"lead_changes={ten.get('mean_lead_changes', 0):.1f}, "
+        f"comebacks={ten.get('comeback_rate', 0):.2f})"
     )
     div = c["diversity"]
     lines.append(
         f"  diversity    score={div['score']:.2f}  viable_openings={div['viable_fraction']:.2f} "
-        f"solver_optimal={div['solver_optimal_fraction']}"
+        f"solver_optimal={div['solver_optimal_fraction']} "
+        f"unique_states={div.get('unique_state_ratio', 0):.2f}"
     )
+    usage = d.get("rule_usage")
+    if usage:
+        dead = ", ".join(usage.get("dead", [])) or "none"
+        lines.append(
+            f"  utilization  multiplier={rec.get('utilization_multiplier', 1.0):.2f}  "
+            f"live={usage.get('declared', [])}  dead={dead}  "
+            f"(exercised {usage.get('exercised_fraction', 1.0) * 100:.0f}%)"
+        )
     if detailed:
         curve = depth["mean_curve"]
         lines.append("learning curve (mean Elo, random=0):")
