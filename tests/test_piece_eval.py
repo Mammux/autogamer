@@ -123,13 +123,10 @@ def test_search_default_builtins_exclude_piece_rulesets():
     from autogamer.search.loop import SearchConfig
     from autogamer.search import loop
 
-    names = [
-        name
-        for name, prog in BUILTINS.items()
-        if not prog["setup"].get("pieces") and prog["setup"].get("mode") != "go"
-    ]
+    names = loop.default_builtin_names()
     assert "simple_chess" not in names
     assert "mini_go_7x7" not in names
+    assert "tic_tac_toe" in names and "connect_5x5" in names
     assert SearchConfig(builtins=None).builtins is None
     # default search seeding filters special-rule builtins via the same predicate
     assert "simple_chess" in BUILTINS and BUILTINS["simple_chess"]["setup"]["pieces"]

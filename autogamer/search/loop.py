@@ -93,6 +93,16 @@ def builtin_program(program: dict[str, Any]) -> dict[str, Any]:
     return canonicalize_program_for_search(program)
 
 
+def default_builtin_names() -> list[str]:
+    """Classic builtins used as default search seeds (no Go/piece builtins)."""
+    return [
+        name
+        for name, prog in BUILTINS.items()
+        if not (prog.get("setup") or {}).get("pieces")
+        and (prog.get("setup") or {}).get("mode") != "go"
+    ]
+
+
 def _program_diff_view(program: dict[str, Any]) -> dict[str, Any]:
     p = canonical_program(program)
     board = p.get("board") or {}
@@ -457,7 +467,7 @@ def run_search(
         builtin_names = (
             cfg.builtins
             if cfg.builtins is not None
-            else [name for name, rs in BUILTINS.items() if not rs.pieces and rs.mode != "go"]
+            else default_builtin_names()
         )
         seed_records: list[dict[str, Any]] = []
         seed_futures: list[Future] = []
