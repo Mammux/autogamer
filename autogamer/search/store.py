@@ -47,6 +47,13 @@ class RunStore:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ratings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ruleset_hash TEXT NOT NULL,
+                json TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ratings_hash ON ratings(ruleset_hash);
             """
         )
         self.conn.commit()
@@ -168,6 +175,37 @@ class RunStore:
             "parent_hash": row["parent_hash"],
             "mutation": json.loads(row["mutation"]) if row["mutation"] else {},
         }
+
+    def add_rating(self, rating: dict[str, Any]) -> dict[str, Any]:
+        from autogamer.human_ratings import normalize_rating
+
+        clean = normalize_rating(rating)
+        self.conn.execute(
+            "INSERT INTO ratings(ruleset_hash, json, created_at) VALUES (?, ?, ?)",
+            (clean["ruleset_hash"], json.dumps(clean), time.time()),
+        )
+        self.conn.commit()
+        return clean
+
+    def ratings(self, ruleset_hash: str | None = None) -> list[dict[str, Any]]:
+        if ruleset_hash is None:
+            rows = self.conn.execute(
+                "SELECT json FROM ratings ORDER BY id"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT json FROM ratings WHERE ruleset_hash=? ORDER BY id",
+                (ruleset_hash,),
+            ).fetchall()
+        return [json.loads(r["json"]) for r in rows]
+
+    def rating_summary(self, ruleset_hash: str | None = None) -> dict[str, dict[str, Any]]:
+        from autogamer.human_ratings import summarize_ratings
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for rec in self.ratings(ruleset_hash):
+            grouped.setdefault(rec["ruleset_hash"], []).append(rec)
+        return {h: summarize_ratings(recs) for h, recs in grouped.items()}
 
     def count(self, fidelity: str | None = None) -> int:
         if fidelity is None:

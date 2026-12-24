@@ -1360,8 +1360,17 @@ PLAY_APP_JS = r"""
     scoreO: document.getElementById("scoreO"),
     scoreD: document.getElementById("scoreD"),
     moveLog: document.getElementById("moveLog"),
-    emptyLog: document.getElementById("emptyLog")
+    emptyLog: document.getElementById("emptyLog"),
+    ratingEnjoyment: document.getElementById("ratingEnjoyment"),
+    ratingFairness: document.getElementById("ratingFairness"),
+    ratingVerdict: document.getElementById("ratingVerdict"),
+    ratingAgain: document.getElementById("ratingAgain"),
+    ratingComment: document.getElementById("ratingComment"),
+    saveRatingBtn: document.getElementById("saveRatingBtn"),
+    exportRatingBtn: document.getElementById("exportRatingBtn"),
+    ratingStatus: document.getElementById("ratingStatus")
   };
+  var RATING_KEY = "autogamer-play-rating:" + RULESET_HASH;
 
   var mode = "bot";
   var state = P.createState(game);
@@ -1395,6 +1404,66 @@ PLAY_APP_JS = r"""
 
   function persistScores() {
     try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(scores)); } catch (e) { /* ignore */ }
+  }
+
+  function loadRating() {
+    try {
+      var raw = window.localStorage.getItem(RATING_KEY);
+      if (raw) {
+        var o = JSON.parse(raw);
+        if (o && typeof o === "object") return o;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function currentRating() {
+    var enjoyment = els.ratingEnjoyment.value === "" ? null : Number(els.ratingEnjoyment.value);
+    if (enjoyment !== null && !Number.isFinite(enjoyment)) enjoyment = null;
+    return {
+      ruleset_hash: RULESET_HASH,
+      enjoyment: enjoyment,
+      would_play_again: !!els.ratingAgain.checked,
+      fairness: els.ratingFairness.value || null,
+      verdict: els.ratingVerdict.value || null,
+      comment: (els.ratingComment.value || "").trim(),
+      updated_at: new Date().toISOString()
+    };
+  }
+
+  function persistRating() {
+    var payload = currentRating();
+    try { window.localStorage.setItem(RATING_KEY, JSON.stringify(payload)); } catch (e) { /* ignore */ }
+    if (els.ratingStatus) {
+      els.ratingStatus.textContent = "Saved locally. Export JSON and import it with `autogamer rate <run> --import`.";
+    }
+    return payload;
+  }
+
+  function restoreRating() {
+    var saved = loadRating();
+    if (!saved) return;
+    if (els.ratingEnjoyment && saved.enjoyment !== null && saved.enjoyment !== undefined) {
+      els.ratingEnjoyment.value = String(saved.enjoyment);
+    }
+    if (els.ratingFairness && saved.fairness) els.ratingFairness.value = saved.fairness;
+    if (els.ratingVerdict && saved.verdict) els.ratingVerdict.value = saved.verdict;
+    if (els.ratingAgain) els.ratingAgain.checked = !!saved.would_play_again;
+    if (els.ratingComment && saved.comment) els.ratingComment.value = saved.comment;
+    if (els.ratingStatus) els.ratingStatus.textContent = "Loaded your saved rating for this ruleset.";
+  }
+
+  function exportRating() {
+    var payload = persistRating();
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = "rating-" + RULESET_HASH + ".json";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   }
 
   function buildBoard() {
@@ -1678,7 +1747,10 @@ PLAY_APP_JS = r"""
   els.undoBtn.addEventListener("click", undo);
   els.swapBtn.addEventListener("click", onSwapClick);
   els.modeSelect.addEventListener("change", onModeChange);
+  if (els.saveRatingBtn) els.saveRatingBtn.addEventListener("click", function () { persistRating(); });
+  if (els.exportRatingBtn) els.exportRatingBtn.addEventListener("click", exportRating);
   els.modeNote.textContent = NOTE_BOT;
+  restoreRating();
   render();
 })();
 """
@@ -1823,6 +1895,16 @@ select:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .footer { margin-top: 20px; color: var(--faint); font-size: 0.74rem; line-height: 1.6; text-align: center; }
 .footer code { font-family: var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .footer .hash { font-family: var(--mono); }
+.rating-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.rating-grid label { display: flex; flex-direction: column; gap: 5px; color: var(--faint); font-size: 0.72rem; }
+.rating-grid label.rating-check { flex-direction: row; align-items: center; gap: 7px; color: var(--muted); font-size: 0.78rem; align-self: end; padding-bottom: 7px; }
+.rating-grid label.rating-check input { accent-color: var(--gold); }
+.rating-grid select { width: 100%; padding-right: 24px; }
+.rating-comment { width: 100%; margin-top: 9px; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line-strong); background: rgba(12, 22, 40, 0.8); color: var(--text); font: inherit; font-size: 0.8rem; }
+.rating-comment:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.rating-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.rating-actions .btn { padding: 7px 12px; font-size: 0.8rem; }
+.rating-status { margin: 9px 0 0; color: var(--faint); font-size: 0.72rem; line-height: 1.45; }
 .ruleset-block { margin-top: 12px; }
 .ruleset-block summary { cursor: pointer; color: var(--faint); font-size: 0.74rem; }
 .ruleset-block pre { margin: 8px 0 0; padding: 10px; background: rgba(8, 15, 28, 0.6); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; font-family: var(--mono); font-size: 0.68rem; line-height: 1.45; color: var(--muted); }
@@ -1916,6 +1998,46 @@ __CSS__
           <h2>Moves</h2>
           <ol class="move-log" id="moveLog"></ol>
           <p class="empty-log" id="emptyLog">No moves yet.</p>
+        </div>
+
+        <div class="card" id="ratingCard">
+          <h2>Rate this game</h2>
+          <div class="rating-grid">
+            <label>Enjoyment
+              <select id="ratingEnjoyment">
+                <option value="">—</option>
+                <option value="1">1 · boring</option>
+                <option value="2">2 · meh</option>
+                <option value="3">3 · okay</option>
+                <option value="4">4 · fun</option>
+                <option value="5">5 · great</option>
+              </select>
+            </label>
+            <label>Fairness
+              <select id="ratingFairness">
+                <option value="">—</option>
+                <option value="balanced">Balanced</option>
+                <option value="first">X too strong</option>
+                <option value="second">O too strong</option>
+              </select>
+            </label>
+            <label>Verdict
+              <select id="ratingVerdict">
+                <option value="">—</option>
+                <option value="just_right">Just right</option>
+                <option value="too_random">Too random</option>
+                <option value="too_solved">Too solved</option>
+                <option value="too_complex">Too complex</option>
+              </select>
+            </label>
+            <label class="rating-check"><input type="checkbox" id="ratingAgain"> Would play again</label>
+          </div>
+          <input class="rating-comment" id="ratingComment" type="text" maxlength="500" placeholder="Notes (optional)">
+          <div class="rating-actions">
+            <button type="button" class="btn primary" id="saveRatingBtn">Save rating</button>
+            <button type="button" class="btn" id="exportRatingBtn">Export JSON</button>
+          </div>
+          <p class="rating-status" id="ratingStatus">Ratings stay in this browser until you export them.</p>
         </div>
       </aside>
     </section>

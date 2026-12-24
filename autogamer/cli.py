@@ -23,6 +23,7 @@ from autogamer.eval.evaluate import (
     verify_config,
 )
 from autogamer.html_report import generate_report
+from autogamer.human_ratings import calibrate_weights
 from autogamer.play_page import generate_play_page
 from autogamer.report import (
     format_game,
@@ -250,6 +251,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
     verified_records.sort(key=lambda r: r.get("score", 0.0), reverse=True)
     verified_map = {r["ruleset_hash"]: r for r in verified_records}
     verification_meta = store.get_meta("verification")
+    rating_summaries = store.rating_summary()
     # de-duplicate across fidelities, preferring verified, then full
     priority = {"verified": 3, "full": 2, "proxy": 1}
     best_by_hash: dict[str, dict[str, Any]] = {}
@@ -269,6 +271,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         format_show_table(
             recs,
             verified=verified_map if args.fidelity != "verified" else None,
+            ratings=rating_summaries or None,
         )
     )
     if verified_records and args.fidelity != "verified":
@@ -302,8 +305,92 @@ def _cmd_show(args: argparse.Namespace) -> int:
         lin = store.lineage(args.hash)
         if lin:
             print(f"lineage: parent={lin['parent_hash']} mutation={json.dumps(lin['mutation'])}")
+        rating = rating_summaries.get(args.hash)
+        if rating:
+            avg = rating.get("enjoyment_avg")
+            avg_txt = f"{avg:.2f}/5" if avg is not None else "n/a"
+            print(
+                f"human rating: {avg_txt} from {rating['count']} rating(s), "
+                f"would play again {rating.get('would_play_again_rate', 0) * 100:.0f}%, "
+                f"fairness={rating.get('fairness')} verdict={rating.get('verdict')}"
+            )
     store.close()
     return 0
+
+
+def _cmd_rate(args: argparse.Namespace) -> int:
+    store = RunStore(args.run_dir)
+    try:
+        imported = 0
+        if args.import_path:
+            with open(args.import_path, encoding="utf-8") as f:
+                data = json.load(f)
+            items = data if isinstance(data, list) else [data]
+            for item in items:
+                store.add_rating(item)
+                imported += 1
+            print(f"imported {imported} rating(s)")
+        if args.hash:
+            if args.hash not in store.known_hashes():
+                print(f"no evaluated ruleset with hash {args.hash}", file=sys.stderr)
+                return 1
+            rating = {
+                "ruleset_hash": args.hash,
+                "enjoyment": args.enjoyment,
+                "would_play_again": bool(args.would_play_again),
+                "fairness": args.fairness,
+                "verdict": args.verdict,
+                "comment": args.comment or "",
+            }
+            saved = store.add_rating(rating)
+            print(f"rated {saved['ruleset_hash']}: enjoyment={saved['enjoyment']} "
+                  f"would_play_again={saved['would_play_again']} fairness={saved['fairness']} "
+                  f"verdict={saved['verdict']}")
+        if args.export_path:
+            ratings = store.ratings()
+            out_dir = os.path.dirname(os.path.abspath(args.export_path))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            with open(args.export_path, "w", encoding="utf-8") as f:
+                json.dump(ratings, f, indent=2)
+            print(f"exported {len(ratings)} rating(s) to {args.export_path}")
+        if not args.import_path and not args.hash and not args.export_path:
+            print("nothing to do: pass --hash, --import, or --export", file=sys.stderr)
+            return 1
+        if not args.hash and not args.import_path:
+            summaries = store.rating_summary()
+            for h, s in sorted(summaries.items()):
+                avg = s.get("enjoyment_avg")
+                print(
+                    f"{h}  n={s['count']}  enjoyment={avg if avg is None else round(avg, 2)}  "
+                    f"again={s.get('would_play_again_rate')}"
+                )
+        return 0
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"rating error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    store = RunStore(args.run_dir)
+    try:
+        records = store.records(fidelity=None, valid_only=True)
+        summaries = store.rating_summary()
+        result = calibrate_weights(records, summaries, alpha=args.alpha)
+        store.set_meta("calibrated_weights", result)
+        print(json.dumps(result, indent=2))
+        if result["samples"] == 0:
+            print(
+                "No rated evaluations found. Rate games via the play page or "
+                "`autogamer rate <run> <hash> --enjoyment N`, then rerun calibrate.",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+    finally:
+        store.close()
 
 
 def _cmd_play(args: argparse.Namespace) -> int:
@@ -433,6 +520,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--index", type=int, default=0)
     sp.add_argument("--moves-only", action="store_true")
     sp.set_defaults(func=_cmd_replay)
+
+    sp = sub.add_parser("rate", help="attach human playtest ratings to a run and import/export them")
+    sp.add_argument("run_dir")
+    sp.add_argument("hash", nargs="?", default=None, help="ruleset hash to rate")
+    sp.add_argument("--enjoyment", type=int, choices=[1, 2, 3, 4, 5], default=None)
+    sp.add_argument("--would-play-again", action="store_true")
+    sp.add_argument("--fairness", choices=["balanced", "first", "second"], default=None)
+    sp.add_argument("--verdict", choices=["just_right", "too_random", "too_solved", "too_complex"], default=None)
+    sp.add_argument("--comment", default=None)
+    sp.add_argument("--import", dest="import_path", default=None, help="JSON file with one rating or a list of ratings")
+    sp.add_argument("--export", dest="export_path", default=None, help="write all ratings to this JSON file")
+    sp.set_defaults(func=_cmd_rate)
+
+    sp = sub.add_parser("calibrate", help="fit criteria weights to human ratings in a run")
+    sp.add_argument("run_dir")
+    sp.add_argument("--alpha", type=float, default=1.0, help="ridge regularization strength")
+    sp.set_defaults(func=_cmd_calibrate)
     return p
 
 

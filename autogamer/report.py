@@ -147,25 +147,49 @@ def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
 def format_show_table(
     records: list[dict[str, Any]],
     verified: dict[str, dict[str, Any]] | set[str] | None = None,
+    ratings: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     verified_hashes = set(verified.keys()) if isinstance(verified, dict) else set(verified or ())
+    show_ratings = ratings is not None
+    rating_head = f" {'human':>9} " if show_ratings else ""
     header = (
         f"{'rank':>4} {'score':>6} {'ver':>3} {'depth':>5} {'skillW':>6} {'balance':>7} "
-        f"{'dec':>5} {'ten':>5} {'div':>5} {'hash':<12} summary"
+        f"{'dec':>5} {'ten':>5} {'div':>5} {rating_head}{'hash':<12} summary"
     )
     lines = [header, "-" * len(header)]
     for i, rec in enumerate(records, start=1):
         h = rec.get("ruleset_hash", "")
         mark = "✓" if h in verified_hashes else ""
+        human = ""
+        if show_ratings:
+            r = (ratings or {}).get(h)
+            if r and r.get("count"):
+                avg = r.get("enjoyment_avg")
+                human = (
+                    f"{avg:.1f}★({r['count']})"
+                    if avg is not None
+                    else f"({r['count']})"
+                )
+            else:
+                human = "-"
+            human = f" {human:>9}"
         if not rec.get("valid"):
-            lines.append(f"{i:>4} {'0.000':>6} {mark:>3}  invalid       {h:<12} {rec.get('summary','')}")
+            lines.append(
+                f"{i:>4} {'0.000':>6} {mark:>3}  invalid      {human} {h:<12} {rec.get('summary','')}"
+            )
             continue
-        c = rec["criteria"]
+        c = rec.get("criteria") or {}
+        depth = c.get("depth") or {}
+        skill = c.get("skill") or {}
+        bal = c.get("balance") or {}
+        dec = c.get("decisiveness") or {}
+        ten = c.get("tension") or {}
+        div = c.get("diversity") or {}
         lines.append(
-            f"{i:>4} {rec.get('score', 0.0):>6.3f} {mark:>3} {c['depth']['count']:>5.1f} "
-            f"{c['skill']['win_rate']:>6.2f} {c['balance']['score']:>7.2f} "
-            f"{c['decisiveness']['score']:>5.2f} {c['tension']['score']:>5.2f} "
-            f"{c['diversity']['score']:>5.2f} {h:<12} {rec.get('summary','')}"
+            f"{i:>4} {rec.get('score', 0.0):>6.3f} {mark:>3} {float(depth.get('count', 0.0)):>5.1f} "
+            f"{float(skill.get('win_rate', 0.0)):>6.2f} {float(bal.get('score', 0.0)):>7.2f} "
+            f"{float(dec.get('score', 0.0)):>5.2f} {float(ten.get('score', 0.0)):>5.2f} "
+            f"{float(div.get('score', 0.0)):>5.2f}{human} {h:<12} {rec.get('summary','')}"
         )
     return "\n".join(lines)
 

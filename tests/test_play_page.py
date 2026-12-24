@@ -41,6 +41,10 @@ def test_generate_play_page_for_any_ruleset(tmp_path):
     assert "__CSS__" not in text and "__ENGINE_JS__" not in text and "__RULES_HTML__" not in text
     assert "How to play" in text
     assert "place a stone on any empty square" in text
+    assert "Rate this game" in text
+    assert "ratingEnjoyment" in text and "exportRatingBtn" in text
+    assert "autogamer-play-rating:" in text
+    assert "autogamer rate" in text
     assert "categories" not in text  # no template junk
     assert "http://" not in text and "https://" not in text  # fully self-contained
     assert "<script src" not in text
