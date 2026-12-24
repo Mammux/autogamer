@@ -68,6 +68,18 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     errs = structural_errors(rs)
     print(summary(rs))
     print(json.dumps(ruleset_to_dict(rs), indent=2))
+    if getattr(args, "program", False):
+        from autogamer.rules.program import (
+            compile_program,
+            program_from_ruleset,
+            program_hash,
+        )
+
+        prog = program_from_ruleset(rs)
+        print(f"program_hash: {program_hash(prog)}")
+        print(json.dumps(prog, indent=2, sort_keys=True))
+        plan = compile_program(prog)
+        print(json.dumps(plan, indent=2, sort_keys=True))
     if errs:
         print("structural errors:")
         for e in errs:
@@ -445,6 +457,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("ruleset")
     sp.add_argument("--playouts", type=int, default=16)
     sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--program", action="store_true", help="also print canonical rule-program IR and compiled bytecode plan")
     sp.set_defaults(func=_cmd_validate)
 
     sp = sub.add_parser("eval", help="fully evaluate one ruleset")

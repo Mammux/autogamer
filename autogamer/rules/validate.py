@@ -15,6 +15,7 @@ from .geometry import (
     initial_bitboards,
     line_window_masks,
 )
+from .expr import validate_expr
 from .schema import (
     CAPTURES,
     DIRECTIONS,
@@ -67,6 +68,12 @@ def _eventual_windows_errs(rs: Ruleset, label: str, spec: PlayerRules, errs: lis
         right = any(y * w + (w - 1) not in blocked for y in range(h))
         if not (top and bottom and left and right):
             errs.append(f"{label}: connect objective needs open cells on all four edges")
+    elif spec.win_type == "expr":
+        if spec.expr is None:
+            errs.append(f"{label}: expr objective needs an expression")
+        else:
+            for e in validate_expr(spec.expr):
+                errs.append(f"{label}: invalid expr: {e}")
 
 
 def structural_errors(rs: Ruleset) -> list[str]:
@@ -119,8 +126,16 @@ def structural_errors(rs: Ruleset) -> list[str]:
             errs.append("mode=pieces needs at least one piece definition")
         if rs.mode != "pieces":
             errs.append("piece rulesets require mode=pieces")
-        if rs.win_type not in ("royal", "line", "group", "majority", "connect"):
+        if rs.win_type not in ("royal", "line", "group", "majority", "connect", "expr"):
             errs.append(f"unknown piece objective {rs.win_type!r}")
+        if rs.expr is not None and rs.win_type != "expr":
+            errs.append("expr field is only valid with win_type=expr")
+        if rs.win_type == "expr":
+            if rs.expr is None:
+                errs.append("expr objective needs an expression")
+            else:
+                for e in validate_expr(rs.expr):
+                    errs.append(f"piece: invalid expr: {e}")
         if rs.pie_rule:
             errs.append("pie rule is not supported for piece rulesets")
         if rs.repetition_limit is not None:
@@ -130,8 +145,9 @@ def structural_errors(rs: Ruleset) -> list[str]:
             k=rs.k,
             directions=rs.directions,
             group_diagonal=rs.group_diagonal,
+            expr=rs.expr,
         )
-        if rs.win_type in ("line", "group", "connect"):
+        if rs.win_type in ("line", "group", "connect", "expr"):
             _eventual_windows_errs(rs, "piece", obj_spec, errs)
         ids: list[str] = []
         royal_ids: set[str] = set()
@@ -186,11 +202,13 @@ def structural_errors(rs: Ruleset) -> list[str]:
                 errs.append(f"initial piece references unknown piece {pid!r}")
             elif piece.royal:
                 royal_counts[pl] += 1
-        if rs.win_type == "royal":
+        if rs.win_type == "royal" or rs.royal_check:
             if royal_counts[0] != 1:
                 errs.append("player X needs exactly one royal piece in the initial layout")
             if royal_counts[1] != 1:
                 errs.append("player O needs exactly one royal piece in the initial layout")
+        if rs.royal_check and not royal_ids:
+            errs.append("royal_check requires royal piece definitions")
         if not errs:
             if rs.win_type == "line":
                 masks = line_window_masks(rs, obj_spec)
@@ -217,6 +235,8 @@ def structural_errors(rs: Ruleset) -> list[str]:
     for label, spec in specs:
         if spec.win_type not in WIN_TYPES:
             errs.append(f"{label}: unknown win_type {spec.win_type!r}")
+        if spec.expr is not None and spec.win_type != "expr":
+            errs.append(f"{label}: expr is only valid with win_type=expr")
         if spec.placement is not None and spec.placement not in PLACEMENTS:
             errs.append(f"{label}: unknown placement {spec.placement!r}")
         if spec.movement is not None and spec.movement not in MOVEMENTS:

@@ -106,6 +106,7 @@ def _transform_spec(spec: PlayerRules, vec_fn) -> PlayerRules:
         placement=spec.placement,
         movement=spec.movement,
         capture=spec.capture,
+        expr=spec.expr,
     )
 
 
@@ -171,6 +172,8 @@ def _transform_candidate(
         max_turns=rs.max_turns,
         p0_rules=ns0,
         p1_rules=ns1,
+        royal_check=rs.royal_check,
+        expr=ns0.expr,
     )
     return normalize(cand)
 
@@ -183,9 +186,13 @@ def all_symmetries(rs: Ruleset) -> list[Ruleset]:
     # are likewise kept in their authored orientation.
     if rs.mode in ("pieces", "go"):
         return [rs]
-    out: list[Ruleset] = []
     spec0 = effective_player_rules(rs, 0)
     spec1 = effective_player_rules(rs, 1)
+    # Generic expressions are opaque to board symmetry transforms; keep their
+    # authored orientation rather than transforming only half of the program.
+    if spec0.win_type == "expr" or spec1.win_type == "expr":
+        return [rs]
+    out: list[Ruleset] = []
     connect = spec0.win_type == "connect" or spec1.win_type == "connect"
     for name, coord_fn, vec_fn in _TRANSFORMS:
         # Connection games tie X to top-bottom and O to left-right, so only

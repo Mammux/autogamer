@@ -28,6 +28,13 @@ from autogamer.rules.geometry import (
     ortho_neighbors,
     ray_cells,
 )
+from autogamer.rules.program import (
+    ProgramRuntime,
+    mechanics_plan_from_program,
+    objective_plan_from_program,
+    piece_royal_attacked,
+    program_from_ruleset,
+)
 from autogamer.rules.schema import (
     PieceDef,
     PlayerRules,
@@ -104,6 +111,17 @@ class CompiledRules:
         "allow_suicide",
         "passes_to_end",
         "pass_action",
+        "royal_check",
+        "program",
+        "mechanics",
+        "capture_effect",
+        "plan_ko_rule",
+        "plan_allow_suicide",
+        "plan_passes_to_end",
+        "plan_pie_swap",
+        "legality_plan",
+        "objective_plan",
+        "objective_fast",
     )
 
     def __init__(self, rs: Ruleset):
@@ -139,6 +157,18 @@ class CompiledRules:
         self.komi = rs.komi
         self.allow_suicide = rs.allow_suicide
         self.passes_to_end = rs.passes_to_end
+        self.program = program_from_ruleset(rs)
+        self.mechanics = mechanics_plan_from_program(self.program)
+        self.capture_effect = tuple(self.mechanics["capture_effect"])
+        self.plan_ko_rule = self.mechanics["ko_rule"]
+        self.plan_allow_suicide = self.mechanics["allow_suicide"]
+        self.plan_passes_to_end = self.mechanics["passes_to_end"]
+        self.plan_pie_swap = self.mechanics["pie_swap"]
+        self.legality_plan = self.mechanics["legality"]
+        self.royal_check = self.piece_mode and any(
+            l.get("id") == "royal_safety" for l in self.legality_plan
+        )
+        self.objective_plan, self.objective_fast = objective_plan_from_program(self.program)
         self.has_movement = self.piece_mode or any(
             spec.movement is not None for spec in self.specs
         )
@@ -309,12 +339,12 @@ def _boards(compiled: CompiledRules, state: State) -> tuple[int, int, int, int]:
 
 
 def _placement_targets(
-    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int
+    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int, player: int = 0
 ) -> int:
     p = spec.placement
     if p is None:
         return 0
-    replace = spec.capture == "replacement"
+    replace = compiled.capture_effect[player] == "replacement"
     if p == "any":
         return empty | (opp if replace else 0)
     if p in ("adjacent_own", "adjacent_stones"):
@@ -341,14 +371,14 @@ def _placement_targets(
 
 
 def _placement_actions(
-    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int
+    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int, player: int = 0
 ) -> list[int]:
-    mask = _placement_targets(compiled, spec, own, opp, empty)
+    mask = _placement_targets(compiled, spec, own, opp, empty, player)
     return list(_iter_bits(mask))
 
 
 def _move_actions(
-    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int
+    compiled: CompiledRules, spec: PlayerRules, own: int, opp: int, empty: int, player: int = 0
 ) -> list[int]:
     mv = spec.movement
     if mv is None or own == 0:
@@ -356,7 +386,7 @@ def _move_actions(
     kind, table = compiled.move_tables[mv]
     n = compiled.n
     blocked = compiled.blocked_mask
-    replace = spec.capture == "replacement"
+    replace = compiled.capture_effect[player] == "replacement"
     base = n
     tactical = empty | (opp if replace else 0)
     out: list[int] = []
@@ -437,6 +467,39 @@ def _piece_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
                         if a not in seen:
                             seen.add(a)
                             acts.append(a)
+    legality_other = [
+        l
+        for l in getattr(compiled, "legality_plan", [])
+        if l.get("applies_to", "mover") == "mover" and l.get("id") != "royal_safety"
+    ]
+    if getattr(compiled, "royal_check", False) or legality_other:
+        safe: list[int] = []
+        for a in acts:
+            try:
+                np0, np1, _mover, _dst, _royal, npieces0, npieces1 = _apply_piece_move(
+                    compiled, state, a
+                )
+            except ValueError:
+                continue
+            if compiled.royal_check and piece_royal_attacked(
+                compiled, player, npieces0, npieces1
+            ):
+                continue
+            if legality_other:
+                runtime = ProgramRuntime(
+                    compiled,
+                    p0=np0,
+                    p1=np1,
+                    pieces0=npieces0,
+                    pieces1=npieces1,
+                    player=player,
+                    turn=player,
+                    ply=state.ply + 1,
+                )
+                if any(not bool(runtime.eval_code(l["code"])) for l in legality_other):
+                    continue
+            safe.append(a)
+        return safe
     return acts
 
 
@@ -491,7 +554,7 @@ def _go_place_result(
     occupied = own | opp
     group, libs = _go_group_liberties(compiled, own, cell, blocked, occupied)
     if libs == 0:
-        if not compiled.allow_suicide:
+        if not compiled.plan_allow_suicide:
             return None
         own &= ~group
     if mover == 0:
@@ -501,10 +564,10 @@ def _go_place_result(
     if check_legal:
         next_turn = 1 - mover
         new_key = position_key(compiled, new_p0, new_p1, next_turn)
-        if compiled.ko_rule == "simple":
+        if compiled.plan_ko_rule == "simple":
             if len(state.history) >= 2 and new_key == state.history[-2]:
                 return None
-        elif compiled.ko_rule == "superko":
+        elif compiled.plan_ko_rule == "superko":
             if new_key in state.history:
                 return None
     return new_p0, new_p1
@@ -595,20 +658,20 @@ def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
     mode = compiled.mode
     actions: list[int] = []
     if mode == "place":
-        actions = _placement_actions(compiled, spec, own, opp, empty)
+        actions = _placement_actions(compiled, spec, own, opp, empty, state.turn)
     elif mode == "move":
-        actions = _move_actions(compiled, spec, own, opp, empty)
+        actions = _move_actions(compiled, spec, own, opp, empty, state.turn)
     elif mode == "both":
         if spec.placement is not None:
-            actions = _placement_actions(compiled, spec, own, opp, empty)
+            actions = _placement_actions(compiled, spec, own, opp, empty, state.turn)
         if spec.movement is not None:
-            actions += _move_actions(compiled, spec, own, opp, empty)
+            actions += _move_actions(compiled, spec, own, opp, empty, state.turn)
     elif mode == "place_then_move":
         if spec.placement is not None:
-            actions = _placement_actions(compiled, spec, own, opp, empty)
+            actions = _placement_actions(compiled, spec, own, opp, empty, state.turn)
         if not actions and spec.movement is not None:
-            actions = _move_actions(compiled, spec, own, opp, empty)
-    if compiled.pie_rule and state.ply == 1 and state.turn == 1 and occupied.bit_count() == 1:
+            actions = _move_actions(compiled, spec, own, opp, empty, state.turn)
+    if compiled.plan_pie_swap and state.ply == 1 and state.turn == 1 and occupied.bit_count() == 1:
         actions = actions + [compiled.swap_action]
     return actions
 
@@ -657,7 +720,8 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
     else:
         own, opp = p1, p0
     spec = compiled.specs[mover]
-    replace = spec.capture == "replacement"
+    capture = compiled.capture_effect[mover]
+    replace = capture == "replacement"
     if action < n:
         dest = action
         bit = 1 << dest
@@ -673,8 +737,8 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
         if opp & dbit and replace:
             opp &= ~dbit
         own |= dbit
-    if spec.capture in ("custodian", "flip"):
-        own, opp = _apply_capture(compiled, own, opp, dest, spec.capture)
+    if capture in ("custodian", "flip"):
+        own, opp = _apply_capture(compiled, own, opp, dest, capture)
     if state.turn == 0:
         p0, p1 = own, opp
     else:
@@ -720,7 +784,15 @@ def _apply_piece_move(
     return p0, p1, mover, dst, captured_royal, tuple(pieces0), tuple(pieces1)
 
 
-def _has_win(compiled: CompiledRules, board: int, player: int) -> bool:
+def _has_win(
+    compiled: CompiledRules,
+    board: int,
+    player: int,
+    pieces0: tuple[int, ...] = (),
+    pieces1: tuple[int, ...] = (),
+    full_p0: int | None = None,
+    full_p1: int | None = None,
+) -> bool:
     spec = compiled.specs[player]
     if spec.win_type == "line":
         return has_line(board, compiled.line_masks[player])
@@ -728,6 +800,30 @@ def _has_win(compiled: CompiledRules, board: int, player: int) -> bool:
         return has_group(board, spec.k, compiled.w, compiled.h, spec.group_diagonal)
     if spec.win_type == "connect":
         return has_connection(board, compiled.w, compiled.h, player)
+    if spec.win_type == "expr":
+        if full_p0 is not None and full_p1 is not None:
+            p0, p1 = full_p0, full_p1
+        else:
+            p0 = board if player == 0 else 0
+            p1 = board if player == 1 else 0
+        runtime = ProgramRuntime(
+            compiled,
+            p0=p0,
+            p1=p1,
+            pieces0=pieces0,
+            pieces1=pieces1,
+            player=player,
+            turn=player,
+        )
+        for entry in compiled.objective_plan.get(player, []):
+            if entry.get("id", "").startswith("royal_capture"):
+                continue
+            try:
+                if bool(runtime.eval_code(entry["code"])):
+                    return True
+            except Exception:
+                continue
+        return False
     return False
 
 
@@ -788,7 +884,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
             passes_new = state.passes + 1
             key = position_key(compiled, p0, p1, next_turn)
             history_new = state.history + (key,)
-            if passes_new >= compiled.passes_to_end or ply_new >= compiled.max_turns:
+            if passes_new >= compiled.plan_passes_to_end or ply_new >= compiled.max_turns:
                 result = _go_end_result(compiled, p0, p1)
             else:
                 result = ONGOING
@@ -824,9 +920,11 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         result: int | None = None
         if captured_royal:
             result = mover
-        elif mover_spec.win_type in ("line", "group", "connect"):
+        elif mover_spec.win_type in ("line", "group", "connect", "expr"):
             mover_board = p0 if mover == 0 else p1
-            if _has_win(compiled, mover_board, mover):
+            if _has_win(
+                compiled, mover_board, mover, pieces0, pieces1, full_p0=p0, full_p1=p1
+            ):
                 result = (1 - mover) if mover_spec.misere else mover
         if result is None:
             full = (p0 | p1) & compiled.unblocked_mask == compiled.unblocked_mask
@@ -837,18 +935,32 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                     probe = State(
                         p0, p1, next_turn, ply_new, history_new, ONGOING, pieces0, pieces1
                     )
-                    result = (
-                        _majority_winner(compiled, p0, p1)
-                        if not _compute_actions(compiled, probe)
-                        else ONGOING
-                    )
+                    if _compute_actions(compiled, probe):
+                        result = ONGOING
+                    elif compiled.royal_check:
+                        result = (
+                            mover
+                            if piece_royal_attacked(compiled, next_turn, pieces0, pieces1)
+                            else DRAW
+                        )
+                    else:
+                        result = _majority_winner(compiled, p0, p1)
             elif ply_new >= compiled.max_turns:
                 result = DRAW
             else:
                 probe = State(
                     p0, p1, next_turn, ply_new, history_new, ONGOING, pieces0, pieces1
                 )
-                result = mover if not _compute_actions(compiled, probe) else ONGOING
+                if _compute_actions(compiled, probe):
+                    result = ONGOING
+                elif compiled.royal_check:
+                    result = (
+                        mover
+                        if piece_royal_attacked(compiled, next_turn, pieces0, pieces1)
+                        else DRAW
+                    )
+                else:
+                    result = mover
         return State(
             p0, p1, next_turn, ply_new, history_new, result, pieces0, pieces1
         )
@@ -860,9 +972,9 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
 
     immediate: int | None = None
     mover_spec = compiled.specs[mover]
-    if mover_spec.win_type in ("line", "group", "connect"):
+    if mover_spec.win_type in ("line", "group", "connect", "expr"):
         mover_board = p0 if mover == 0 else p1
-        if _has_win(compiled, mover_board, mover):
+        if _has_win(compiled, mover_board, mover, full_p0=p0, full_p1=p1):
             immediate = (1 - mover) if mover_spec.misere else mover
 
     result = _make_result(
@@ -887,18 +999,33 @@ def initial_state(compiled: CompiledRules) -> State:
         p1 = 0
         for bb in pieces1:
             p1 |= bb
-        st = State(p0, p1, 0, 0, (), ONGOING, tuple(pieces0), tuple(pieces1))
-        if not _compute_actions(compiled, st):
-            st = State(p0, p1, 0, 0, (), 1, tuple(pieces0), tuple(pieces1))
+        pieces0_t, pieces1_t = tuple(pieces0), tuple(pieces1)
+        result = ONGOING
+        for pl in (0, 1):
+            spec = compiled.specs[pl]
+            if spec.win_type in ("line", "group", "connect", "expr"):
+                board = p0 if pl == 0 else p1
+                if _has_win(
+                    compiled, board, pl, pieces0_t, pieces1_t, full_p0=p0, full_p1=p1
+                ):
+                    result = (1 - pl) if spec.misere else pl
+                    break
+        st = State(p0, p1, 0, 0, (), result, pieces0_t, pieces1_t)
+        if result == ONGOING and not _compute_actions(compiled, st):
+            if compiled.royal_check:
+                result = 1 if piece_royal_attacked(compiled, 0, pieces0_t, pieces1_t) else DRAW
+            else:
+                result = 1
+            st = State(p0, p1, 0, 0, (), result, pieces0_t, pieces1_t)
         return st
     p0, p1 = initial_bitboards(compiled.rs)
     key0 = position_key(compiled, p0, p1, 0)
     st = State(p0, p1, 0, 0, (key0,), ONGOING)
     result = ONGOING
-    if compiled.win_type in ("line", "group", "connect"):
-        if _has_win(compiled, p0, 0):
+    if compiled.win_type in ("line", "group", "connect", "expr"):
+        if _has_win(compiled, p0, 0, full_p0=p0, full_p1=p1):
             result = 1 if compiled.specs[0].misere else 0
-        elif _has_win(compiled, p1, 1):
+        elif _has_win(compiled, p1, 1, full_p0=p0, full_p1=p1):
             result = 0 if compiled.specs[1].misere else 1
     if result == ONGOING:
         full = (p0 | p1) == compiled.unblocked_mask

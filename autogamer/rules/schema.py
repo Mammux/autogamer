@@ -20,8 +20,10 @@ Cells are indexed row-major (y * width + x) with y = 0 at the top row.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+from .expr import canonical_expr, describe_expr, validate_expr
 
 MIN_SIZE = 3
 MAX_SIZE = 8
@@ -29,7 +31,7 @@ MAX_CELLS = 64
 MAX_CLASSIC_SIZE = 6
 
 DIRECTIONS = ("h", "v", "d1", "d2")
-WIN_TYPES = ("line", "group", "majority", "royal", "area", "connect")
+WIN_TYPES = ("line", "group", "majority", "royal", "area", "connect", "expr")
 KO_RULES = ("simple", "superko", "none")
 PLACEMENTS = ("any", "adjacent_own", "adjacent_stones", "gravity")
 MOVEMENTS = ("step", "king", "slide", "queen", "any")
@@ -53,6 +55,7 @@ class PlayerRules:
     placement: str | None = "any"
     movement: str | None = None
     capture: str | None = None
+    expr: dict[str, Any] | None = field(default=None, hash=False, compare=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +111,9 @@ class Ruleset:
     ko_rule: str = "simple"
     allow_suicide: bool = False
     passes_to_end: int = 2
+    # piece-mode check/royal-safety option and generic objective expression
+    royal_check: bool = False
+    expr: dict[str, Any] | None = field(default=None, hash=False, compare=True)
 
     @property
     def n_cells(self) -> int:
@@ -118,7 +124,7 @@ class Ruleset:
 
 
 def player_rules_to_dict(spec: PlayerRules) -> dict[str, Any]:
-    return {
+    out = {
         "win_type": spec.win_type,
         "k": spec.k,
         "directions": list(spec.directions),
@@ -128,6 +134,9 @@ def player_rules_to_dict(spec: PlayerRules) -> dict[str, Any]:
         "movement": spec.movement,
         "capture": spec.capture,
     }
+    if spec.expr is not None:
+        out["expr"] = spec.expr
+    return out
 
 
 def player_rules_from_dict(d: dict[str, Any]) -> PlayerRules:
@@ -140,10 +149,12 @@ def player_rules_from_dict(d: dict[str, Any]) -> PlayerRules:
         "placement",
         "movement",
         "capture",
+        "expr",
     }
     unknown = set(d) - allowed
     if unknown:
         raise ValueError(f"unknown player rules fields: {sorted(unknown)}")
+    expr = d.get("expr")
     return PlayerRules(
         win_type=str(d.get("win_type", "line")),
         k=int(d.get("k", 3)),
@@ -153,6 +164,7 @@ def player_rules_from_dict(d: dict[str, Any]) -> PlayerRules:
         placement=d.get("placement", "any"),
         movement=d.get("movement"),
         capture=d.get("capture"),
+        expr=canonical_expr(expr) if expr is not None else None,
     )
 
 
@@ -166,6 +178,7 @@ def _shared_spec(rs: Ruleset) -> PlayerRules:
         placement=rs.placement,
         movement=rs.movement,
         capture=rs.capture,
+        expr=rs.expr,
     )
 
 
@@ -262,6 +275,10 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
         directions = ()
         group_diagonal = False
         spec = replace(spec, misere=False)
+    elif win_type == "expr":
+        k = 0
+        directions = ()
+        group_diagonal = False
     elif win_type == "group":
         directions = ()
     elif win_type == "line":
@@ -273,6 +290,7 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
         movement = None
     elif mode == "move":
         placement = None
+    expr = canonical_expr(spec.expr) if spec.expr is not None else None
     return replace(
         spec,
         k=k,
@@ -280,13 +298,14 @@ def _normalize_spec(spec: PlayerRules, mode: str) -> PlayerRules:
         group_diagonal=bool(group_diagonal),
         placement=placement,
         movement=movement,
+        expr=expr,
     )
 
 
 def _normalize_objective_fields(
     win_type: str, k: int, directions: tuple[str, ...], group_diagonal: bool, misere: bool
 ) -> tuple[int, tuple[str, ...], bool, bool]:
-    if win_type in ("majority", "area", "royal", "connect"):
+    if win_type in ("majority", "area", "royal", "connect", "expr"):
         k = 0
         directions = ()
         group_diagonal = False
@@ -330,6 +349,8 @@ def normalize(rs: Ruleset) -> Ruleset:
             ko_rule=str(rs.ko_rule),
             allow_suicide=bool(rs.allow_suicide),
             passes_to_end=int(rs.passes_to_end),
+            royal_check=False,
+            expr=None,
         )
     if rs.mode == "pieces" or rs.pieces:
         pieces = tuple(sorted((_normalize_piece(p) for p in rs.pieces), key=lambda p: p.id))
@@ -337,10 +358,11 @@ def normalize(rs: Ruleset) -> Ruleset:
             sorted((int(pl), int(cell), str(pid)) for pl, cell, pid in rs.initial_pieces)
         )
         if rs.mode == "pieces":
-            win_type = rs.win_type if rs.win_type in ("royal", "line", "group", "majority", "connect") else "royal"
+            win_type = rs.win_type if rs.win_type in ("royal", "line", "group", "majority", "connect", "expr") else "royal"
             k, dirs, gd, misere = _normalize_objective_fields(
                 win_type, rs.k, rs.directions, rs.group_diagonal, rs.misere
             )
+            expr = canonical_expr(rs.expr) if rs.expr is not None else None
             return replace(
                 rs,
                 blocked=blocked,
@@ -363,6 +385,8 @@ def normalize(rs: Ruleset) -> Ruleset:
                 ko_rule="simple",
                 allow_suicide=False,
                 passes_to_end=2,
+                royal_check=bool(rs.royal_check),
+                expr=expr,
             )
         return replace(rs, blocked=blocked, pieces=pieces, initial_pieces=initial_pieces)
     initial = rs.initial
@@ -387,6 +411,8 @@ def normalize(rs: Ruleset) -> Ruleset:
         initial=initial,
         p0_rules=p0_rules,
         p1_rules=p1_rules,
+        royal_check=False,
+        expr=spec0.expr,
     )
 
 
@@ -405,6 +431,7 @@ def with_player_rules(rs: Ruleset, spec0: PlayerRules, spec1: PlayerRules) -> Ru
             capture=spec0.capture,
             p0_rules=spec0,
             p1_rules=spec1,
+            expr=spec0.expr,
         )
     )
 
@@ -441,6 +468,10 @@ def ruleset_to_dict(rs: Ruleset) -> dict[str, Any]:
         d["ko_rule"] = rs.ko_rule
         d["allow_suicide"] = rs.allow_suicide
         d["passes_to_end"] = rs.passes_to_end
+    if rs.expr is not None:
+        d["expr"] = rs.expr
+    if rs.mode == "pieces" and rs.royal_check:
+        d["royal_check"] = True
     return d
 
 
@@ -470,6 +501,8 @@ def ruleset_from_dict(d: dict[str, Any]) -> Ruleset:
         "ko_rule",
         "allow_suicide",
         "passes_to_end",
+        "royal_check",
+        "expr",
     }
     unknown = set(d) - known
     if unknown:
@@ -508,6 +541,8 @@ def ruleset_from_dict(d: dict[str, Any]) -> Ruleset:
         ko_rule=str(d.get("ko_rule", "simple")),
         allow_suicide=bool(d.get("allow_suicide", False)),
         passes_to_end=int(d.get("passes_to_end", 2)),
+        royal_check=bool(d.get("royal_check", False)),
+        expr=canonical_expr(d["expr"]) if d.get("expr") is not None else None,
     )
     return normalize(rs)
 
@@ -524,6 +559,8 @@ def _objective_label(spec: PlayerRules) -> str:
         text = f"group>={spec.k}{'(8)' if spec.group_diagonal else '(4)'}"
     elif spec.win_type == "connect":
         text = "connect edges"
+    elif spec.win_type == "expr":
+        text = f"expr[{describe_expr(spec.expr) if spec.expr else 'missing'}]"
     else:
         text = "majority"
     if spec.misere:
@@ -543,9 +580,10 @@ def summary(rs: Ruleset) -> str:
         ids = ",".join(p.id for p in rs.pieces)
         royals = sum(1 for p in rs.pieces if p.royal)
         obj = "royal-capture" if rs.win_type == "royal" else f"{rs.win_type}-goal"
+        check = " check" if rs.royal_check else ""
         return (
             f"{rs.width}x{rs.height} {obj} pieces=[{ids}] royals={royals} "
-            f"start={len(rs.initial_pieces)} mode=pieces max_turns={rs.max_turns}"
+            f"start={len(rs.initial_pieces)} mode=pieces{check} max_turns={rs.max_turns}"
         )
     bits = [f"{rs.width}x{rs.height}"]
     if rs.blocked:
@@ -556,6 +594,8 @@ def summary(rs: Ruleset) -> str:
         bits.append(f"group>={rs.k}{'(8)' if rs.group_diagonal else '(4)'}")
     elif rs.win_type == "connect":
         bits.append("connect(X top-bottom, O left-right)")
+    elif rs.win_type == "expr":
+        bits.append(f"expr-goal[{describe_expr(rs.expr) if rs.expr else 'missing'}]")
     else:
         bits.append("majority")
     if rs.misere:

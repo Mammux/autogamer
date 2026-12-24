@@ -147,6 +147,17 @@ def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
                 f"rule complexity: {cx.get('label')} (score {cx.get('score')}, "
                 f"features {', '.join(cx.get('features') or []) or 'none'})"
             )
+        rp = d.get("rule_program")
+        if rp:
+            lines.append(
+                f"rule program: {rp.get('schema')} v{rp.get('version')} hash={rp.get('hash')}"
+            )
+        triggers = (d.get("rule_usage") or {}).get("triggers_declared")
+        if triggers:
+            fired = (d.get("rule_usage") or {}).get("triggers_fired") or []
+            lines.append(
+                f"program triggers: fired {', '.join(fired) or 'none'} of {', '.join(triggers)}"
+            )
     return "\n".join(lines)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .expr import count_nodes
 from .schema import Ruleset, effective_player_rules, normalize
 
 
@@ -45,6 +46,12 @@ def rule_complexity(rs: Ruleset) -> dict[str, Any]:
         if len(rs.initial_pieces) > 4:
             score += 1
             features.append("large_setup")
+        if rs.royal_check:
+            score += 1
+            features.append("royal_check")
+        if rs.win_type == "expr" and rs.expr is not None:
+            score += min(3, 1 + count_nodes(rs.expr) // 4)
+            features.append(f"objective_expr:{count_nodes(rs.expr)}")
     else:
         s0 = effective_player_rules(rs, 0)
         s1 = effective_player_rules(rs, 1)
@@ -73,6 +80,9 @@ def rule_complexity(rs: Ruleset) -> dict[str, Any]:
         if rs.win_type == "connect":
             score += 1
             features.append("connect")
+        if rs.win_type == "expr" and spec.expr is not None:
+            score += min(3, 1 + count_nodes(spec.expr) // 4)
+            features.append(f"objective_expr:{count_nodes(spec.expr)}")
         if rs.win_type == "group":
             score += 1
             features.append(f"group>={rs.k}")

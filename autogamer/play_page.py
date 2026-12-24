@@ -21,6 +21,8 @@ from autogamer.rules import (
     ruleset_hash,
     ruleset_to_dict,
 )
+from autogamer.rules.expr import describe_expr
+from autogamer.rules.program import compile_program, program_from_ruleset
 from autogamer.rules.schema import PlayerRules, summary
 from autogamer.search.store import RunStore
 
@@ -48,6 +50,11 @@ def _goal_text(spec: PlayerRules) -> str:
         text = (
             "connect your stones from one edge to the opposite edge "
             "(X links top to bottom; O links left to right)"
+        )
+    elif spec.win_type == "expr":
+        text = (
+            "satisfy the custom objective: "
+            + (describe_expr(spec.expr) if spec.expr else "missing expression")
         )
     else:
         text = "have more stones than your opponent when the game ends"
@@ -125,6 +132,12 @@ def _piece_rules_bullets(rs: Ruleset) -> list[str]:
         "Landing on an opponent's piece captures it when that pattern allows capture; pieces "
         "cannot jump over or land on friendly pieces (unless the pattern is a leap)."
     )
+    if rs.royal_check:
+        bullets.append(
+            "<strong>Check:</strong> a move that leaves your royal piece attacked is illegal. "
+            "If a player has no legal move while in check, that is checkmate and the opponent wins; "
+            "having no legal move while not in check is stalemate and a draw."
+        )
     setup = []
     if rs.blocked:
         setup.append(f"{len(rs.blocked)} blocked square" + ("s" if len(rs.blocked) != 1 else ""))
@@ -135,6 +148,8 @@ def _piece_rules_bullets(rs: Ruleset) -> list[str]:
         end_bits.append("completing the line or group wins immediately (unless misère, where it loses)")
     elif spec.win_type == "connect":
         end_bits.append("connecting your two edges wins immediately")
+    elif spec.win_type == "expr":
+        end_bits.append("satisfying the custom objective wins immediately")
     if has_royal:
         end_bits.append("capturing a royal piece wins immediately")
     if spec.win_type == "majority":
@@ -142,7 +157,12 @@ def _piece_rules_bullets(rs: Ruleset) -> list[str]:
             "when the game ends (move limit or no legal moves), the player with more pieces wins "
             "(misère reverses this); ties are draws"
         )
-    end_bits.append("a player with no legal moves loses")
+    if rs.royal_check:
+        end_bits.append(
+            "a player with no legal moves in check loses (checkmate); no legal moves without check is stalemate (draw)"
+        )
+    else:
+        end_bits.append("a player with no legal moves loses")
     if spec.win_type == "majority":
         end_bits.append(f"reaching the {rs.max_turns}-ply limit resolves by piece count")
     else:
@@ -348,6 +368,12 @@ def _rules_bullets(rs: Ruleset) -> list[str]:
             end_bits.append("a full board without a winner is a draw")
         else:
             end_bits.append("a player with no legal moves loses")
+    elif rs.win_type == "expr":
+        end_bits.append("satisfying the custom objective wins immediately (unless misère, where it loses)")
+        if not any_movement:
+            end_bits.append("a full board without a winner is a draw")
+        else:
+            end_bits.append("a player with no legal moves loses")
     elif rs.win_type == "connect":
         end_bits.append("connecting your two edges wins immediately")
         if not any_movement:
@@ -380,6 +406,9 @@ def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
     title = f"Play · {record.get('summary', summary(rs))}"
     rules_html = "".join(f"<li>{b}</li>" for b in _rules_bullets(rs))
     ruleset_json = json.dumps(ruleset_to_dict(rs), sort_keys=True).replace("</", "<\\/")
+    plan_json = json.dumps(
+        compile_program(program_from_ruleset(rs)), sort_keys=True
+    ).replace("</", "<\\/")
     page = _TEMPLATE
     replacements = {
         "__TITLE__": _esc(title),
@@ -388,6 +417,7 @@ def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
         "__SUMMARY__": _esc(record.get("summary", summary(rs))),
         "__RULES_HTML__": rules_html,
         "__RULESET_JSON__": ruleset_json,
+        "__RULE_PLAN_JSON__": plan_json,
         "__CSS__": _CSS,
         "__ENGINE_JS__": PLAY_ENGINE_JS,
         "__APP_JS__": PLAY_APP_JS,
@@ -515,7 +545,10 @@ PLAY_ENGINE_JS = r"""
       passAction: -1, pieceIds: [], pieceRoyal: [],
       pieceLeapers: [[], []], pieceRays: [[], []],
       koRule: rs.ko_rule || "simple", komi: Number(rs.komi || 0),
-      allowSuicide: !!rs.allow_suicide, passesToEnd: Number(rs.passes_to_end || 2)
+      allowSuicide: !!rs.allow_suicide, passesToEnd: Number(rs.passes_to_end || 2),
+      royalCheck: !!rs.royal_check,
+      plan: (typeof root !== "undefined" && root.__RULE_PLAN__) ? root.__RULE_PLAN__ : null,
+      lineWindowsCache: {}
     };
     for (var bi = 0; bi < rs.blocked.length; bi++) game.blocked[rs.blocked[bi]] = true;
     for (var c = 0; c < N; c++) {
@@ -666,9 +699,377 @@ PLAY_ENGINE_JS = r"""
     return null;
   }
 
-  function hasWin(game, board, player) {
+  // ---- generic rule-expression bytecode VM --------------------------------
+
+  function lineWindowsFor(game, k, directions) {
+    var key = String(k) + ":" + directions.slice().sort().join(",");
+    if (game.lineWindowsCache[key]) return game.lineWindowsCache[key];
+    var out = [];
+    var W = game.W, H = game.H;
+    for (var di = 0; di < directions.length; di++) {
+      var vec = DIR_VECTORS[directions[di]];
+      if (!vec) continue;
+      var dx = vec[0], dy = vec[1];
+      for (var y = 0; y < H; y++) {
+        for (var x = 0; x < W; x++) {
+          var cells = [], ok = true;
+          for (var i = 0; i < k; i++) {
+            var nx = x + i * dx, ny = y + i * dy;
+            if (nx < 0 || nx >= W || ny < 0 || ny >= H) { ok = false; break; }
+            var c = ny * W + nx;
+            if (game.blocked[c]) { ok = false; break; }
+            cells.push(c);
+          }
+          if (ok) out.push(cells);
+        }
+      }
+    }
+    game.lineWindowsCache[key] = out;
+    return out;
+  }
+
+  function ruleLine(game, board, player, k, directions) {
+    var stone = player + 1;
+    var wins = lineWindowsFor(game, Number(k), directions || []);
+    for (var i = 0; i < wins.length; i++) {
+      var all = true;
+      for (var j = 0; j < wins[i].length; j++) {
+        if (board[wins[i][j]] !== stone) { all = false; break; }
+      }
+      if (all) return true;
+    }
+    return false;
+  }
+
+  function ruleGroup(game, board, player, k, diagonal) {
+    var stone = player + 1;
+    var seen = {}, nbrs = diagonal ? game.king : game.ortho;
+    for (var c = 0; c < game.N; c++) {
+      if (board[c] !== stone || seen[c]) continue;
+      var stack = [c], size = 0;
+      seen[c] = true;
+      while (stack.length) {
+        var cur = stack.pop();
+        size++;
+        if (size >= Number(k)) return true;
+        var nn = nbrs[cur];
+        for (var t = 0; t < nn.length; t++) {
+          if (board[nn[t]] === stone && !seen[nn[t]]) { seen[nn[t]] = true; stack.push(nn[t]); }
+        }
+      }
+    }
+    return false;
+  }
+
+  function ruleConnect(game, board, player, source, target) {
+    var stone = player + 1, W = game.W, H = game.H;
+    var starts = [];
+    function onEdge(cell, edge) {
+      var x = cell % W, y = Math.floor(cell / W);
+      if (edge === "top") return y === 0;
+      if (edge === "bottom") return y === H - 1;
+      if (edge === "left") return x === 0;
+      if (edge === "right") return x === W - 1;
+      return false;
+    }
+    for (var c = 0; c < game.N; c++) {
+      if (board[c] === stone && onEdge(c, source)) starts.push(c);
+    }
+    if (!starts.length) return false;
+    var seen = {}, queue = starts.slice();
+    for (var si = 0; si < starts.length; si++) seen[starts[si]] = true;
+    var head = 0;
+    while (head < queue.length) {
+      var cur = queue[head++];
+      if (onEdge(cur, target)) return true;
+      var nn = game.ortho[cur];
+      for (var t = 0; t < nn.length; t++) {
+        var nb = nn[t];
+        if (board[nb] === stone && !seen[nb]) { seen[nb] = true; queue.push(nb); }
+      }
+    }
+    return false;
+  }
+
+  function ruleRing(game, board, player) {
+    var stone = player + 1, W = game.W, H = game.H;
+    var seen = {}, queue = [];
+    function pushStart(c) {
+      if (board[c] !== stone && !seen[c]) { seen[c] = true; queue.push(c); }
+    }
+    for (var x = 0; x < W; x++) { pushStart(x); pushStart((H - 1) * W + x); }
+    for (var y = 0; y < H; y++) { pushStart(y * W); pushStart(y * W + W - 1); }
+    var head = 0;
+    while (head < queue.length) {
+      var cur = queue[head++];
+      var nn = game.ortho[cur];
+      for (var t = 0; t < nn.length; t++) {
+        var nb = nn[t];
+        if (board[nb] !== stone && !seen[nb]) { seen[nb] = true; queue.push(nb); }
+      }
+    }
+    for (var c = 0; c < game.N; c++) {
+      if (!game.blocked[c] && board[c] !== stone && !seen[c]) return true;
+    }
+    return false;
+  }
+
+  function ruleAreaScore(game, board, player) {
+    var mine = player + 1, theirs = 1 - player + 1;
+    var score = 0, remaining = {}, queue = [];
+    for (var c = 0; c < game.N; c++) {
+      if (game.blocked[c]) continue;
+      if (board[c] === mine) score++;
+      else if (board[c] === 0) remaining[c] = true;
+    }
+    for (var start = 0; start < game.N; start++) {
+      if (!remaining[start]) continue;
+      delete remaining[start];
+      queue = [start];
+      var region = 0, touchesMine = false, touchesTheirs = false, head = 0;
+      while (head < queue.length) {
+        var cur = queue[head++];
+        region++;
+        var nn = game.ortho[cur];
+        for (var t = 0; t < nn.length; t++) {
+          var nb = nn[t];
+          if (game.blocked[nb]) continue;
+          if (board[nb] === mine) touchesMine = true;
+          else if (board[nb] === theirs) touchesTheirs = true;
+          else if (remaining[nb]) { delete remaining[nb]; queue.push(nb); }
+        }
+      }
+      if (touchesMine && !touchesTheirs) score += region;
+    }
+    return score;
+  }
+
+  function ruleRoyalAttacked(game, board, pieceType, player) {
+    if (!game.pieceMode || !pieceType) return false;
+    var royal = {}, anyRoyal = false;
+    for (var c = 0; c < game.N; c++) {
+      var t = pieceType[c];
+      if (board[c] === player + 1 && t >= 0 && game.pieceRoyal[t]) {
+        royal[c] = true;
+        anyRoyal = true;
+      }
+    }
+    if (!anyRoyal) return false;
+    var attacker = 1 - player, oppStone = attacker + 1;
+    var lepP = game.pieceLeapers[attacker], rayP = game.pieceRays[attacker];
+    for (var src = 0; src < game.N; src++) {
+      if (board[src] !== oppStone) continue;
+      var at = pieceType[src];
+      if (at < 0) continue;
+      var leps = lepP[at][src];
+      for (var li = 0; li < leps.length; li++) {
+        var e = leps[li];
+        if (e[2] && royal[e[0]]) return true;
+      }
+      var rays = rayP[at][src];
+      for (var ri = 0; ri < rays.length; ri++) {
+        var cells = rays[ri][0], allowC = rays[ri][2];
+        for (var ci = 0; ci < cells.length; ci++) {
+          var dst = cells[ci];
+          if (board[dst] !== 0) {
+            if (allowC && royal[dst]) return true;
+            break;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function simulatePieceMove(game, state, action) {
+    var N = game.N;
+    var q = action - N, src = Math.floor(q / N), dst = q % N;
+    var b = state.board.slice(), pt = state.pieceType.slice();
+    var mover = state.turn, mine = mover + 1;
+    var t = pt[src];
+    b[src] = 0;
+    pt[src] = -1;
+    b[dst] = mine;
+    pt[dst] = t;
+    return { board: b, pieceType: pt };
+  }
+
+  function ruleCellOwner(board, cell) {
+    if (board[cell] === 1) return 0;
+    if (board[cell] === 2) return 1;
+    return -1;
+  }
+
+  function ruleCallPrimitive(game, name, args, env, ctx) {
+    var board = ctx.board, player = env.player;
+    if (name === "line") return ruleLine(game, board, Number(args[0]), Number(args[1]), args[2] || []);
+    if (name === "group") return ruleGroup(game, board, Number(args[0]), Number(args[1]), !!args[2]);
+    if (name === "connect") return ruleConnect(game, board, Number(args[0]), String(args[1]), String(args[2]));
+    if (name === "ring") return ruleRing(game, board, Number(args[0]));
+    if (name === "stone_count") {
+      var stone = Number(args[0]) + 1, cnt = 0;
+      for (var c = 0; c < game.N; c++) if (board[c] === stone) cnt++;
+      return cnt;
+    }
+    if (name === "piece_count") {
+      var pl = Number(args[0]);
+      if (!ctx.pieceType) return ruleCallPrimitive(game, "stone_count", [args[0]], env, ctx);
+      var idx = game.pieceIds.indexOf(String(args[1]));
+      if (idx < 0) return 0;
+      var c2 = 0;
+      for (var c3 = 0; c3 < game.N; c3++) {
+        if (board[c3] === pl + 1 && ctx.pieceType[c3] === idx) c2++;
+      }
+      return c2;
+    }
+    if (name === "area_score") return ruleAreaScore(game, board, Number(args[0]));
+    if (name === "royal_count") {
+      var pl2 = Number(args[0]), rc = 0;
+      if (!ctx.pieceType) return 0;
+      for (var c4 = 0; c4 < game.N; c4++) {
+        var pt4 = ctx.pieceType[c4];
+        if (board[c4] === pl2 + 1 && pt4 >= 0 && game.pieceRoyal[pt4]) rc++;
+      }
+      return rc;
+    }
+    if (name === "royal_attacked") {
+      return ruleRoyalAttacked(game, board, ctx.pieceType, Number(args[0]));
+    }
+    if (name === "has_legal_move") {
+      if (!ctx.state) return false;
+      var probe = {};
+      for (var key in ctx.state) probe[key] = ctx.state[key];
+      probe.turn = Number(args[0]);
+      probe.result = null;
+      probe.board = board;
+      probe.pieceType = ctx.pieceType;
+      return legalActions(game, probe).length > 0;
+    }
+    if (name === "cell_owner") return ruleCellOwner(board, Number(args[0]));
+    if (name === "cell_is_edge") {
+      var cell = Number(args[0]), edge = String(args[1]);
+      var x = cell % game.W, y = Math.floor(cell / game.W);
+      if (edge === "top") return y === 0;
+      if (edge === "bottom") return y === game.H - 1;
+      if (edge === "left") return x === 0;
+      if (edge === "right") return x === game.W - 1;
+      return false;
+    }
+    if (name === "opponent") return 1 - Number(args[0]);
+    throw new Error("unknown rule primitive: " + name);
+  }
+
+  function jsonEq(a, b) {
+    if (a === b) return true;
+    if (typeof a === "object" || typeof b === "object") return JSON.stringify(a) === JSON.stringify(b);
+    return false;
+  }
+
+  function ruleCoreOp(name, args) {
+    if (name === "not") return !args[0];
+    if (name === "and") { for (var i = 0; i < args.length; i++) if (!args[i]) return false; return true; }
+    if (name === "or") { for (var j = 0; j < args.length; j++) if (args[j]) return true; return false; }
+    if (name === "eq") return jsonEq(args[0], args[1]);
+    if (name === "ne") return !jsonEq(args[0], args[1]);
+    if (name === "lt") return args[0] < args[1];
+    if (name === "le") return args[0] <= args[1];
+    if (name === "gt") return args[0] > args[1];
+    if (name === "ge") return args[0] >= args[1];
+    if (name === "add") { var s = 0; for (var k = 0; k < args.length; k++) s += args[k]; return s; }
+    if (name === "sub") { var d = args[0]; for (var m = 1; m < args.length; m++) d -= args[m]; return d; }
+    if (name === "mul") { var p = 1; for (var n = 0; n < args.length; n++) p *= args[n]; return p; }
+    if (name === "if") return args[0] ? args[1] : args[2];
+    return undefined;
+  }
+
+  var CORE_RULE_OPS = { not: 1, and: 1, or: 1, eq: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, add: 1, sub: 1, mul: 1, "if": 1 };
+
+  function ruleDomain(game, name, env, ctx) {
+    var board = ctx.board, out = [];
+    var pl = Number(env.player), opp = 1 - pl;
+    for (var c = 0; c < game.N; c++) {
+      if (game.blocked[c]) continue;
+      var v = board[c];
+      if (name === "cells") out.push(c);
+      else if (name === "empty_cells") { if (v === 0) out.push(c); }
+      else if (name === "own_cells") { if (v === pl + 1) out.push(c); }
+      else if (name === "opp_cells") { if (v === opp + 1) out.push(c); }
+      else if (name === "occupied_cells") { if (v !== 0) out.push(c); }
+    }
+    return out;
+  }
+
+  function evalRuleCode(game, code, env, ctx) {
+    var stack = [];
+    function run(sub, localEnv) {
+      stack = [];
+      for (var i = 0; i < sub.length; i++) {
+        var ins = sub[i], op = ins[0];
+        if (op === "PUSH") stack.push(ins[1]);
+        else if (op === "LOAD") {
+          if (!Object.prototype.hasOwnProperty.call(localEnv, ins[1])) throw new Error("missing var " + ins[1]);
+          stack.push(localEnv[ins[1]]);
+        } else if (op === "CALL") {
+          var name = ins[1], nargs = Number(ins[2]);
+          var args = nargs ? stack.splice(stack.length - nargs, nargs) : [];
+          if (CORE_RULE_OPS[name]) stack.push(ruleCoreOp(name, args));
+          else stack.push(ruleCallPrimitive(game, name, args, localEnv, ctx));
+        } else if (op === "QUANT") {
+          var kind = ins[1], domain = ins[2], vname = ins[3], whereCode = ins[4], bodyCode = ins[5];
+          var items = ruleDomain(game, domain, localEnv, ctx);
+          var values = [];
+          for (var ii = 0; ii < items.length; ii++) {
+            var child = {};
+            for (var kk in localEnv) child[kk] = localEnv[kk];
+            child[vname] = items[ii];
+            if (whereCode !== null && whereCode !== undefined && !run(whereCode, child)) continue;
+            values.push(run(bodyCode, child));
+          }
+          if (kind === "any") {
+            var anyVal = false;
+            for (var a = 0; a < values.length; a++) if (values[a]) { anyVal = true; break; }
+            stack.push(anyVal);
+          } else if (kind === "all") {
+            var allVal = true;
+            for (var b2 = 0; b2 < values.length; b2++) if (!values[b2]) { allVal = false; break; }
+            stack.push(allVal);
+          } else stack.push(values.length);
+        } else {
+          throw new Error("unknown bytecode opcode " + op);
+        }
+      }
+      if (stack.length !== 1) throw new Error("bad stack depth " + stack.length);
+      return stack[0];
+    }
+    return run(code, env);
+  }
+
+  function evalObjectiveExpr(game, board, player, pieceType, turn, ply, state) {
+    var plan = game.plan;
+    if (!plan || !plan.objectives) return false;
+    var env = {
+      player: player, mover: (turn !== undefined && turn !== null) ? turn : player,
+      opponent: 1 - player, turn: (turn !== undefined && turn !== null) ? turn : player,
+      ply: ply || 0
+    };
+    var ctx = { board: board, pieceType: pieceType || null, state: state || null };
+    for (var i = 0; i < plan.objectives.length; i++) {
+      var o = plan.objectives[i];
+      if (o.player !== player || (o.outcome && o.outcome !== "win")) continue;
+      if (String(o.id || "").indexOf("royal_capture") === 0) continue;
+      try {
+        if (evalRuleCode(game, o.code, env, ctx)) return true;
+      } catch (e) { /* ignore malformed/unsupported expression */ }
+    }
+    return false;
+  }
+
+  function hasWin(game, board, player, pieceType, turn, ply, state) {
     var spec = game.specs[player];
     var stone = player + 1;
+    if (spec.win_type === "expr") {
+      return evalObjectiveExpr(game, board, player, pieceType, turn, ply, state);
+    }
     if (spec.win_type === "connect") {
       return connectionPath(game, board, player) !== null;
     }
@@ -884,6 +1285,14 @@ PLAY_ENGINE_JS = r"""
         }
       }
     }
+    if (game.royalCheck) {
+      var safe = [];
+      for (var ai = 0; ai < acts.length; ai++) {
+        var sim = simulatePieceMove(game, state, acts[ai]);
+        if (!ruleRoyalAttacked(game, sim.board, sim.pieceType, state.turn)) safe.push(acts[ai]);
+      }
+      return safe;
+    }
     return acts;
   }
 
@@ -1066,11 +1475,14 @@ PLAY_ENGINE_JS = r"""
         lastMove: null, lastAction: null, lastAffected: [],
         lastFlips: 0, lastRemoved: 0, winningCells: []
       };
-      if (game.rs.win_type === "line" || game.rs.win_type === "group" || game.rs.win_type === "connect") {
-        if (hasWin(game, pb, 0)) pst.result = game.specs[0].misere ? 1 : 0;
-        else if (hasWin(game, pb, 1)) pst.result = game.specs[1].misere ? 0 : 1;
+      if (game.rs.win_type === "line" || game.rs.win_type === "group" || game.rs.win_type === "connect" || game.rs.win_type === "expr") {
+        if (hasWin(game, pb, 0, pt, 0, 0, pst)) pst.result = game.specs[0].misere ? 1 : 0;
+        else if (hasWin(game, pb, 1, pt, 0, 0, pst)) pst.result = game.specs[1].misere ? 0 : 1;
       }
-      if (pst.result === null && legalActions(game, pst).length === 0) pst.result = 1;
+      if (pst.result === null && legalActions(game, pst).length === 0) {
+        if (game.royalCheck) pst.result = ruleRoyalAttacked(game, pb, pt, 0) ? 1 : "draw";
+        else pst.result = 1;
+      }
       return pst;
     }
     var board = initialBoard(game);
@@ -1080,9 +1492,9 @@ PLAY_ENGINE_JS = r"""
       lastMove: null, lastAction: null, lastAffected: [],
       lastFlips: 0, lastRemoved: 0, winningCells: []
     };
-    if (game.rs.win_type === "line" || game.rs.win_type === "group" || game.rs.win_type === "connect") {
-      if (hasWin(game, board, 0)) state.result = game.specs[0].misere ? 1 : 0;
-      else if (hasWin(game, board, 1)) state.result = game.specs[1].misere ? 0 : 1;
+    if (game.rs.win_type === "line" || game.rs.win_type === "group" || game.rs.win_type === "connect" || game.rs.win_type === "expr") {
+      if (hasWin(game, board, 0, null, 0, 0, state)) state.result = game.specs[0].misere ? 1 : 0;
+      else if (hasWin(game, board, 1, null, 0, 0, state)) state.result = game.specs[1].misere ? 0 : 1;
     }
     if (state.result === null) {
       var full = isFull(game, board);
@@ -1123,8 +1535,8 @@ PLAY_ENGINE_JS = r"""
     var result = null, winCells = [];
     if (capturedRoyal) {
       result = mover;
-    } else if (spec.win_type === "line" || spec.win_type === "group" || spec.win_type === "connect") {
-      if (hasWin(game, b, mover)) {
+    } else if (spec.win_type === "line" || spec.win_type === "group" || spec.win_type === "connect" || spec.win_type === "expr") {
+      if (hasWin(game, b, mover, pt, mover, ply, { board: b, pieceType: pt })) {
         result = spec.misere ? opp : mover;
         winCells = winningCells(game, b, mover);
       }
@@ -1133,14 +1545,20 @@ PLAY_ENGINE_JS = r"""
       var full = isFull(game, b);
       if (game.rs.win_type === "majority") {
         var probeM = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history };
-        if (full || ply >= game.maxTurns || legalActions(game, probeM).length === 0) {
+        if (ply >= game.maxTurns || full) {
           result = majorityWinner(game, b);
+        } else if (legalActions(game, probeM).length === 0) {
+          if (game.royalCheck) result = ruleRoyalAttacked(game, b, pt, nextTurn) ? mover : "draw";
+          else result = majorityWinner(game, b);
         }
       } else if (ply >= game.maxTurns) {
         result = "draw";
       } else {
         var probe = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history };
-        if (legalActions(game, probe).length === 0) result = mover;
+        if (legalActions(game, probe).length === 0) {
+          if (game.royalCheck) result = ruleRoyalAttacked(game, b, pt, nextTurn) ? mover : "draw";
+          else result = mover;
+        }
       }
     }
     return {
@@ -1251,8 +1669,8 @@ PLAY_ENGINE_JS = r"""
     var history = state.history.concat([positionKey(b, nextTurn)]);
     var result = null;
     var winCells = [];
-    if (spec.win_type === "line" || spec.win_type === "group" || spec.win_type === "connect") {
-      if (hasWin(game, b, mover)) {
+    if (spec.win_type === "line" || spec.win_type === "group" || spec.win_type === "connect" || spec.win_type === "expr") {
+      if (hasWin(game, b, mover, null, mover, ply, { board: b })) {
         result = spec.misere ? opp : mover;
         winCells = winningCells(game, b, mover);
       }
@@ -2112,6 +2530,7 @@ __CSS__
     </footer>
   </main>
   <script>window.__RULESET_DATA__ = __RULESET_JSON__;</script>
+  <script>window.__RULE_PLAN__ = __RULE_PLAN_JSON__;</script>
   <script>
 __ENGINE_JS__
   </script>

@@ -23,6 +23,12 @@ from autogamer.learn.model import PolicyValueNet
 from autogamer.learn.train import TrainingConfig, TrainingResult, train
 from autogamer.rules import Ruleset, canonical_ruleset, ruleset_hash, ruleset_to_dict
 from autogamer.rules.complexity import rule_complexity
+from autogamer.rules.program import (
+    IR_SCHEMA,
+    IR_SCHEMA_VERSION,
+    program_from_ruleset,
+    program_hash,
+)
 from autogamer.rules.schema import summary
 from autogamer.rules.validate import validate_ruleset
 from .arena import GreedyAgent, NeuralAgent, RandomAgent, play_games
@@ -723,6 +729,11 @@ def evaluate_ruleset(
             "live_modules": [m for m in utilization["declared"] if m not in utilization["dead"]],
             "rule_usage": utilization,
             "complexity": rule_complexity(rs_canon),
+            "rule_program": {
+                "schema": IR_SCHEMA,
+                "version": IR_SCHEMA_VERSION,
+                "hash": program_hash(program_from_ruleset(rs_canon)),
+            },
             "trajectory": traj,
             "random": stats,
             "solver": {
