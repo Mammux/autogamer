@@ -1,9 +1,10 @@
-"""Generate a standalone playable HTML page for any evaluated ruleset.
+"""Generate a standalone playable HTML page for any evaluated rule program.
 
-The page embeds a small generic JavaScript implementation of the ruleset
-grammar (placement, movement, replacement/custodian/flip capture, line/group/
-majority objectives, misere, pie rule, initial setups, blocked cells and
-per-player rules).  It can be played hot-seat or against a small heuristic bot.
+The page embeds a small generic JavaScript implementation of the rule-program
+language (placement, movement, replacement/custodian/flip capture, piece
+movement, Go, line/group/majority objectives, misere, pie rule, initial setups,
+blocked cells and per-player rules).  It can be played hot-seat or against a
+small heuristic bot.
 """
 
 from __future__ import annotations
@@ -19,13 +20,10 @@ from autogamer.rules.program_modules import program_summary
 from autogamer.search.store import RunStore
 
 
-def effective_player_rules(rs: Any, player: int):
-    """Read a player spec from a program view (or convertible authoring record)."""
-    p0 = getattr(rs, "p0_rules", None)
-    p1 = getattr(rs, "p1_rules", None)
-    if p0 is not None or p1 is not None:
-        return p0 if player == 0 else p1
-    return rs
+def _player_view(rs: Any, player: int):
+    """Return the effective player spec from a program view."""
+    spec = getattr(rs, "p0_rules" if player == 0 else "p1_rules", None)
+    return spec if spec is not None else rs
 
 
 class _SpecView:
@@ -184,7 +182,7 @@ def _pattern_description(pat) -> str:
 
 
 def _piece_rules_bullets(rs: Any) -> list[str]:
-    spec = effective_player_rules(rs, 0)
+    spec = _player_view(rs, 0)
     bullets = [f"<strong>Goal:</strong> {_esc(_goal_text(spec))}."]
     has_royal = any(p.royal for p in rs.pieces)
     if has_royal and spec.win_type != "royal":
@@ -241,7 +239,7 @@ def _piece_rules_bullets(rs: Any) -> list[str]:
 
 
 def _go_rules_bullets(rs: Any) -> list[str]:
-    spec = effective_player_rules(rs, 0)
+    spec = _player_view(rs, 0)
     wt = spec.win_type
     komi_txt = f"{rs.komi:g}"
     if wt == "area":
@@ -369,8 +367,8 @@ def _rules_bullets(rs) -> list[str]:
         return _piece_rules_bullets(rs)
     if rs.mode == "go":
         return _go_rules_bullets(rs)
-    s0 = effective_player_rules(rs, 0)
-    s1 = effective_player_rules(rs, 1)
+    s0 = _player_view(rs, 0)
+    s1 = _player_view(rs, 1)
     same = s0 == s1
     bullets: list[str] = []
 
@@ -500,31 +498,31 @@ def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
 
 def generate_play_page(
     run_dir: str,
-    ruleset_hash_value: str,
+    program_hash: str,
     out_path: str | None = None,
 ) -> str:
-    """Write a standalone playable HTML page for ``program_hash_value`` from a run."""
+    """Write a standalone playable HTML page for ``program_hash`` from a run."""
     if not os.path.isdir(run_dir):
         raise FileNotFoundError(f"run directory not found: {run_dir}")
     store = RunStore(run_dir)
     try:
         rec = None
         for fidelity in ("full", "verified", "proxy"):
-            if store.has(ruleset_hash_value, fidelity):
-                rec = store.record_for(ruleset_hash_value, fidelity)
+            if store.has(program_hash, fidelity):
+                rec = store.record_for(program_hash, fidelity)
                 if rec is not None:
                     break
         if rec is None:
-            rec = store.record_for(ruleset_hash_value)
+            rec = store.record_for(program_hash)
     finally:
         store.close()
     if rec is None:
-        raise KeyError(f"no evaluation found for ruleset {ruleset_hash_value}")
+        raise KeyError(f"no evaluation found for program {program_hash}")
     if not rec.get("valid", False):
-        raise ValueError(f"ruleset {ruleset_hash_value} has an invalid evaluation; cannot build a game")
+        raise ValueError(f"program {program_hash} has an invalid evaluation; cannot build a game")
     html_text = render_play_page(rec, run_name=os.path.basename(os.path.normpath(run_dir)))
     if out_path is None:
-        out_path = os.path.join(run_dir, f"play-{ruleset_hash_value}.html")
+        out_path = os.path.join(run_dir, f"play-{program_hash}.html")
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -1653,7 +1651,7 @@ PLAY_ENGINE_JS = r"""
 
   function applyPieceAction(game, state, action) {
     var N = game.N;
-    if (action < N || action >= game.swapAction) throw new Error("piece rulesets only support move actions");
+    if (action < N || action >= game.swapAction) throw new Error("piece programs only support move actions");
     var q = action - N, src = Math.floor(q / N), dst = q % N;
     var mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
     var b = state.board.slice(), pt = state.pieceType.slice();
@@ -1964,11 +1962,11 @@ PLAY_APP_JS = r"""
 (function () {
   "use strict";
   var P = window.AutogamerPlay;
-  var RULESET = window.__RULE_PROGRAM__;
-  var RULESET_HASH = document.getElementById("rulesetHash").textContent;
-  var game = P.createGame(RULESET);
+  var PROGRAM = window.__RULE_PROGRAM__;
+  var PROGRAM_HASH = document.getElementById("programHash").textContent;
+  var game = P.createGame(PROGRAM);
   var HUMAN = 0, BOT = 1;
-  var STORAGE_KEY = "autogamer-play-scores:" + RULESET_HASH;
+  var STORAGE_KEY = "autogamer-play-scores:" + PROGRAM_HASH;
 
   var els = {
     board: document.getElementById("board"),
@@ -1995,7 +1993,7 @@ PLAY_APP_JS = r"""
     exportRatingBtn: document.getElementById("exportRatingBtn"),
     ratingStatus: document.getElementById("ratingStatus")
   };
-  var RATING_KEY = "autogamer-play-rating:" + RULESET_HASH;
+  var RATING_KEY = "autogamer-play-rating:" + PROGRAM_HASH;
 
   var mode = "bot";
   var state = P.createState(game);
@@ -2046,7 +2044,7 @@ PLAY_APP_JS = r"""
     var enjoyment = els.ratingEnjoyment.value === "" ? null : Number(els.ratingEnjoyment.value);
     if (enjoyment !== null && !Number.isFinite(enjoyment)) enjoyment = null;
     return {
-      program_hash: RULESET_HASH,
+      program_hash: PROGRAM_HASH,
       enjoyment: enjoyment,
       would_play_again: !!els.ratingAgain.checked,
       fairness: els.ratingFairness.value || null,
@@ -2075,7 +2073,7 @@ PLAY_APP_JS = r"""
     if (els.ratingVerdict && saved.verdict) els.ratingVerdict.value = saved.verdict;
     if (els.ratingAgain) els.ratingAgain.checked = !!saved.would_play_again;
     if (els.ratingComment && saved.comment) els.ratingComment.value = saved.comment;
-    if (els.ratingStatus) els.ratingStatus.textContent = "Loaded your saved rating for this ruleset.";
+    if (els.ratingStatus) els.ratingStatus.textContent = "Loaded your saved rating for this program.";
   }
 
   function exportRating() {
@@ -2084,7 +2082,7 @@ PLAY_APP_JS = r"""
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
     a.href = url;
-    a.download = "rating-" + RULESET_HASH + ".json";
+    a.download = "rating-" + PROGRAM_HASH + ".json";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2418,7 +2416,7 @@ body {
 h1 { margin: 0; font-size: clamp(1.85rem, 4vw, 2.7rem); line-height: 1.05; letter-spacing: -0.035em; font-weight: 800; }
 h1 .accent { background: linear-gradient(90deg, var(--x) 10%, var(--gold) 90%); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .subtitle { margin: 7px 0 0; color: var(--muted); font-size: 0.95rem; }
-.ruleset-chip { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); padding: 7px 11px; border-radius: 999px; max-width: 100%; overflow-wrap: anywhere; }
+.program-chip { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); padding: 7px 11px; border-radius: 999px; max-width: 100%; overflow-wrap: anywhere; }
 .layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, 0.85fr); gap: 22px; align-items: start; }
 .board-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 22px; padding: 18px; box-shadow: 0 26px 60px rgba(0, 0, 0, 0.36); backdrop-filter: blur(12px); }
 .status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; min-height: 38px; flex-wrap: wrap; }
@@ -2530,9 +2528,9 @@ select:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .rating-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .rating-actions .btn { padding: 7px 12px; font-size: 0.8rem; }
 .rating-status { margin: 9px 0 0; color: var(--faint); font-size: 0.72rem; line-height: 1.45; }
-.ruleset-block { margin-top: 12px; }
-.ruleset-block summary { cursor: pointer; color: var(--faint); font-size: 0.74rem; }
-.ruleset-block pre { margin: 8px 0 0; padding: 10px; background: rgba(8, 15, 28, 0.6); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; font-family: var(--mono); font-size: 0.68rem; line-height: 1.45; color: var(--muted); }
+.program-block { margin-top: 12px; }
+.program-block summary { cursor: pointer; color: var(--faint); font-size: 0.74rem; }
+.program-block pre { margin: 8px 0 0; padding: 10px; background: rgba(8, 15, 28, 0.6); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; font-family: var(--mono); font-size: 0.68rem; line-height: 1.45; color: var(--muted); }
 @media (max-width: 880px) {
   .layout { grid-template-columns: minmax(0, 1fr); }
   .sidebar { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); align-items: start; }
@@ -2567,10 +2565,10 @@ __CSS__
   <main class="shell">
     <header class="topbar">
       <div>
-        <h1>Play <span class="accent">Ruleset</span></h1>
-        <p class="subtitle">A playable page for a ruleset from the autogamer run <strong>__RUN_NAME__</strong></p>
+        <h1>Play <span class="accent">Rule Program</span></h1>
+        <p class="subtitle">A playable page for a rule program from the autogamer run <strong>__RUN_NAME__</strong></p>
       </div>
-      <div class="ruleset-chip" title="Ruleset summary">__SUMMARY__</div>
+      <div class="program-chip" title="Rule program summary">__SUMMARY__</div>
     </header>
 
     <section class="layout">
@@ -2613,7 +2611,7 @@ __CSS__
         <div class="card">
           <h2>How to play</h2>
           <ul class="rules">__RULES_HTML__</ul>
-          <details class="ruleset-block">
+          <details class="program-block">
             <summary>Rule program</summary>
             <pre>__PROGRAM_JSON__</pre>
           </details>
@@ -2668,7 +2666,7 @@ __CSS__
     </section>
 
     <footer class="footer">
-      Autogamer · ruleset <span class="hash" id="rulesetHash">__HASH__</span> · <code>__SUMMARY__</code>
+      Autogamer · program <span class="hash" id="programHash">__HASH__</span> · <code>__SUMMARY__</code>
     </footer>
   </main>
   <script>window.__RULE_PROGRAM__ = __PROGRAM_JSON__;</script>

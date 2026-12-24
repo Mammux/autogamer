@@ -1,4 +1,4 @@
-"""Generic game engine for the ruleset grammar."""
+"""Generic game engine for canonical rule programs."""
 
 from .game import (
     CompiledRules,

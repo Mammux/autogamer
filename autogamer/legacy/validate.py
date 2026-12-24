@@ -345,8 +345,9 @@ def random_playout(compiled, rng: np.random.Generator) -> tuple[Any, int, int, i
 
 def playout_stats(rs: Ruleset, playouts: int = 16, seed: int = 0) -> dict[str, Any]:
     from autogamer.engine.game import DRAW, ONGOING, compile_rules, initial_state, legal_actions
+    from .importer import program_from_ruleset
 
-    compiled = compile_rules(rs)
+    compiled = compile_rules(program_from_ruleset(rs))
     rng = np.random.default_rng(seed)
     st0 = initial_state(compiled)
     lengths: list[int] = []
@@ -387,12 +388,13 @@ def validate_ruleset(
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Structural checks plus cheap playout filters for degenerate games."""
     from autogamer.engine.game import DRAW, ONGOING, compile_rules, initial_state, legal_actions, step
+    from .importer import program_from_ruleset
 
     errors = structural_errors(rs)
     if errors:
         return False, errors, {}
     rs = normalize(rs)
-    compiled = compile_rules(rs)
+    compiled = compile_rules(program_from_ruleset(rs))
     st0 = initial_state(compiled)
     if st0.result != ONGOING:
         return False, ["game is already over at the initial position"], {}

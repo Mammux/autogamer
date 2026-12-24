@@ -410,7 +410,7 @@ def _lineage_html(rec: dict[str, Any], lineage: dict[str, Any] | None) -> str:
             f'<span>{_esc(detail)}</span></div>'
         )
     if mutation.get("type") == "random":
-        return '<div class="lineage"><span class="lineage-label">Lineage</span>random ruleset (no parent)</div>'
+        return '<div class="lineage"><span class="lineage-label">Lineage</span>random program (no parent)</div>'
     return ""
 
 
@@ -424,7 +424,7 @@ def _result_card(
 ) -> str:
     scores = _criteria_scores(rec)
     score = _clamp01(rec.get("score", 0.0))
-    summary = _esc(rec.get("summary", "Unnamed ruleset"))
+    summary = _esc(rec.get("summary", "Unnamed program"))
     program_hash = _esc(rec.get("program_hash", ""))
     solver = (rec.get("descriptors") or {}).get("solver") or {}
     chips = [f'<span class="chip mono">{program_hash}</span>']
@@ -576,8 +576,8 @@ def render_report(
         )
 
     best_score = meta.get("top_score", 0.0)
-    top_label = f"Top {top_count} ruleset" + ("" if top_count == 1 else "s") if top_count else "No rulesets yet"
-    results_heading = f"Top {top_count} rulesets" if not showing_proxy else f"Top {top_count} proxy screens"
+    top_label = f"Top {top_count} program" + ("" if top_count == 1 else "s") if top_count else "No programs yet"
+    results_heading = f"Top {top_count} programs" if not showing_proxy else f"Top {top_count} proxy screens"
     interesting_count = meta.get("interesting", 0)
 
     return f"""<!DOCTYPE html>
@@ -595,9 +595,9 @@ def render_report(
   <main class="page">
     <header class="hero">
       <p class="eyebrow">Autogamer run report</p>
-      <h1>Ruleset <span class="accent">Leaderboard</span></h1>
+      <h1>Rule Program <span class="accent">Leaderboard</span></h1>
       <p class="lede">
-        The best rulesets found in <code>{_esc(run_name)}</code>. Each candidate was trained from scratch
+        The best rule programs found in <code>{_esc(run_name)}</code>. Each candidate was trained from scratch
         with a small self-play network and scored on six criteria. Click any card to unpack its
         measurements, learning curve and lineage.
       </p>
@@ -619,7 +619,7 @@ def render_report(
           <p class="eyebrow">Scoring guide</p>
           <h2 id="criteria-title">What the criteria mean</h2>
         </div>
-        <p class="section-note">Every criterion produces a score from 0 to 1. The weighted score is their sum; a ruleset is marked <strong>interesting</strong> at {threshold:.2f} or above.</p>
+        <p class="section-note">Every criterion produces a score from 0 to 1. The weighted score is their sum; a program is marked <strong>interesting</strong> at {threshold:.2f} or above.</p>
       </div>
       <div class="criteria-grid">{ledger}</div>
     </section>

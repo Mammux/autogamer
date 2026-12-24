@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import Any
+
 DIR_VECTORS = {"h": (1, 0), "v": (0, 1), "d1": (1, 1), "d2": (1, -1)}
 
 
@@ -81,28 +84,70 @@ def line_window_masks_wh(
     return tuple(sorted(set(masks)))
 
 
-def line_window_masks(rs, spec=None) -> tuple[int, ...]:
+def _board_parts(rs: Any) -> tuple[int, int, tuple[int, ...]]:
+    """Accept either a canonical program dict or a legacy Ruleset-like object."""
+    if isinstance(rs, dict):
+        board = rs.get("board") or {}
+        return (
+            int(board.get("width", 3)),
+            int(board.get("height", 3)),
+            tuple(int(c) for c in board.get("blocked") or ()),
+        )
+    return int(rs.width), int(rs.height), tuple(int(c) for c in rs.blocked)
+
+
+def _spec_attr(spec: Any, name: str, default: Any = None) -> Any:
+    if isinstance(spec, dict):
+        return spec.get(name, default)
+    return getattr(spec, name, default)
+
+
+def _player_spec(rs: Any, spec: Any, player: int = 0) -> Any:
+    if spec is not None:
+        return spec
+    if isinstance(rs, dict):
+        players = rs.get("players") or []
+        if not players:
+            return {}
+        return players[min(player, len(players) - 1)]
+    nested = getattr(rs, f"p{player}_rules", None)
+    if nested is not None:
+        return nested
+    return SimpleNamespace(
+        win_type=getattr(rs, "win_type", "line"),
+        k=getattr(rs, "k", 3),
+        directions=getattr(rs, "directions", ("h", "v", "d1", "d2")),
+        group_diagonal=getattr(rs, "group_diagonal", False),
+    )
+
+
+def line_window_masks(rs: Any, spec: Any = None) -> tuple[int, ...]:
     """All unblocked k-cell straight windows for a player's line objective."""
-    if spec is None:
-        from autogamer.legacy.schema import effective_player_rules
-
-        spec = effective_player_rules(rs, 0)
-    if spec.win_type != "line":
+    w, h, blocked = _board_parts(rs)
+    spec = _player_spec(rs, spec, 0)
+    if _spec_attr(spec, "win_type", "line") != "line":
         return ()
-    return line_window_masks_wh(rs.width, rs.height, rs.blocked, spec.k, spec.directions)
+    return line_window_masks_wh(
+        w,
+        h,
+        blocked,
+        int(_spec_attr(spec, "k", 3)),
+        tuple(_spec_attr(spec, "directions", ()) or ()),
+    )
 
 
-def group_components(rs, spec=None) -> list[list[int]]:
+def group_components_wh(
+    w: int, h: int, blocked_cells, group_diagonal: bool
+) -> list[list[int]]:
     """Connected components of unblocked cells (4- or 8-connected)."""
-    if spec is None:
-        from autogamer.legacy.schema import effective_player_rules
-
-        spec = effective_player_rules(rs, 0)
-    w, h = rs.width, rs.height
-    blocked = set(rs.blocked)
+    blocked = set(int(c) for c in blocked_cells)
     seen: set[int] = set()
     comps: list[list[int]] = []
-    nbr = (lambda c: king_neighbors(c, w, h)) if spec.group_diagonal else (lambda c: ortho_neighbors(c, w, h))
+    nbr = (
+        (lambda c: king_neighbors(c, w, h))
+        if group_diagonal
+        else (lambda c: ortho_neighbors(c, w, h))
+    )
     for c in range(w * h):
         if c in blocked or c in seen:
             continue
@@ -118,6 +163,14 @@ def group_components(rs, spec=None) -> list[list[int]]:
                     stack.append(nb)
         comps.append(comp)
     return comps
+
+
+def group_components(rs: Any, spec: Any = None) -> list[list[int]]:
+    """Connected components of unblocked cells (4- or 8-connected)."""
+    w, h, blocked = _board_parts(rs)
+    spec = _player_spec(rs, spec, 0)
+    diag = bool(_spec_attr(spec, "group_diagonal", False))
+    return group_components_wh(w, h, blocked, diag)
 
 
 def initial_bitboards(rs) -> tuple[int, int]:

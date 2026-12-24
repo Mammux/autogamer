@@ -1,4 +1,4 @@
-"""Shared on-disk evaluation cache, keyed by evaluation config fingerprint + ruleset hash."""
+"""Shared on-disk evaluation cache, keyed by evaluation config fingerprint + program hash."""
 
 from __future__ import annotations
 

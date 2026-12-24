@@ -19,37 +19,22 @@ CRITERIA_ORDER = ("depth", "skill", "balance", "decisiveness", "tension", "diver
 
 def descriptor(record: dict[str, Any]) -> str:
     """Coarse structural/behavioural descriptor used as a quality-diversity bin."""
-    prog = record.get("program")
-    if isinstance(prog, dict) and prog.get("board"):
-        board = prog.get("board") or {}
-        setup = prog.get("setup") or {}
-        players = prog.get("players") or []
-        s0 = players[0] if players else {}
-        s1 = players[1] if len(players) > 1 else s0
-        w, h = int(board.get("width", 3)), int(board.get("height", 3))
-        win_type = s0.get("win_type", "line")
-        k = s0.get("k", 0) if win_type != "majority" else "maj"
-        mode = setup.get("mode", "place")
-        has_movement = "no" if mode == "place" else "yes"
-        capture = s0.get("capture") or "none"
-        initial = setup.get("initial", "none")
-        misere = "misere" if s0.get("misere") else "normal"
-        pie = "pie" if setup.get("pie_rule") else "nopie"
-        asymmetric = "asym" if s0 != s1 else "sym"
-    else:
-        rs = record.get("ruleset", record)
-        w, h = int(rs.get("width", 3)), int(rs.get("height", 3))
-        win_type = rs.get("win_type", "line")
-        k = rs.get("k", 0) if win_type != "majority" else "maj"
-        mode = rs.get("mode", "place")
-        has_movement = "no" if mode == "place" else "yes"
-        capture = rs.get("capture") or "none"
-        initial = rs.get("initial", "none")
-        misere = "misere" if rs.get("misere") else "normal"
-        pie = "pie" if rs.get("pie_rule") else "nopie"
-        asymmetric = "asym" if (
-            rs.get("p0_rules") is not None and rs.get("p1_rules") is not None
-        ) else "sym"
+    prog = record.get("program") or {}
+    board = prog.get("board") or {}
+    setup = prog.get("setup") or {}
+    players = prog.get("players") or []
+    s0 = players[0] if players else {}
+    s1 = players[1] if len(players) > 1 else s0
+    w, h = int(board.get("width", 3)), int(board.get("height", 3))
+    win_type = s0.get("win_type", "line")
+    k = s0.get("k", 0) if win_type != "majority" else "maj"
+    mode = setup.get("mode", "place")
+    has_movement = "no" if mode == "place" else "yes"
+    capture = s0.get("capture") or "none"
+    initial = setup.get("initial", "none")
+    misere = "misere" if s0.get("misere") else "normal"
+    pie = "pie" if setup.get("pie_rule") else "nopie"
+    asymmetric = "asym" if s0 != s1 else "sym"
     size = "small" if w * h <= 16 else ("medium" if w * h <= 25 else "large")
 
     d = record.get("descriptors") or {}

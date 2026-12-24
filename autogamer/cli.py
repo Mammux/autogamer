@@ -69,7 +69,7 @@ def _cmd_list_builtins(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    prog = _load_program(args.ruleset)
+    prog = _load_program(args.program)
     print(program_summary(prog))
     print(json.dumps(prog, indent=2, sort_keys=True))
     if getattr(args, "program", False):
@@ -84,7 +84,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    program = _load_program(args.ruleset)
+    program = _load_program(args.program)
     mode = (program.get("setup") or {}).get("mode", "place")
     if mode == "go":
         cfg = go_config(fidelity="proxy" if args.fidelity == "proxy" else "full")
@@ -337,7 +337,7 @@ def _cmd_rate(args: argparse.Namespace) -> int:
             print(f"imported {imported} rating(s)")
         if args.hash:
             if args.hash not in store.known_hashes():
-                print(f"no evaluated ruleset with hash {args.hash}", file=sys.stderr)
+                print(f"no evaluated program with hash {args.hash}", file=sys.stderr)
                 return 1
             rating = {
                 "program_hash": args.hash,
@@ -389,7 +389,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         if result["samples"] == 0:
             print(
                 "No rated evaluations found. Rate games via the play page or "
-                "`autogamer rate <run> <hash> --enjoyment N`, then rerun calibrate.",
+                "`autogamer rate <run> <program_hash> --enjoyment N`, then rerun calibrate.",
                 file=sys.stderr,
             )
             return 1
@@ -478,22 +478,22 @@ def _cmd_migrate_run(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="autogamer", description="Explore board-game rulesets with small self-play models.")
+    p = argparse.ArgumentParser(prog="autogamer", description="Explore board-game rule programs with small self-play models.")
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="command", required=True)
 
-    sp = sub.add_parser("list-builtins", help="list the hand-written seed rulesets")
+    sp = sub.add_parser("list-builtins", help="list the hand-written seed rule programs")
     sp.set_defaults(func=_cmd_list_builtins)
 
-    sp = sub.add_parser("validate", help="validate a ruleset and print random-playout stats")
-    sp.add_argument("ruleset")
+    sp = sub.add_parser("validate", help="validate a rule program and print random-playout stats")
+    sp.add_argument("program", help="builtin name or path to a rule-program JSON file")
     sp.add_argument("--playouts", type=int, default=16)
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--program", action="store_true", help="also print canonical rule-program IR and compiled bytecode plan")
     sp.set_defaults(func=_cmd_validate)
 
-    sp = sub.add_parser("eval", help="fully evaluate one ruleset")
-    sp.add_argument("ruleset", help="builtin name or path to a ruleset JSON file")
+    sp = sub.add_parser("eval", help="fully evaluate one rule program")
+    sp.add_argument("program", help="builtin name or path to a rule-program JSON file")
     sp.add_argument("--fidelity", choices=["full", "proxy"], default="full")
     sp.add_argument("--rounds", type=int, default=None)
     sp.add_argument("--seeds", type=int, default=None)
@@ -505,21 +505,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--verbose", action="store_true")
     sp.set_defaults(func=_cmd_eval)
 
-    sp = sub.add_parser("benchmark", help="evaluate all builtin rulesets and print a ranking table")
+    sp = sub.add_parser("benchmark", help="evaluate all builtin rule programs and print a ranking table")
     sp.add_argument("--fidelity", choices=["full", "proxy"], default="proxy")
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--out", default=None, help="directory for the benchmark JSON")
-    sp.add_argument("--include-pieces", action="store_true", help="also benchmark special-rule rulesets (piece and Go builtins)")
+    sp.add_argument("--include-pieces", action="store_true", help="also benchmark special-rule programs (piece and Go builtins)")
     sp.set_defaults(func=_cmd_benchmark)
 
-    sp = sub.add_parser("search", help="run a time-budgeted ruleset evolution search")
+    sp = sub.add_parser("search", help="run a time-budgeted rule-program evolution search")
     sp.add_argument("--budget", default="5m", help="e.g. 90s, 10m, 2h")
     sp.add_argument("--out", default=None, help="run directory (reuse to resume/add budget)")
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--top", type=int, default=10)
     sp.add_argument("--promote-threshold", type=float, default=None)
     sp.add_argument("--max-candidates", type=int, default=None)
-    sp.add_argument("--builtins", default=None, help="comma-separated subset of builtin seed rulesets")
+    sp.add_argument("--builtins", default=None, help="comma-separated subset of builtin seed rule programs")
     sp.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1), help="parallel evaluation workers")
     sp.add_argument("--cache", default=None, help="shared evaluation cache path (default: per-user cache)")
     sp.add_argument("--no-cache", action="store_true", help="disable the shared evaluation cache")
@@ -548,13 +548,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("run_dir")
     sp.add_argument("--top", type=int, default=20)
     sp.add_argument("--fidelity", choices=["full", "proxy", "verified", "any"], default="full")
-    sp.add_argument("--hash", default=None, help="also print full details for this ruleset hash")
+    sp.add_argument("--hash", default=None, help="also print full details for this program hash")
     sp.add_argument("--all", dest="valid_only", action="store_false", help="include invalid records")
     sp.set_defaults(func=_cmd_show)
 
-    sp = sub.add_parser("play", help="generate a standalone playable HTML page for any evaluated ruleset")
+    sp = sub.add_parser("play", help="generate a standalone playable HTML page for any evaluated program")
     sp.add_argument("run_dir")
-    sp.add_argument("hash", help="ruleset hash from show")
+    sp.add_argument("hash", help="program hash from show")
     sp.add_argument("--out", default=None, help="output HTML path (default: <run_dir>/play-<hash>.html)")
     sp.add_argument("--open", action="store_true", help="open the generated page in the browser")
     sp.set_defaults(func=_cmd_play)
@@ -568,7 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("rate", help="attach human playtest ratings to a run and import/export them")
     sp.add_argument("run_dir")
-    sp.add_argument("hash", nargs="?", default=None, help="ruleset hash to rate")
+    sp.add_argument("hash", nargs="?", default=None, help="program hash to rate")
     sp.add_argument("--enjoyment", type=int, choices=[1, 2, 3, 4, 5], default=None)
     sp.add_argument("--would-play-again", action="store_true")
     sp.add_argument("--fairness", choices=["balanced", "first", "second"], default=None)

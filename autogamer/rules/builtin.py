@@ -1,4 +1,4 @@
-"""Hand-written program-native builtin rulesets used as calibration anchors and search seeds."""
+"""Hand-written program-native builtin rule programs used as calibration anchors and search seeds."""
 
 from __future__ import annotations
 

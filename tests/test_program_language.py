@@ -158,7 +158,77 @@ def test_legacy_importer_and_cli(tmp_path, capsys):
     capsys.readouterr()
 
 
-def test_migrate_legacy_run_database(tmp_path):
+def test_legacy_importer_handles_go_pieces_and_expr_programs():
+    from autogamer.legacy.schema import (
+        MovePattern,
+        PieceDef,
+        Ruleset as LegacyRuleset,
+        normalize as legacy_normalize,
+        ruleset_to_dict,
+    )
+    from autogamer.legacy.validate import validate_ruleset as legacy_validate
+    from autogamer.rules.expr import call, canonical_expr, var
+
+    expr = call("line", var("player"), 3, ["h", "v"])
+    rs_expr = legacy_normalize(
+        LegacyRuleset(
+            width=3, height=3, win_type="expr", expr=expr, mode="place", max_turns=18
+        )
+    )
+    prog_expr = import_ruleset_program(ruleset_to_dict(rs_expr))
+    assert prog_expr["schema"] == "autogamer.rule-ir"
+    assert prog_expr["players"][0]["win_type"] == "expr"
+    assert prog_expr["players"][0]["expr"] == canonical_expr(expr)
+    assert structural_program_errors(prog_expr) == []
+    assert compile_rules(prog_expr).w == 3
+
+    rs_go = legacy_normalize(
+        LegacyRuleset(
+            width=5,
+            height=5,
+            mode="go",
+            komi=0.5,
+            ko_rule="simple",
+            allow_suicide=False,
+            passes_to_end=2,
+            max_turns=100,
+            repetition_limit=None,
+        )
+    )
+    prog_go = program_from_ruleset(rs_go)
+    assert structural_program_errors(prog_go) == []
+    assert prog_go["setup"]["mode"] == "go" and prog_go["setup"]["komi"] == 0.5
+    assert compile_rules(prog_go).go_mode
+
+    king = MovePattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1)))
+    rs_pieces = legacy_normalize(
+        LegacyRuleset(
+            width=4,
+            height=4,
+            mode="pieces",
+            win_type="royal",
+            placement=None,
+            movement=None,
+            capture=None,
+            pieces=(PieceDef("K", (king,), royal=True),),
+            initial_pieces=((0, 0, "K"), (1, 15, "K")),
+            max_turns=40,
+            repetition_limit=None,
+        )
+    )
+    prog_pieces = program_from_ruleset(rs_pieces)
+    assert structural_program_errors(prog_pieces) == []
+    assert [p["id"] for p in prog_pieces["setup"]["pieces"]] == ["K"]
+    assert compile_rules(prog_pieces).piece_mode
+
+    rs_line = legacy_normalize(
+        LegacyRuleset(width=3, height=3, win_type="line", k=3, mode="place", max_turns=18)
+    )
+    ok, errs, _ = legacy_validate(rs_line, playouts=4, seed=0)
+    assert ok, errs
+
+
+def test_migrate_legacy_run_database(tmp_path, capsys):
     old_dir = tmp_path / "old"
     old_dir.mkdir()
     db = old_dir / "state.sqlite"
@@ -206,6 +276,10 @@ def test_migrate_legacy_run_database(tmp_path):
         (old_hash, json.dumps({"ruleset_hash": old_hash, "enjoyment": 4}), 1.0),
     )
     conn.execute(
+        "INSERT INTO lineage(child_hash, parent_hash, mutation) VALUES (?,?,?)",
+        (old_hash, "old-parent-hash", json.dumps({"type": "random"})),
+    )
+    conn.execute(
         "INSERT INTO meta(key, value) VALUES (?, ?)", ("search_config", json.dumps({"seed": 0}))
     )
     conn.commit()
@@ -213,7 +287,8 @@ def test_migrate_legacy_run_database(tmp_path):
 
     new_dir = tmp_path / "new"
     result = migrate_run(str(old_dir), str(new_dir))
-    assert result["records"] == 1 and result["ratings"] == 1
+    assert result["records"] == 1 and result["ratings"] == 1 and result["lineage"] == 1
+    assert result["aliases"] >= 1
     store = RunStore(str(new_dir))
     recs = store.records(fidelity="full")
     assert len(recs) == 1
@@ -223,8 +298,23 @@ def test_migrate_legacy_run_database(tmp_path):
     assert new_rec["program"]["schema"] == "autogamer.rule-ir"
     ratings = store.ratings(program_hash(prog))
     assert len(ratings) == 1 and ratings[0]["program_hash"] == program_hash(prog)
+    lineage = store.lineage(program_hash(prog))
+    assert lineage is not None
+    assert lineage["child_hash"] == program_hash(prog)
+    assert lineage["parent_hash"] == "old-parent-hash"
     assert store.get_meta("search_config") == {"seed": 0}
     store.close()
+
+    # the same migration is available through the CLI
+    cli_dir = tmp_path / "new-cli"
+    from autogamer.cli import main
+
+    assert main(["migrate-run", str(old_dir), "--out", str(cli_dir), "--quiet"]) == 0
+    capsys.readouterr()
+    cli_store = RunStore(str(cli_dir))
+    assert cli_store.count("full") == 1
+    assert cli_store.ratings(program_hash(prog))[0]["program_hash"] == program_hash(prog)
+    cli_store.close()
 
     # opening a legacy DB directly is rejected with a migration hint
     with pytest.raises(RuntimeError, match="migrate-run"):
@@ -233,41 +323,43 @@ def test_migrate_legacy_run_database(tmp_path):
 
 def test_runtime_has_no_legacy_imports():
     root = Path(__file__).resolve().parents[1] / "autogamer"
-    forbidden = {
+    forbidden_modules = (
         "autogamer.legacy",
         "autogamer.rules.schema",
         "autogamer.rules.canonical",
         "autogamer.rules.validate",
         "autogamer.rules.mutate",
-    }
-    allowed = {"cli.py"}  # import/migrate commands import legacy lazily
+    )
+    forbidden_names = {"program_from_ruleset", "ruleset_from_program", "evaluate_ruleset"}
+
+    def _is_forbidden(module: str) -> bool:
+        return any(
+            module == prefix or module.startswith(prefix + ".")
+            for prefix in forbidden_modules
+        )
+
     for path in root.rglob("*.py"):
         if "legacy" in path.parts:
             continue
         rel = path.relative_to(root)
-        src = path.read_text()
-        tree = ast.parse(src)
-        imports = []
-        for node in ast.walk(tree):
+        tree = ast.parse(path.read_text())
+        # The CLI may lazily import the legacy one-way import/migration tools
+        # inside command handlers, but never at module import time.
+        nodes = (
+            [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+            if str(rel) == "cli.py"
+            else list(ast.walk(tree))
+        )
+        bad: list[str] = []
+        for node in nodes:
             if isinstance(node, ast.Import):
-                imports.extend(alias.name for alias in node.names)
+                bad.extend(
+                    alias.name for alias in node.names if _is_forbidden(alias.name)
+                )
             elif isinstance(node, ast.ImportFrom):
-                if node.level == 0 and node.module:
-                    imports.append(node.module)
-        bad = [m for m in imports if m in forbidden or m.startswith("autogamer.rules.")]
-        bad = [
-            m
-            for m in bad
-            if not m.startswith("autogamer.rules.program")
-            and not m.startswith("autogamer.rules.geometry")
-            and not m.startswith("autogamer.rules.expr")
-            and not m.startswith("autogamer.rules.builders")
-            and not m.startswith("autogamer.rules.constants")
-            and not m.startswith("autogamer.rules.complexity")
-            and not m.startswith("autogamer.rules.builtin")
-            and not m.startswith("autogamer.rules.search_mutate")
-            and not m.startswith("autogamer.rules.program_")
-        ]
-        if str(rel) in allowed:
-            bad = [m for m in bad if not m.startswith("autogamer.legacy")]
+                if node.level == 0 and node.module and _is_forbidden(node.module):
+                    bad.append(node.module)
+                for alias in node.names:
+                    if alias.name in forbidden_names:
+                        bad.append(alias.name)
         assert not bad, (str(rel), bad)

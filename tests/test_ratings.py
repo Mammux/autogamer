@@ -79,6 +79,8 @@ def test_normalize_and_summarize_rating():
         normalize_rating({"enjoyment": 3})
     with pytest.raises(ValueError):
         normalize_rating({"program_hash": "x", "fairness": "sideways"})
+    with pytest.raises(ValueError):
+        normalize_rating({"ruleset_hash": "legacy", "enjoyment": 3})
 
 
 def test_calibrate_weights_recovers_enjoyment_direction():

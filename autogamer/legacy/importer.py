@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from autogamer.rules.expr import canonical_expr
 from autogamer.rules.program import IR_SCHEMA, IR_SCHEMA_VERSION, canonical_program
 from autogamer.rules.program_modules import sync_program_modules
 from .schema import (
@@ -13,6 +14,7 @@ from .schema import (
     normalize,
     piece_def_to_dict,
 )
+
 
 def _spec_dict(spec: PlayerRules) -> dict[str, Any]:
     out = {
@@ -28,22 +30,6 @@ def _spec_dict(spec: PlayerRules) -> dict[str, Any]:
     if spec.expr is not None:
         out["expr"] = canonical_expr(spec.expr)
     return out
-
-
-def _objective_expr_for(rs: Ruleset, player: int, spec: PlayerRules) -> dict[str, Any] | None:
-    wt = spec.win_type
-    if wt == "line":
-        return call("line", const(player), const(int(spec.k)), const(list(spec.directions)))
-    if wt == "group":
-        return call("group", const(player), const(int(spec.k)), const(bool(spec.group_diagonal)))
-    if wt == "connect":
-        src, tgt = ("top", "bottom") if player == 0 else ("left", "right")
-        return call("connect", const(player), const(src), const(tgt))
-    if wt == "expr":
-        return canonical_expr(spec.expr) if spec.expr is not None else None
-    if wt == "royal":
-        return call("eq", call("royal_count", const(player)), const(1))
-    return None
 
 
 def program_from_ruleset(rs: Ruleset) -> dict[str, Any]:

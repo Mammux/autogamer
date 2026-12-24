@@ -150,14 +150,8 @@ def _diff_programs(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, A
 
 
 def _record_family(rec: dict[str, Any]) -> str:
-    if rec.get("program"):
-        return program_family(rec["program"])
-    rsd = rec.get("ruleset") or {}
-    if rsd.get("mode") == "go":
-        return "go"
-    if rsd.get("mode") == "pieces":
-        return "pieces"
-    return "classic"
+    program = rec.get("program")
+    return program_family(program) if isinstance(program, dict) else "classic"
 
 
 def parse_budget(text: str | float | int) -> float:

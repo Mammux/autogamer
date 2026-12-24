@@ -86,7 +86,6 @@ def verify_run(
             fut = executor.submit(evaluate_worker, payload)
             inflight[fut] = {
                 "hash": h,
-                "ruleset": rec.get("ruleset"),
                 "program": rec.get("program"),
                 "summary": rec.get("summary", ""),
                 "full_score": float(rec.get("score", 0.0)),

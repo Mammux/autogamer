@@ -9,7 +9,7 @@ import numpy as np
 
 from .expr import canonical_expr, call, const, not_, validate_expr, var
 from .geometry import (
-    group_components,
+    group_components_wh,
     has_connection,
     has_group,
     has_line,
@@ -100,20 +100,7 @@ def _objective_errors(
             errs.append(f"{label}: group k larger than available cells")
         if k <= unblocked:
             diag = bool(spec.get("group_diagonal", False))
-            # reuse group_components via a tiny facade
-            class _R:
-                width = w
-                height = h
-
-            # group_components needs rs.width/height/blocked and spec.group_diagonal
-            class _Spec:
-                pass
-
-            sp = _Spec()
-            sp.group_diagonal = diag
-            rs_proxy = _R()
-            rs_proxy.blocked = tuple(sorted(blocked))
-            if not any(len(c) >= k for c in group_components(rs_proxy, sp)):
+            if not any(len(c) >= k for c in group_components_wh(w, h, blocked, diag)):
                 errs.append(f"{label}: no connected group of size k can exist")
     elif wt == "connect":
         top = any(c not in blocked for c in range(w))

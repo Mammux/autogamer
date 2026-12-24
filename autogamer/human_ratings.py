@@ -16,7 +16,7 @@ def normalize_rating(data: dict[str, Any]) -> dict[str, Any]:
     """Validate and clean one rating record (raises ValueError on bad input)."""
     if not isinstance(data, dict):
         raise ValueError("rating must be a JSON object")
-    h = data.get("program_hash") or data.get("ruleset_hash")
+    h = data.get("program_hash")
     if not isinstance(h, str) or not h.strip():
         raise ValueError("rating needs a non-empty program_hash")
     enjoyment = data.get("enjoyment")
@@ -63,7 +63,7 @@ def normalize_rating(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize_ratings(ratings: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate a list of ratings for one ruleset."""
+    """Aggregate a list of ratings for one rule program."""
     if not ratings:
         return {
             "count": 0,
@@ -120,7 +120,7 @@ def calibrate_weights(
 ) -> dict[str, Any]:
     """Fit criteria weights to human enjoyment ratings with ridge regression.
 
-    ``summaries`` maps ruleset hash to a rating summary containing
+    ``summaries`` maps program hash to a rating summary containing
     ``enjoyment_avg`` (1..5).  Returns normalized non-negative weights plus
     correlations and fit diagnostics; if there is no data, returns empty weights.
     """
