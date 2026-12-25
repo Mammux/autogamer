@@ -6,10 +6,16 @@ from typing import Any
 
 import numpy as np
 
+from .complexity import program_complexity
 from .program import canonical_program, program_hash
 from .program_canonical import canonicalize_program as canonicalize_program_for_search
 from .program_modules import program_summary
-from .program_ops import propose_program_base_mutation, propose_program_crossover
+from .program_mutate import mutate_program
+from .program_ops import (
+    propose_program_base_mutation,
+    propose_program_crossover,
+    propose_program_module_crossover,
+)
 from .program_validate import structural_program_errors
 
 
@@ -51,11 +57,23 @@ def propose_program_mutation(
     operator_weights: dict[str, float] | None = None,
     n_ops: int | None = None,
     max_complexity_score: int | None = 12,
+    module_mutation_prob: float = 0.15,
 ) -> tuple[dict[str, Any], list[str]] | None:
     """Mutate a canonical rule program, returning (new_program, operator_names)."""
     p0 = canonicalize_program_for_search(program)
     h0 = program_hash(p0)
     for _ in range(max_attempts):
+        if rng.random() < float(module_mutation_prob):
+            cand = mutate_program(p0, rng)
+            cand = canonical_program(cand)
+            if program_hash(cand) == h0:
+                continue
+            if max_complexity_score is not None and max_complexity_score >= 0:
+                if program_complexity(cand)["score"] > max_complexity_score:
+                    continue
+            if structural_program_errors(cand):
+                continue
+            return cand, ["module"]
         res = propose_program_base_mutation(
             p0,
             rng,
@@ -96,6 +114,27 @@ def propose_program_recombination(
     return cand
 
 
+def propose_program_module_recombination(
+    parent_a: dict[str, Any],
+    parent_b: dict[str, Any],
+    rng: np.random.Generator,
+    max_complexity_score: int | None = 12,
+) -> dict[str, Any] | None:
+    a = canonicalize_program_for_search(parent_a)
+    b = canonicalize_program_for_search(parent_b)
+    cand = propose_program_module_crossover(
+        a, b, rng, max_complexity_score=max_complexity_score
+    )
+    if cand is None:
+        return None
+    cand = canonicalize_program_for_search(cand)
+    if program_hash(cand) in (program_hash(a), program_hash(b)):
+        return None
+    if structural_program_errors(cand):
+        return None
+    return cand
+
+
 __all__ = [
     "canonicalize_program_for_search",
     "program_family",
@@ -103,6 +142,7 @@ __all__ = [
     "program_is_valid",
     "program_summary",
     "propose_program_mutation",
+    "propose_program_module_recombination",
     "propose_program_recombination",
     "record_program_hash",
 ]

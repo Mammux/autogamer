@@ -27,10 +27,12 @@ from autogamer.rules.search_mutate import (
     canonicalize_program_for_search,
     program_family,
     program_from_record,
+    propose_program_module_recombination,
     propose_program_mutation,
     propose_program_recombination,
 )
 from .archive import Archive, archive_key
+from .coverage import coverage_rarity, coverage_summary, feature_counts as compute_feature_counts, record_features
 from .cache import EvalCache, config_fingerprint
 from .store import RunStore
 from .worker import error_record, evaluate_worker
@@ -70,7 +72,10 @@ class SearchConfig:
     # novelty-driven parent sampling and recombination
     novelty_prob: float = 0.10
     novelty_weight: float = 0.0
+    coverage_prob: float = 0.10
     crossover_prob: float = 0.05
+    module_crossover_prob: float = 0.5
+    module_mutation_prob: float = 0.15
     # island-style subpopulations and periodic migration
     islands: int = 1
     migration_interval_s: float = 60.0
@@ -214,6 +219,7 @@ def run_search(
     known = store.known_hashes()
     n_islands = max(1, int(cfg.islands))
     existing_all = store.records(valid_only=True)
+    feature_counts, _coverage_programs = compute_feature_counts(existing_all)
     loaded_weights = store.get_meta("operator_weights", {}) or {}
     loaded_island_weights = store.get_meta("island_operator_weights", {}) or {}
 
@@ -298,6 +304,7 @@ def run_search(
         "novelty_parents": 0,
         "crossovers": 0,
         "migrations": 0,
+        "coverage_parents": 0,
     }
     model_dir = os.path.join(out_dir, "models")
     cache = EvalCache(cfg.cache_path) if cfg.cache_path else None
@@ -396,6 +403,8 @@ def run_search(
             counted_valid.add(h)
             bkey = archive_key(rec)
             island.bin_counts[bkey] = island.bin_counts.get(bkey, 0) + 1
+            for feat in record_features(rec):
+                feature_counts[feat] = feature_counts.get(feat, 0) + 1
         if fidelity == "proxy":
             counters["proxy"] += 1
             island.proxy_count += 1
@@ -514,6 +523,17 @@ def run_search(
                     probs = weights / weights.sum()
                     parent_rec = entries[int(rng.choice(len(entries), p=probs))]
                     counters["novelty_parents"] += 1
+                elif rng.random() < cfg.coverage_prob:
+                    weights = np.array(
+                        [
+                            max(1e-6, coverage_rarity(e, feature_counts))
+                            for e in entries
+                        ],
+                        dtype=float,
+                    )
+                    probs = weights / weights.sum()
+                    parent_rec = entries[int(rng.choice(len(entries), p=probs))]
+                    counters["coverage_parents"] += 1
                 elif rng.random() < cfg.exploration_prob:
                     # novelty-weighted pick across all archive bins (or the proxy pool
                     # before full incumbents exist): rarer behavioral bins are favoured.
@@ -564,40 +584,59 @@ def run_search(
                     and rng.random() < float(cfg.crossover_prob)
                 ):
                     parent_family = program_family(parent_prog)
-                    mates = [
+                    all_mates = [
                         e
                         for e in entries
                         if record_key(e) != record_key(parent_rec)
-                        and program_family(program_from_record(e)) == parent_family
                     ]
-                    if mates:
-                        mate = mates[int(rng.integers(len(mates)))]
-                        crossed = propose_program_recombination(
+                    crossed = None
+                    mate = None
+                    cross_kind = "crossover"
+                    if all_mates and rng.random() < float(cfg.module_crossover_prob):
+                        mate = all_mates[int(rng.integers(len(all_mates)))]
+                        crossed = propose_program_module_recombination(
                             parent_prog,
                             program_from_record(mate),
                             rng,
                             max_complexity_score=cfg.max_complexity_score,
                         )
                         if crossed is not None:
-                            ch = program_hash(crossed)
-                            if ch not in known:
-                                counters["crossovers"] += 1
-                                return (
-                                    crossed,
-                                    ch,
-                                    record_key(parent_rec),
-                                    {
-                                        "type": "crossover",
-                                        "ops": ["crossover"],
-                                        "parent2_hash": record_key(mate),
-                                    },
-                                )
+                            cross_kind = "module_crossover"
+                    if crossed is None:
+                        mates = [
+                            e
+                            for e in all_mates
+                            if program_family(program_from_record(e)) == parent_family
+                        ]
+                        if mates:
+                            mate = mates[int(rng.integers(len(mates)))]
+                            crossed = propose_program_recombination(
+                                parent_prog,
+                                program_from_record(mate),
+                                rng,
+                                max_complexity_score=cfg.max_complexity_score,
+                            )
+                    if crossed is not None and mate is not None:
+                        ch = program_hash(crossed)
+                        if ch not in known:
+                            counters["crossovers"] += 1
+                            return (
+                                crossed,
+                                ch,
+                                record_key(parent_rec),
+                                {
+                                    "type": cross_kind,
+                                    "ops": ["crossover"],
+                                    "parent2_hash": record_key(mate),
+                                },
+                            )
                 res = propose_program_mutation(
                     parent_prog,
                     rng,
                     operator_weights=island.operator_weights if cfg.adapt_operators else None,
                     n_ops=1 if local else None,
                     max_complexity_score=cfg.max_complexity_score,
+                    module_mutation_prob=float(cfg.module_mutation_prob),
                 )
                 if res is None:
                     continue
@@ -889,7 +928,9 @@ def run_search(
         "archive_bins": total_bins,
         "pareto_front": total_front,
         "novelty_parents": int(counters.get("novelty_parents", 0)),
+        "coverage_parents": int(counters.get("coverage_parents", 0)),
         "crossovers": int(counters.get("crossovers", 0)),
+        "coverage": coverage_summary(store.records(valid_only=True)),
         "islands": island_summary,
         "migrations": int(counters.get("migrations", 0)),
         "operator_weights": (

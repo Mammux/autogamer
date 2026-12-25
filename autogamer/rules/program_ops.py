@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from .complexity import program_complexity
-from .expr import canonical_expr, const, validate_expr
+from .expr import call, canonical_expr, const, validate_expr, var
 from .program import canonical_program, compile_program, program_hash
 from .program_modules import ProgramPlayer, program_players, sync_program_modules
 from .program_mutate import (
@@ -959,81 +959,186 @@ def _objective_fields_of_spec(spec: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _random_advance(ctx: BoardCtx, rng: np.random.Generator) -> dict[str, Any]:
+    kind = int(rng.integers(3))
+    if kind == 0:
+        n = int(rng.integers(2, 11))
+        return {"after_plies": n}
+    if kind == 1:
+        return {"on_capture": True}
+    n = int(rng.integers(2, 13))
+    return {"when": call("ge", var("ply"), const(n))}
+
+
+def _phase_objective_variant(
+    base: dict[str, Any],
+    obj: dict[str, Any],
+    rng: np.random.Generator,
+) -> dict[str, Any] | None:
+    ctx = _board_ctx(base)
+    occupied = _initial_occupied(base)
+    wt = str(obj.get("win_type", "line"))
+    choices = [w for w in ("line", "group", "connect", "goal", "expr", "royal") if w != wt]
+    if not choices:
+        return None
+    nwt = _pick(rng, choices)
+    if nwt == "line":
+        hi = max(3, max(ctx.width, ctx.height))
+        k = int(rng.integers(3, hi + 1))
+        dirs = sorted({_pick(rng, DIRECTIONS) for _ in range(int(rng.integers(1, len(DIRECTIONS) + 1)))})
+        return {
+            "win_type": "line",
+            "k": k,
+            "directions": dirs,
+            "group_diagonal": False,
+            "misere": False,
+            "expr": None,
+        }
+    if nwt == "group":
+        unblocked = max(3, ctx.n_cells - len(ctx.blocked))
+        k = int(rng.integers(3, min(6, unblocked) + 1)) if unblocked >= 3 else 3
+        return {
+            "win_type": "group",
+            "k": k,
+            "directions": [],
+            "group_diagonal": bool(rng.integers(2)),
+            "misere": False,
+            "expr": None,
+        }
+    if nwt == "connect":
+        return {
+            "win_type": "connect",
+            "k": 0,
+            "directions": [],
+            "group_diagonal": False,
+            "misere": False,
+            "expr": None,
+        }
+    if nwt == "goal":
+        gf = _goal_fields(ctx, rng, occupied)
+        if gf is None:
+            return None
+        return gf
+    if nwt == "expr":
+        return {
+            "win_type": "expr",
+            "k": 0,
+            "directions": [],
+            "group_diagonal": False,
+            "misere": False,
+            "expr": random_objective_expr(ctx, rng),
+        }
+    # royal phase objective
+    return {
+        "win_type": "royal",
+        "k": 0,
+        "directions": [],
+        "group_diagonal": False,
+        "misere": False,
+        "expr": None,
+    }
+
+
+def _initial_phase_objective(base: dict[str, Any], spec: dict[str, Any], rng: np.random.Generator) -> dict[str, Any] | None:
+    obj = _objective_fields_of_spec(spec)
+    if obj.get("win_type") in ("majority", "territory", "area"):
+        ctx = _board_ctx(base)
+        obj = {
+            "win_type": "line",
+            "k": max(3, 3),
+            "directions": list(DIRECTIONS),
+            "group_diagonal": False,
+            "misere": False,
+            "expr": None,
+        }
+    if obj.get("win_type") not in ("line", "group", "connect", "goal", "expr", "royal"):
+        return None
+    return obj
+
+
 def _op_phases(base, rng):
     family = _family(base)
     if family == "go":
         return None
     setup = base.get("setup") or {}
+    ctx = _board_ctx(base)
     phases = setup.get("phases")
     if phases:
-        if rng.random() < 0.25:
+        phases = copy.deepcopy(phases)
+        po_by_spec = [list(spec.get("phase_objectives") or []) for spec in base["players"]]
+        if any(len(po) != len(phases) for po in po_by_spec):
+            return None
+        roll = int(rng.integers(100))
+        if roll < 15:
             base["setup"].pop("phases", None)
             for spec in base["players"]:
                 spec.pop("phase_objectives", None)
             return _finish(base)
-        phases = copy.deepcopy(phases)
-        adv_indices = [i for i in range(max(0, len(phases) - 1))]
-        if not adv_indices:
-            return None
-        pi = _pick(rng, adv_indices)
-        adv = dict(phases[pi].get("advance") or {})
-        if rng.random() < 0.5:
-            adv = {"after_plies": int(rng.integers(2, 9))}
-        else:
-            adv = {"on_capture": True}
-        phases[pi]["advance"] = adv
-        base["setup"]["phases"] = phases
-        for spec in base["players"]:
-            po = spec.get("phase_objectives")
-            if not po or len(po) != len(phases):
+        if roll < 35 and len(phases) < 4:
+            new_objs = []
+            for pi, spec in enumerate(base["players"]):
+                last = po_by_spec[pi][-1] if po_by_spec[pi] else None
+                if not isinstance(last, dict):
+                    return None
+                variant = _phase_objective_variant(base, last, rng)
+                if variant is None:
+                    return None
+                new_objs.append(variant)
+            phases[-1] = {"advance": _random_advance(ctx, rng)}
+            phases.append({})
+            for pi, spec in enumerate(base["players"]):
+                po_by_spec[pi].append(new_objs[pi])
+                spec["phase_objectives"] = po_by_spec[pi]
+            base["setup"]["phases"] = phases
+            return _finish(base)
+        if roll < 47 and len(phases) > 2:
+            idx = len(phases) - 1 if rng.random() < 0.7 else int(rng.integers(1, len(phases) - 1))
+            phases.pop(idx)
+            phases[-1] = {}
+            for pi, spec in enumerate(base["players"]):
+                po_by_spec[pi].pop(idx)
+                spec["phase_objectives"] = po_by_spec[pi]
+            base["setup"]["phases"] = phases
+            return _finish(base)
+        if roll < 82:
+            # mutate a non-final advance condition
+            adv_indices = list(range(len(phases) - 1))
+            pi = _pick(rng, adv_indices)
+            phases[pi] = {"advance": _random_advance(ctx, rng)}
+            base["setup"]["phases"] = phases
+            return _finish(base)
+        # mutate a phase objective (symmetric or one player)
+        pidx = int(rng.integers(len(phases)))
+        targets = [0, 1] if rng.random() < 0.5 else [int(rng.integers(2))]
+        for pi in targets:
+            po = po_by_spec[pi]
+            if pidx >= len(po) or not isinstance(po[pidx], dict):
                 return None
+            variant = _phase_objective_variant(base, po[pidx], rng)
+            if variant is None:
+                return None
+            po[pidx] = variant
+            base["players"][pi]["phase_objectives"] = po
         return _finish(base)
-    # create two phases
-    ctx = _board_ctx(base)
-    objectives = []
+    # create a new phase schedule (2 or 3 phases)
+    n_phases = int(rng.integers(2, 4))
+    all_objs: list[list[dict[str, Any]]] = []
     for spec in base["players"]:
-        obj = _objective_fields_of_spec(spec)
-        if obj["win_type"] in ("majority", "territory", "area"):
-            obj = {
-                "win_type": "line",
-                "k": max(3, min(3, max(ctx.width, ctx.height))),
-                "directions": list(DIRECTIONS),
-                "group_diagonal": False,
-                "misere": False,
-                "expr": None,
-            }
-        pod = (obj.get("win_type", "line"))
-        if pod in ("line", "group", "connect", "goal", "expr", "royal"):
-            alt = copy.deepcopy(obj)
-            if pod == "line":
-                alt.update(
-                    win_type="group",
-                    k=3,
-                    directions=[],
-                    group_diagonal=False,
-                )
-            elif pod == "group":
-                alt.update(
-                    win_type="line",
-                    k=max(3, min(3, max(ctx.width, ctx.height))),
-                    directions=list(DIRECTIONS),
-                    group_diagonal=False,
-                )
-            elif pod == "goal":
-                alt["goal_mode"] = "any" if obj.get("goal_mode") != "any" else "all"
-                alt["k"] = 0
-            objectives.append([obj, alt])
-        else:
+        base_obj = _initial_phase_objective(base, spec, rng)
+        if base_obj is None:
             return None
-    if len(objectives) != 2:
-        return None
+        objs = [base_obj]
+        for _ in range(1, n_phases):
+            variant = _phase_objective_variant(base, objs[-1], rng)
+            if variant is None:
+                return None
+            objs.append(variant)
+        all_objs.append(objs)
     base["setup"]["phases"] = [
-        {"advance": {"after_plies": max(2, min(8, ctx.n_cells // 2))}},
-        {},
-    ]
-    for idx, spec in enumerate(base["players"]):
-        # both players share the phase objective family shape but may differ
-        spec["phase_objectives"] = copy.deepcopy(objectives[idx])
+        {"advance": _random_advance(ctx, rng)} for _ in range(n_phases - 1)
+    ] + [{}]
+    for pi, spec in enumerate(base["players"]):
+        spec["phase_objectives"] = all_objs[pi]
     return _finish(base)
 
 
@@ -1054,6 +1159,108 @@ def _op_action_points(base, rng):
     base["setup"]["action_points"] = int(_pick(rng, choices))
     base["setup"]["pie_rule"] = False
     return _finish(base)
+
+
+def _op_goal(base, rng):
+    specs = base.get("players") or []
+    goal_indices = [i for i, s in enumerate(specs) if s.get("win_type") == "goal"]
+    if not goal_indices:
+        return None
+    ctx = _board_ctx(base)
+    blocked = set(ctx.blocked)
+    occupied = _initial_occupied(base)
+    indices = list(goal_indices) if (rng.random() < 0.5 or len(goal_indices) == 1) else [_pick(rng, goal_indices)]
+    action = int(rng.integers(5))
+    for idx in indices:
+        spec = specs[idx]
+        cells = sorted({int(c) for c in (spec.get("goal_cells") or [])})
+        mode = str(spec.get("goal_mode", "all"))
+        k = int(spec.get("k", 0) or 0)
+        free = [
+            c for c in range(ctx.n_cells)
+            if c not in blocked and c not in occupied and c not in cells
+        ]
+        if action == 0:
+            if not free or len(cells) >= 4:
+                return None
+            cells.append(int(_pick(rng, free)))
+        elif action == 1:
+            if len(cells) <= 1:
+                return None
+            removable = list(cells)
+            if mode == "at_least" and k >= len(cells):
+                removable = cells[:-1] if rng.random() < 0.5 else cells[1:]
+            if not removable:
+                return None
+            cells.remove(int(_pick(rng, removable)))
+        elif action == 2:
+            mode = _pick(rng, [m for m in ("all", "any", "at_least") if m != mode])
+            k = int(rng.integers(1, len(cells) + 1)) if mode == "at_least" else 0
+        elif action == 3:
+            if len(cells) < 2:
+                mode = "all"
+                k = 0
+            else:
+                mode = "at_least"
+                k = int(rng.integers(1, len(cells) + 1))
+        else:
+            if not cells or not free:
+                return None
+            old = int(_pick(rng, cells))
+            new = int(_pick(rng, free))
+            cells.remove(old)
+            cells.append(new)
+        cells = sorted(set(cells))
+        if mode == "at_least":
+            k = max(1, min(len(cells), k or 1))
+        else:
+            k = 0
+        spec["goal_cells"] = cells
+        spec["goal_mode"] = mode
+        spec["k"] = k
+    return _finish(base)
+
+
+def _op_macro_classic(base, rng):
+    if _family(base) != "classic":
+        return None
+    cand = copy.deepcopy(base)
+    pool = [_op_action_points, _op_phases, _op_win_type, _op_objective_expr, _op_asymmetric]
+    picked = list(rng.choice(len(pool), size=int(rng.integers(2, 4)), replace=False))
+    changed = False
+    for i in picked:
+        nxt = pool[int(i)](copy.deepcopy(cand), rng)
+        if nxt is not None:
+            cand = nxt
+            changed = True
+    if not changed:
+        return None
+    return _finish(cand) if _family(cand) == "classic" else cand
+
+
+def _op_macro_pieces(base, rng):
+    if _family(base) != "pieces":
+        return None
+    cand = copy.deepcopy(base)
+    pool = [
+        _op_action_points,
+        _op_promotion,
+        _op_displacement,
+        _op_piece_resources,
+        _op_phases,
+        _op_piece_objective,
+        _op_goal,
+    ]
+    picked = list(rng.choice(len(pool), size=int(rng.integers(2, 4)), replace=False))
+    changed = False
+    for i in picked:
+        nxt = pool[int(i)](copy.deepcopy(cand), rng)
+        if nxt is not None:
+            cand = nxt
+            changed = True
+    if not changed:
+        return None
+    return _finish(cand) if _family(cand) == "pieces" else cand
 
 
 def _op_promotion(base, rng):
@@ -1661,6 +1868,7 @@ def _operators_for(program):
         ("regions", 0.5, _op_regions),
         ("action_points", 0.4, _op_action_points),
         ("phases", 0.5, _op_phases),
+        ("goal", 0.6, _op_goal),
         ("capture_trigger", 0.4, _op_capture_trigger),
     ]
     if family == "go":
@@ -1683,6 +1891,7 @@ def _operators_for(program):
             ("objective_expr", 0.8, _op_piece_expr),
             ("asymmetric", 0.6, _op_asymmetric),
             ("check_toggle", 0.5, _op_check_toggle),
+            ("macro_pieces", 0.35, _op_macro_pieces),
         ]
     else:
         base_ops += [
@@ -1700,6 +1909,7 @@ def _operators_for(program):
             ("asymmetric", 1.4, _op_asymmetric),
             ("objective_expr", 1.0, _op_objective_expr),
             ("check_toggle", 0.0, _op_check_toggle),
+            ("macro_classic", 0.35, _op_macro_classic),
         ]
     return [(name, weight, fn) for name, weight, fn in base_ops if weight > 0]
 
@@ -1791,6 +2001,51 @@ def propose_program_crossover(
     return None
 
 
+def propose_program_module_crossover(
+    parent_a: dict[str, Any],
+    parent_b: dict[str, Any],
+    rng: np.random.Generator,
+    max_attempts: int = 8,
+    max_complexity_score: int | None = 12,
+) -> dict[str, Any] | None:
+    """Exchange a whole derived module (objectives/triggers/scoring/legality)."""
+    a = canonical_program(parent_a)
+    b = canonical_program(parent_b)
+    h_a, h_b = program_hash(a), program_hash(b)
+    if h_a == h_b:
+        return None
+    modules = [
+        m
+        for m in ("triggers", "scoring", "legality", "objectives")
+        if b.get(m)
+    ]
+    if not modules:
+        return None
+    same_family = _family(a) == _family(b)
+    for _ in range(max(1, int(max_attempts))):
+        cand = copy.deepcopy(a)
+        module = _pick(rng, modules)
+        if module == "objectives" and not same_family:
+            continue
+        cand[module] = copy.deepcopy(b.get(module) or [])
+        try:
+            cand = canonical_program(cand)
+        except Exception:
+            continue
+        h = program_hash(cand)
+        if h in (h_a, h_b):
+            continue
+        if max_complexity_score is not None and max_complexity_score >= 0:
+            if program_complexity(cand)["score"] > max_complexity_score:
+                continue
+        if structural_program_errors(cand):
+            continue
+        if module == "scoring" and not cand.get("scoring"):
+            continue
+        return cand
+    return None
+
+
 def propose_program_base_mutation(
     program: dict[str, Any],
     rng: np.random.Generator,
@@ -1845,4 +2100,9 @@ def propose_program_base_mutation(
     return None
 
 
-__all__ = ["propose_program_base_mutation", "propose_program_crossover", "random_program"]
+__all__ = [
+    "propose_program_base_mutation",
+    "propose_program_crossover",
+    "propose_program_module_crossover",
+    "random_program",
+]

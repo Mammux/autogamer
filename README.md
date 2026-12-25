@@ -425,8 +425,13 @@ recalibrated if the learner changes.
 - **Novelty and recombination**: `--novelty-prob` (default 0.10) selects a parent with probability
   proportional to its mean distance to the k nearest previously observed behavior vectors;
   `--novelty-weight` adds a novelty bonus to exploit scores; `--crossover-prob` (default 0.05)
-  attempts same-family base-field recombination (`propose_program_recombination`) before falling
-  back to mutation.
+  attempts either derived-module recombination across lineages or same-family base-field
+  recombination before falling back to mutation.
+- **Coverage-aware search**: `--coverage-prob` (default 0.10) selects parents carrying rare
+  mechanics/features relative to the run's observed feature counts. Each run result includes a
+  `coverage` summary with feature counts, core feature coverage, and missing core features;
+  module mutation/crossover probabilities are tunable with `--module-mutation-prob` and
+  `--module-crossover-prob`.
 - **Parent selection**: with probability `exploration_prob` (0.3) pick a bin incumbent weighted by
   bin novelty (`1/sqrt(1 + existing evaluations in that bin)`); with probability `refine_prob`
   (0.15) pick from the Pareto front / archive top and apply a **single-operator local refinement**;
@@ -454,8 +459,11 @@ recalibrated if the learner changes.
   piece layouts are checked to avoid immediate first-move wins before being proposed. Classic
   (and piece) operators also add/convert `win_type=expr` objective expressions and mutate their
   AST subtrees (primitive swaps, `k`/direction changes, and/or composition, threshold tweaks);
-  goal-zone and piece-promotion operators add/change goal cells/modes and promotion links; a
-  program-level mutator can mutate modules/expressions directly over canonical IR.
+  dedicated goal-cell/mode operators, richer 2–4 phase schedule/objective/trigger operators, and
+  macro operators that combine several compatible mechanics in one jump. Module-level expression
+  mutation (`program_mutate.mutate_program`) is wired into the live mutation path, and crossover
+  can exchange derived modules (objectives/triggers/scoring/legality) across lineages as well as
+  base fields within a family.
 - Candidates are canonicalized and deduplicated. Search selects calibrated `piece_config`/
   `go_config` profiles for converted candidates (configurable via `piece_proxy_config`,
   `piece_full_config`, `go_proxy_config`, `go_full_config`; CLI sets calibrated defaults,
@@ -524,6 +532,7 @@ autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--trainer q|alphazero] [--search-sims N]
                 [--eval-search-sims N] [--search-eval-games G]
                 [--novelty-prob P] [--novelty-weight W] [--crossover-prob P]
+                [--coverage-prob P] [--module-mutation-prob P] [--module-crossover-prob P]
                 [--islands N] [--migration-interval S] [--migration-every K]
                 [--migration-count N] [--migration-mode ring|random]
                 [--island-selection least_recent|uniform]
@@ -564,8 +573,9 @@ combined piece/Go objectives and family-specific search profiles, bounded expres
 bytecode VM, program-native engine execution, golden program traces, program-native mutations,
 piece check/royal-safety rules, program-only search records/lineage, program-native
 capture-trigger/scoring mutations, curve/movement/promotion/goal-zone/territory/action-point/
-cooldown/phase mechanics with JS parity, island populations and migration, search-assisted
-verification and rule-context learner features. The embedded JS engine is
+cooldown/phase mechanics with JS parity, fine-grained goal/phase/macro mutation, module mutation
+and module crossover, rule-space coverage reports, island populations and migration,
+search-assisted verification and rule-context learner features. The embedded JS engine is
 cross-checked against Python on random games for piece, Go and combined-objective rulesets,
 expression objectives, check mode and mutated program modules. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state

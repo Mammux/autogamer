@@ -229,6 +229,12 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.novelty_weight = float(args.novelty_weight)
     if getattr(args, "crossover_prob", None) is not None:
         cfg.crossover_prob = float(args.crossover_prob)
+    if getattr(args, "coverage_prob", None) is not None:
+        cfg.coverage_prob = float(args.coverage_prob)
+    if getattr(args, "module_mutation_prob", None) is not None:
+        cfg.module_mutation_prob = float(args.module_mutation_prob)
+    if getattr(args, "module_crossover_prob", None) is not None:
+        cfg.module_crossover_prob = float(args.module_crossover_prob)
     if getattr(args, "islands", None) is not None:
         cfg.islands = max(1, int(args.islands))
     if getattr(args, "migration_interval", None) is not None:
@@ -610,6 +616,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="novelty bonus added to exploit parent scores")
     sp.add_argument("--crossover-prob", type=float, default=None,
                     help="probability of recombining two archive parents")
+    sp.add_argument("--coverage-prob", type=float, default=None,
+                    help="probability of coverage-rarity parent selection")
+    sp.add_argument("--module-mutation-prob", type=float, default=None,
+                    help="probability of mutating a derived rule module/expression")
+    sp.add_argument("--module-crossover-prob", type=float, default=None,
+                    help="probability that a crossover exchanges derived modules instead of base fields")
     sp.add_argument("--islands", type=int, default=None,
                     help="number of island subpopulations (default: 1)")
     sp.add_argument("--migration-interval", type=float, default=None,
