@@ -47,6 +47,7 @@ SUPPORTED_EFFECTS = {
     "forbid_action",
     "declare_mover_win",
     "promote_moved_piece",
+    "advance_phase",
 }
 
 
@@ -163,6 +164,45 @@ def _objective_errors(
     elif wt == "majority":
         if int(spec.get("k", 0)) != 0 or spec.get("directions") or spec.get("group_diagonal"):
             errs.append(f"{label}: majority objective should have k=0 and no directions")
+    elif wt == "territory":
+        if int(spec.get("k", 0)) != 0 or spec.get("directions") or spec.get("group_diagonal"):
+            errs.append(f"{label}: territory objective should have k=0 and no directions")
+
+
+def _regions_errors(
+    setup: dict[str, Any], w: int, h: int, blocked: set[int]
+) -> list[str]:
+    errs: list[str] = []
+    if "regions" not in setup:
+        return errs
+    regions = setup.get("regions")
+    n = w * h
+    if not isinstance(regions, list):
+        return ["regions must be a list of cell lists"]
+    if not regions:
+        errs.append("regions must not be empty when present")
+        return errs
+    if len(regions) > 8:
+        errs.append("at most 8 regions are supported")
+    seen: set[int] = set()
+    for ri, region in enumerate(regions):
+        if not isinstance(region, list) or not region:
+            errs.append(f"region {ri} must be a non-empty cell list")
+            continue
+        for c in region:
+            try:
+                ci = int(c)
+            except (TypeError, ValueError):
+                errs.append(f"region {ri} cell must be an integer")
+                continue
+            if not (0 <= ci < n):
+                errs.append(f"region {ri} cell {ci} out of range")
+            if ci in blocked:
+                errs.append(f"region {ri} cell {ci} is blocked")
+            if ci in seen:
+                errs.append(f"regions overlap at cell {ci}")
+            seen.add(ci)
+    return errs
 
 
 def structural_program_errors(program: dict[str, Any]) -> list[str]:
@@ -202,11 +242,87 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         errs.append(f"unknown initial {initial!r}")
     if len(players) != 2:
         errs.append("program needs exactly two player specifications")
+    errs.extend(_regions_errors(setup, w, h, blocked))
     if errs:
         return errs
     s0 = _player_values(players, 0)
     s1 = _player_values(players, 1)
+    if any(spec.get("win_type") == "territory" for spec in (s0, s1)) and not setup.get("regions"):
+        errs.append("territory objective needs non-empty setup.regions")
     max_turns = int(setup.get("max_turns", 2 * n))
+    action_points = int(setup.get("action_points", 1) or 1)
+    if action_points < 1 or action_points > 4:
+        errs.append("action_points must be between 1 and 4")
+    if action_points > 1:
+        if mode == "go":
+            errs.append("action_points is not supported in Go mode")
+        if mode == "place_then_move":
+            errs.append("action_points is not supported with place_then_move")
+        if setup.get("pie_rule"):
+            errs.append("pie_rule cannot be combined with action_points")
+        if mode not in ("place", "move", "both", "pieces"):
+            errs.append(f"action_points is not supported with mode {mode!r}")
+    phases = setup.get("phases")
+    if phases is not None:
+        if mode == "go":
+            errs.append("phases are not supported in Go mode")
+        if not isinstance(phases, list) or not (2 <= len(phases) <= 4):
+            errs.append("phases must be a list of 2..4 phase definitions")
+        else:
+            for pi, pdef in enumerate(phases):
+                if not isinstance(pdef, dict):
+                    errs.append(f"phase {pi} must be an object")
+                    continue
+                adv = pdef.get("advance")
+                if pi == len(phases) - 1:
+                    if adv:
+                        errs.append("last phase must not have an advance condition")
+                    continue
+                if not isinstance(adv, dict) or not adv:
+                    errs.append(f"phase {pi} needs an advance condition")
+                    continue
+                if set(adv) - {"after_plies", "on_capture", "when"}:
+                    errs.append(f"phase {pi}: unknown advance fields")
+                has_any = False
+                if adv.get("after_plies") is not None:
+                    has_any = True
+                    try:
+                        ap = int(adv["after_plies"])
+                    except (TypeError, ValueError):
+                        ap = 0
+                    if not (1 <= ap <= 200):
+                        errs.append(f"phase {pi}: after_plies must be between 1 and 200")
+                if adv.get("on_capture"):
+                    has_any = True
+                if adv.get("when") is not None:
+                    has_any = True
+                    for e in validate_expr(adv["when"]):
+                        errs.append(f"phase {pi} when: {e}")
+                if not has_any:
+                    errs.append(f"phase {pi}: advance has no trigger condition")
+    s0_pre = players[0] if len(players) > 0 else {}
+    s1_pre = players[1] if len(players) > 1 else {}
+    any_phase_objs = bool(s0_pre.get("phase_objectives") or s1_pre.get("phase_objectives"))
+    if any_phase_objs:
+        if not phases:
+            errs.append("phase_objectives requires setup.phases")
+        else:
+            for label, spec in (("X", s0_pre), ("O", s1_pre)):
+                po = spec.get("phase_objectives")
+                if not isinstance(po, list) or len(po) != len(phases):
+                    errs.append(f"{label}: phase_objectives must match the number of phases")
+                    continue
+                for pi, pspec in enumerate(po):
+                    if not isinstance(pspec, dict):
+                        errs.append(f"{label}: phase_objectives[{pi}] must be an object")
+                        continue
+                    pwt = pspec.get("win_type")
+                    if pwt not in ("line", "group", "connect", "expr", "goal", "royal"):
+                        errs.append(f"{label}: phase_objectives[{pi}] unsupported win_type {pwt!r}")
+                    elif pwt != "royal":
+                        _objective_errors(f"{label}.phase[{pi}]", pspec, w, h, blocked, errs)
+    if phases and not any_phase_objs:
+        errs.append("setup.phases requires phase_objectives for both players")
 
     # validate trigger/effect/objective/legality/scoring expressions
     for key in ("objectives", "legality", "triggers", "scoring"):
@@ -242,7 +358,12 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             if canonical_expr(when) != expected:
                 errs.append(f"trigger {tid!r} has unsupported condition")
         elif when is not None and canonical_expr(when) != {"op": "const", "value": True}:
-            errs.append(f"trigger {tid!r}: unsupported condition")
+            has_phase_eff = any(
+                isinstance(e, dict) and e.get("effect") == "advance_phase"
+                for e in (t.get("effects") or [])
+            )
+            if not has_phase_eff:
+                errs.append(f"trigger {tid!r}: unsupported condition")
         effects = t.get("effects")
         if not isinstance(effects, list) or not effects:
             errs.append(f"trigger {tid!r} needs at least one effect")
@@ -251,6 +372,17 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             name = eff.get("effect") if isinstance(eff, dict) else None
             if name not in SUPPORTED_EFFECTS:
                 errs.append(f"trigger {tid!r}: unsupported effect {name!r}")
+            if name == "advance_phase":
+                try:
+                    fr = int(eff.get("from", 0))
+                    to = int(eff.get("to", fr + 1))
+                    if not (0 <= fr < 8 and to == fr + 1):
+                        errs.append(f"trigger {tid!r}: invalid advance_phase transition")
+                    ap = eff.get("after_plies")
+                    if ap is not None and (int(ap) < 1 or int(ap) > 200):
+                        errs.append(f"trigger {tid!r}: after_plies out of range")
+                except (TypeError, ValueError):
+                    errs.append(f"trigger {tid!r}: invalid advance_phase parameters")
             if name == "forbid_repeated_position":
                 if eff.get("rule") not in KO_RULES:
                     errs.append(f"trigger {tid!r}: unknown ko_rule {eff.get('rule')!r}")
@@ -297,7 +429,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append("passes_to_end must be between 1 and 10")
         if not (n <= max_turns <= 8 * n):
             errs.append(f"max_turns {max_turns} should be between {n} and {8 * n}")
-        if s0.get("win_type") not in ("area", "line", "group", "majority"):
+        if s0.get("win_type") not in ("area", "line", "group", "majority", "territory"):
             errs.append(f"unknown Go objective {s0.get('win_type')!r}")
         elif s0.get("win_type") in ("line", "group"):
             _objective_errors("Go", s0, w, h, blocked, errs)
@@ -308,7 +440,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append("mode=pieces needs at least one piece definition")
         if mode != "pieces":
             errs.append("piece rulesets require mode=pieces")
-        allowed_piece_wins = ("royal", "line", "group", "majority", "connect", "expr", "goal")
+        allowed_piece_wins = ("royal", "line", "group", "majority", "connect", "expr", "goal", "territory")
         if s0.get("win_type") not in allowed_piece_wins:
             errs.append(f"unknown piece objective {s0.get('win_type')!r}")
         if setup.get("pie_rule"):
@@ -317,7 +449,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append("piece rulesets only draw by max_turns; repetition_limit must be None")
         if s0.get("expr") is not None and s0.get("win_type") != "expr":
             errs.append("expr field is only valid with win_type=expr")
-        if s0.get("win_type") in ("line", "group", "connect", "expr", "goal"):
+        if s0.get("win_type") in ("line", "group", "connect", "expr", "goal", "territory"):
             _objective_errors("piece", s0, w, h, blocked, errs)
         ids: list[str] = []
         royal_ids: set[str] = set()
@@ -331,14 +463,41 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             ids.append(pid)
             if piece.get("royal"):
                 royal_ids.add(pid)
+            if "cooldown" in piece:
+                try:
+                    cd = int(piece.get("cooldown"))
+                except (TypeError, ValueError):
+                    cd = 0
+                if not (1 <= cd <= 10):
+                    errs.append(f"piece {pid!r}: cooldown must be between 1 and 10")
+            if "max_uses" in piece:
+                try:
+                    mu = int(piece.get("max_uses"))
+                except (TypeError, ValueError):
+                    mu = 0
+                if not (1 <= mu <= 100):
+                    errs.append(f"piece {pid!r}: max_uses must be between 1 and 100")
             moves = piece.get("moves") or []
             if not moves:
                 errs.append(f"piece {pid!r} needs at least one move pattern")
             for pat in moves:
                 if pat.get("capture", "any") not in PATTERN_CAPTURES:
                     errs.append(f"piece {pid!r}: unknown pattern capture {pat.get('capture')!r}")
+                disp = str(pat.get("displacement", "none") or "none")
+                if disp not in ("none", "push", "swap"):
+                    errs.append(f"piece {pid!r}: unknown displacement {disp!r}")
+                elif disp != "none" and pat.get("capture", "any") == "empty":
+                    errs.append(f"piece {pid!r}: displacement requires capture any/capture")
                 steps = pat.get("steps") or []
                 rays = pat.get("rays") or []
+                if disp == "push":
+                    for dx, dy in list(steps) + list(rays):
+                        ddx, ddy = int(dx), int(dy)
+                        if not (ddx == 0 or ddy == 0 or abs(ddx) == abs(ddy)):
+                            errs.append(
+                                f"piece {pid!r}: push patterns need straight-line steps/rays"
+                            )
+                            break
                 if not steps and not rays:
                     errs.append(f"piece {pid!r}: pattern needs steps or rays")
                 mr = pat.get("max_range")

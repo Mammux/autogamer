@@ -3,6 +3,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import copy
+
 import numpy as np
 import pytest
 
@@ -63,7 +65,9 @@ def _js_state(program, actions):
         + "var seq = " + json.dumps(actions) + ";\n"
         + "for (var i = 0; i < seq.length; i++) state = AutogamerPlay.applyAction(game, state, seq[i]);\n"
         + "print(JSON.stringify({board: state.board, pieceType: state.pieceType, "
-        + "result: state.result, legal: AutogamerPlay.legalActions(game, state)}));\n"
+        + "result: state.result, legal: AutogamerPlay.legalActions(game, state), "
+        + "actionsLeft: state.actionsLeft, phase: state.phase, phasePlies: state.phasePlies, "
+        + "uses0: state.uses0, uses1: state.uses1, cooldown0: state.cooldown0, cooldown1: state.cooldown1}));\n"
     )
     path = Path("/tmp/autogamer_mechanics_parity.js")
     path.write_text(script)
@@ -73,7 +77,7 @@ def _js_state(program, actions):
 
 def _assert_js_matches(compiled, java_script_state, py_state):
     legal_py = legal_actions(compiled, py_state)
-    assert [int(x) for x in java_script_state["legal"]] == legal_py
+    assert sorted(int(x) for x in java_script_state["legal"]) == sorted(legal_py)
     expected_board = [
         1 if py_state.p0 & (1 << c) else (2 if py_state.p1 & (1 << c) else 0)
         for c in range(compiled.n)
@@ -94,6 +98,22 @@ def _assert_js_matches(compiled, java_script_state, py_state):
         assert js_res == "draw"
     else:
         assert js_res == py_res
+    if java_script_state.get("actionsLeft") is not None:
+        assert int(java_script_state["actionsLeft"]) == int(getattr(py_state, "actions_left", 0))
+    assert int(java_script_state.get("phase") or 0) == int(getattr(py_state, "phase", 0))
+    assert int(java_script_state.get("phasePlies") or 0) == int(getattr(py_state, "phase_plies", 0))
+    if compiled.has_piece_resources:
+        for pl, key_u, key_c, res_attr in (
+            (0, "uses0", "cooldown0", "resources0"),
+            (1, "uses1", "cooldown1", "resources1"),
+        ):
+            us = list(java_script_state.get(key_u) or [])
+            cs = list(java_script_state.get(key_c) or [])
+            expected = {int(c): (int(u), int(cd)) for c, u, cd in getattr(py_state, res_attr)}
+            for c in range(compiled.n):
+                eu, ecd = expected.get(c, (-1, 0))
+                assert int(us[c]) == eu, (pl, c, us[c], eu)
+                assert int(cs[c]) == ecd, (pl, c, cs[c], ecd)
 
 
 def test_goal_zone_modes_engine_summary_and_validation():
@@ -266,9 +286,9 @@ def test_goal_and_promotion_mutations_and_diagnostics():
             {
                 "schema": "autogamer.rule-ir",
                 "version": 2,
-                "board": ttt["board"],
-                "setup": ttt["setup"],
-                "players": ttt["players"],
+                "board": copy.deepcopy(ttt["board"]),
+                "setup": copy.deepcopy(ttt["setup"]),
+                "players": copy.deepcopy(ttt["players"]),
             },
             rng,
         )
@@ -286,9 +306,9 @@ def test_goal_and_promotion_mutations_and_diagnostics():
             {
                 "schema": "autogamer.rule-ir",
                 "version": 2,
-                "board": chess["board"],
-                "setup": chess["setup"],
-                "players": chess["players"],
+                "board": copy.deepcopy(chess["board"]),
+                "setup": copy.deepcopy(chess["setup"]),
+                "players": copy.deepcopy(chess["players"]),
             },
             rng,
         )

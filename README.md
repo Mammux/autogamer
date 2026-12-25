@@ -106,7 +106,10 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 | `pie_rule` | bool | second player may swap sides after the first placement |
 | `max_turns` | between N and 4N plies | hard ply bound (and the only draw for piece rulesets) |
 | `p0_rules`, `p1_rules` | optional per-player `PlayerRules` | asymmetric objective/capabilities (stored when the two players differ) |
-| `pieces` | optional tuple of `PieceDef` | piece definitions for `mode=pieces` (movement patterns, `royal` flag, optional `promotes_to` and `promotion_cells`) |
+| `pieces` | optional tuple of `PieceDef` | piece definitions for `mode=pieces` (movement patterns, `royal` flag, optional `promotes_to`, `promotion_cells`, `cooldown`, `max_uses`) |
+| `regions` | optional list of disjoint cell lists | territory regions used by `win_type="territory"` |
+| `action_points` | int 1..4 (optional) | multiple place/move actions per turn; the spare action slot becomes End turn |
+| `phases`, per-player `phase_objectives` | optional phase list and per-phase objective specs | phased objectives that advance after plies, captures or a trigger expression |
 | `initial_pieces` | optional `(player, cell, piece_id)` tuples | explicit starting layout in piece mode |
 | `repetition_limit` | int or `None` (default 3) | threefold-style repetition draw limit; piece and Go rulesets require `None` |
 | `komi`, `ko_rule`, `allow_suicide`, `passes_to_end` | Go-mode options | area-scoring komi (added to O), `simple`/`superko`/`none` ko, suicide policy, consecutive passes that end the game |
@@ -126,6 +129,18 @@ pie-rule swap. Programs are canonicalized under the board symmetries that preser
 the labelled starting setup and the gravity direction, so equivalent descriptions collapse to one
 `program_hash` (asymmetric players are not swapped because X always moves first).
 
+Additional objective/gameplay modules:
+
+- **Territory** (`win_type="territory"`): end-of-game scoring over `setup.regions`. Each region
+  goes to the player with strictly more stones in it; score is controlled region cells, with total
+  stones as tie-break. Available in classic, piece and Go programs.
+- **Action points** (`setup.action_points`): classic/piece turns can contain up to N place/move
+  actions; `End turn` reuses the pie swap action slot (pie rule is therefore disallowed with action
+  points).
+- **Phased objectives** (`setup.phases` + per-player `phase_objectives`): each phase has its own
+  immediate objective; phases advance after a number of actions, after a capture, or via a trigger
+  expression. Phased programs are supported in classic and piece modes.
+
 ### Piece rulesets and `simple_chess`
 
 Boards can be up to 8×8 (64 cells). A ruleset with `mode="pieces"` uses per-piece movement
@@ -136,7 +151,9 @@ patterns instead of the single-stone movement module:
   `empty` / `capture`, and `relative=True` to orient offsets from player 0's forward direction
   (rotated 180° for player 1, e.g. pawns). A piece with `promotes_to` upgrades when it lands on
   the player's far rank (top row for X, bottom row for O), or on explicit per-player
-  `promotion_cells`.
+  `promotion_cells`. A `MovePattern` may set `displacement="push"` (displace the enemy one square
+  further, requiring a free square) or `"swap"` (exchange places instead of capturing). Pieces may
+  set `cooldown` (owner turns resting after moving) and `max_uses` (limited number of moves).
 - `initial_pieces` places stone types explicitly for each player; the board keeps per-player,
   per-piece-type bitboards.
 - Captures are by landing on an opponent piece. By default capturing a `royal` piece wins
@@ -416,6 +433,11 @@ recalibrated if the learner changes.
   with probability `pareto_fraction` (0.2) sample uniformly from the Pareto front; otherwise
   softmax over score (plus optional novelty bonus) with temperature 0.12. Random restarts remain
   possible (`restart_prob` 0.12).
+- **Island-style populations**: `--islands N` (default 1) partitions archives, parent selection
+  and operator weights into semi-isolated islands. Evaluations are load-balanced across islands;
+  periodic migration (`--migration-interval` seconds or `--migration-every` candidates) copies
+  elite/novel programs to a neighboring island (ring or random) without duplicating evaluations.
+  Island assignments and migrations are persisted in lineage/meta and restored on resume.
 - **Adaptive operator weights**: operators behind promoted/full evaluations that reach
   `promote_threshold` get a weight boost (×1.25), operators behind invalid/weak full results decay;
   weights are persisted in run metadata and reused on resume (disable with `adapt_operators=False`).
@@ -502,6 +524,9 @@ autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--trainer q|alphazero] [--search-sims N]
                 [--eval-search-sims N] [--search-eval-games G]
                 [--novelty-prob P] [--novelty-weight W] [--crossover-prob P]
+                [--islands N] [--migration-interval S] [--migration-every K]
+                [--migration-count N] [--migration-mode ring|random]
+                [--island-selection least_recent|uniform]
 autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH] [--no-cache]
                 [--rounds R] [--seeds S] [--games G] [--seed 0]
                 [--trainer q|alphazero] [--search-sims N]
@@ -538,7 +563,9 @@ cache reuse, verification/ranking reporting, HTML report generation, generic pla
 combined piece/Go objectives and family-specific search profiles, bounded expression ASTs and
 bytecode VM, program-native engine execution, golden program traces, program-native mutations,
 piece check/royal-safety rules, program-only search records/lineage, program-native
-capture-trigger/scoring mutations, and rule-context learner features. The embedded JS engine is
+capture-trigger/scoring mutations, curve/movement/promotion/goal-zone/territory/action-point/
+cooldown/phase mechanics with JS parity, island populations and migration, search-assisted
+verification and rule-context learner features. The embedded JS engine is
 cross-checked against Python on random games for piece, Go and combined-objective rulesets,
 expression objectives, check mode and mutated program modules. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
@@ -551,26 +578,27 @@ transitions) and the page UI was exercised with a DOM stub.
 - No chance elements or arbitrary graph/hex boards yet (the grammar is modular so these fit as new
   fields/modules). Connection uses orthogonal adjacency on a square grid and fixed player edges
   (X top-bottom, O left-right).
-- Piece check/royal-safety mode (`royal_check`) is implemented; planned grammar extensions not yet
-  implemented include a per-turn place-then-move tempo mode distinct from phase-based
-  `place_then_move`, territory scoring beyond area scoring, and arbitrary new trigger condition
-  logic beyond the supported engine trigger vocabulary. Program-native capture effects, Go
-  trigger parameters, check, objectives, scoring and expressions are edited directly and executed
-  from the program.
+- Piece check/royal-safety mode (`royal_check`) is implemented. Territory/region scoring,
+  action points, push/swap displacement, piece cooldown/limited uses and phased objectives are
+  available; a distinct per-turn place-then-move tempo mode and arbitrary general-purpose trigger
+  scripting beyond the supported engine trigger vocabulary are still future work. Program-native
+  capture effects, Go trigger parameters, check, objectives, scoring and expressions are edited
+  directly and executed from the program.
 - Human ratings are pooled by ruleset hash with a simple per-browser panel; criterion calibration
   is a linear ridge fit and has no active-learning loop for choosing which rulesets to play next.
-- Piece rulesets support capturable royals, optional check/royal-safety legality, promotion to
-  another piece type and goal-zone objectives; they do not model castling or en passant. Piece
-  definitions, promotion links and layouts are mutated by search, but there is no dedicated
-  search profile tuning beyond the reduced `piece_config`.
+- Piece rulesets support capturable royals, optional check/royal-safety legality, promotion,
+  goal-zone/territory objectives, push/swap displacement, cooldowns and limited uses; they do not
+  model castling or en passant. Piece definitions, mechanics and layouts are mutated by search,
+  but there is no dedicated search profile tuning beyond the reduced `piece_config`.
 - Goal-zone objectives (`win_type="goal"`) support `all` / `any` / `at_least` control of explicit
   goal cells for classic and piece programs; they are not currently allowed in Go mode, and
-  promotion does not support mid-move branching or player-specific promotion targets.
+  action points and phased objectives are restricted to classic/piece modes.
 - Go mode supports area/line/group/majority objectives with simple/superko/no ko, optional suicide,
   pass + consecutive pass ending and a move-limit score fallback; it does not model dead-stone
   removal, Japanese territory scoring/seki, handicap placement, or 9×9/19×19 search, and Go pass
   timing is not yet conditioned on board state beyond the shared network features.
-- Search parallelises across candidate evaluations on one machine; there is no distributed search.
+- Search parallelises across candidate evaluations on one machine; island populations are
+  process-shared on one machine, with no distributed search across hosts yet.
 - The generic play page supports classic, piece and Go rulesets with a small heuristic bot;
   playing against the actual trained checkpoint would need a local inference server or an exported
   model.

@@ -114,6 +114,8 @@ def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
     mode = setup.get("mode", "place")
     if mode in ("go", "pieces") or setup.get("pieces"):
         return [p]
+    if setup.get("regions") or setup.get("phases"):
+        return [p]
     if any(spec.get("win_type") == "expr" for spec in players):
         return [p]
     base = canonical_program(sync_program_modules(_base_only(p)))

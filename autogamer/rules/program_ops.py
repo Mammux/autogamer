@@ -37,8 +37,8 @@ from .constants import (
 )
 
 CLASSIC_MODES = ("place", "move", "both", "place_then_move")
-CLASSIC_WINS = ("line", "group", "majority", "connect", "expr", "goal")
-PIECE_WINS = ("royal", "line", "group", "majority", "connect", "expr", "goal")
+CLASSIC_WINS = ("line", "group", "majority", "connect", "expr", "goal", "territory")
+PIECE_WINS = ("royal", "line", "group", "majority", "connect", "expr", "goal", "territory")
 GO_WINS = ("area", "line", "group", "majority")
 KOMI_CHOICES = (0.0, 0.5, 1.5, 2.5, 3.5, 5.5, 7.5, 9.5, 12.5)
 PATTERN_CAPTURES = ("any", "empty", "capture")
@@ -288,6 +288,39 @@ def _clear_goal(spec: dict[str, Any]) -> None:
     spec.pop("goal_mode", None)
 
 
+def _random_regions(ctx: BoardCtx, rng: np.random.Generator) -> list[list[int]]:
+    free = [c for c in range(ctx.n_cells) if c not in set(ctx.blocked)]
+    if not free:
+        return []
+    rng.shuffle(free)
+    n_regions = int(rng.integers(1, min(4, len(free)) + 1))
+    regions: list[list[int]] = []
+    pos = 0
+    for ri in range(n_regions):
+        remaining_regions = n_regions - ri
+        remaining_cells = len(free) - pos
+        if remaining_cells <= 0:
+            break
+        max_size = min(4, remaining_cells - (remaining_regions - 1))
+        if max_size < 1:
+            break
+        size = int(rng.integers(1, max_size + 1))
+        regions.append(sorted(int(c) for c in free[pos : pos + size]))
+        pos += size
+    return sorted(regions)
+
+
+def _ensure_regions(base: dict[str, Any], rng: np.random.Generator) -> bool:
+    setup = base.get("setup") or {}
+    if setup.get("regions"):
+        return True
+    regions = _random_regions(_board_ctx(base), rng)
+    if not regions:
+        return False
+    base["setup"]["regions"] = regions
+    return True
+
+
 def _op_win_type(base, rng):
     setup = base["setup"]
     mode = setup.get("mode", "place")
@@ -336,6 +369,12 @@ def _op_win_type(base, rng):
             if gf is None:
                 return None
             spec.update(gf)
+        elif wt == "territory":
+            if not _ensure_regions(base, rng):
+                return None
+            spec.update(
+                win_type="territory", k=0, directions=[], group_diagonal=False, expr=None
+            )
         if wt != "goal":
             _clear_goal(spec)
     if wt == "royal":
@@ -695,34 +734,55 @@ def _op_go_passes(base, rng):
 # ---------------------------------------------------------------------------
 
 
+def _pattern_is_straight(pat: dict[str, Any]) -> bool:
+    for dx, dy in list(pat.get("steps") or []) + list(pat.get("rays") or []):
+        ddx, ddy = int(dx), int(dy)
+        if not (ddx == 0 or ddy == 0 or abs(ddx) == abs(ddy)):
+            return False
+    return True
+
+
 def _random_pattern(rng):
     if rng.random() < 0.55:
         steps = sorted(set(_pick(rng, LEAPER_SETS)))
-        return {
+        pat = {
             "steps": [list(s) for s in steps],
             "rays": [],
             "max_range": None,
             "capture": _pick(rng, ("any", "any", "any", "empty", "capture")),
             "relative": bool(rng.random() < 0.15),
         }
-    rays = sorted(set(_pick(rng, RAYS)))
-    max_range = None if rng.random() < 0.65 else int(rng.integers(1, 5))
-    return {
-        "steps": [],
-        "rays": [list(r) for r in rays],
-        "max_range": max_range,
-        "capture": _pick(rng, ("any", "any", "any", "empty", "capture")),
-        "relative": bool(rng.random() < 0.15),
-    }
+    else:
+        rays = sorted(set(_pick(rng, RAYS)))
+        max_range = None if rng.random() < 0.65 else int(rng.integers(1, 5))
+        pat = {
+            "steps": [],
+            "rays": [list(r) for r in rays],
+            "max_range": max_range,
+            "capture": _pick(rng, ("any", "any", "any", "empty", "capture")),
+            "relative": bool(rng.random() < 0.15),
+        }
+    if (
+        pat.get("capture", "any") != "empty"
+        and _pattern_is_straight(pat)
+        and rng.random() < 0.12
+    ):
+        pat["displacement"] = _pick(rng, ("push", "swap"))
+    return pat
 
 
 def _random_piece_def(rng, pid, royal=False):
     count = 1 if royal else int(rng.integers(1, 4))
-    return {
+    piece = {
         "id": pid,
         "moves": [_random_pattern(rng) for _ in range(count)],
         "royal": bool(royal),
     }
+    if rng.random() < 0.12:
+        piece["cooldown"] = int(rng.integers(1, 3))
+    if rng.random() < 0.10:
+        piece["max_uses"] = int(rng.integers(1, 4))
+    return piece
 
 
 def _tweak_pattern(pat, rng):
@@ -834,6 +894,17 @@ def _op_piece_objective(base, rng):
             spec.update(
                 win_type="connect", k=0, directions=[], group_diagonal=False, misere=False, expr=None
             )
+        elif wt == "goal":
+            gf = _goal_fields(ctx, rng, _initial_occupied(base))
+            if gf is None:
+                return None
+            spec.update(gf)
+        elif wt == "territory":
+            if not _ensure_regions(base, rng):
+                return None
+            spec.update(
+                win_type="territory", k=0, directions=[], group_diagonal=False, expr=None
+            )
         elif wt == "royal":
             spec.update(win_type="royal", k=0, directions=[], group_diagonal=False, misere=False, expr=None)
         if wt != "goal":
@@ -870,6 +941,118 @@ def _op_piece_moves(base, rng):
     if not moves:
         moves = [_random_pattern(rng)]
     piece["moves"] = moves
+    return _finish(base)
+
+
+def _objective_fields_of_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        "win_type": spec.get("win_type", "line"),
+        "k": int(spec.get("k", 0) or 0),
+        "directions": list(spec.get("directions") or []),
+        "group_diagonal": bool(spec.get("group_diagonal", False)),
+        "misere": bool(spec.get("misere", False)),
+        "expr": copy.deepcopy(spec.get("expr")),
+    }
+    if spec.get("goal_cells") is not None:
+        out["goal_cells"] = list(spec.get("goal_cells") or [])
+        out["goal_mode"] = str(spec.get("goal_mode", "all"))
+    return out
+
+
+def _op_phases(base, rng):
+    family = _family(base)
+    if family == "go":
+        return None
+    setup = base.get("setup") or {}
+    phases = setup.get("phases")
+    if phases:
+        if rng.random() < 0.25:
+            base["setup"].pop("phases", None)
+            for spec in base["players"]:
+                spec.pop("phase_objectives", None)
+            return _finish(base)
+        phases = copy.deepcopy(phases)
+        adv_indices = [i for i in range(max(0, len(phases) - 1))]
+        if not adv_indices:
+            return None
+        pi = _pick(rng, adv_indices)
+        adv = dict(phases[pi].get("advance") or {})
+        if rng.random() < 0.5:
+            adv = {"after_plies": int(rng.integers(2, 9))}
+        else:
+            adv = {"on_capture": True}
+        phases[pi]["advance"] = adv
+        base["setup"]["phases"] = phases
+        for spec in base["players"]:
+            po = spec.get("phase_objectives")
+            if not po or len(po) != len(phases):
+                return None
+        return _finish(base)
+    # create two phases
+    ctx = _board_ctx(base)
+    objectives = []
+    for spec in base["players"]:
+        obj = _objective_fields_of_spec(spec)
+        if obj["win_type"] in ("majority", "territory", "area"):
+            obj = {
+                "win_type": "line",
+                "k": max(3, min(3, max(ctx.width, ctx.height))),
+                "directions": list(DIRECTIONS),
+                "group_diagonal": False,
+                "misere": False,
+                "expr": None,
+            }
+        pod = (obj.get("win_type", "line"))
+        if pod in ("line", "group", "connect", "goal", "expr", "royal"):
+            alt = copy.deepcopy(obj)
+            if pod == "line":
+                alt.update(
+                    win_type="group",
+                    k=3,
+                    directions=[],
+                    group_diagonal=False,
+                )
+            elif pod == "group":
+                alt.update(
+                    win_type="line",
+                    k=max(3, min(3, max(ctx.width, ctx.height))),
+                    directions=list(DIRECTIONS),
+                    group_diagonal=False,
+                )
+            elif pod == "goal":
+                alt["goal_mode"] = "any" if obj.get("goal_mode") != "any" else "all"
+                alt["k"] = 0
+            objectives.append([obj, alt])
+        else:
+            return None
+    if len(objectives) != 2:
+        return None
+    base["setup"]["phases"] = [
+        {"advance": {"after_plies": max(2, min(8, ctx.n_cells // 2))}},
+        {},
+    ]
+    for idx, spec in enumerate(base["players"]):
+        # both players share the phase objective family shape but may differ
+        spec["phase_objectives"] = copy.deepcopy(objectives[idx])
+    return _finish(base)
+
+
+def _op_action_points(base, rng):
+    setup = base.get("setup") or {}
+    mode = str(setup.get("mode", "place"))
+    if mode in ("go", "place_then_move"):
+        return None
+    if mode not in ("place", "move", "both", "pieces"):
+        return None
+    current = int(setup.get("action_points", 1) or 1)
+    if current > 1 and rng.random() < 0.25:
+        base["setup"].pop("action_points", None)
+        return _finish(base)
+    choices = [v for v in (2, 3, 4) if v != current]
+    if not choices:
+        return None
+    base["setup"]["action_points"] = int(_pick(rng, choices))
+    base["setup"]["pie_rule"] = False
     return _finish(base)
 
 
@@ -911,6 +1094,69 @@ def _op_promotion(base, rng):
             p.pop("promotion_cells", None)
     else:
         p.pop("promotion_cells", None)
+    return _finish(base)
+
+
+def _op_displacement(base, rng):
+    if _family(base) != "pieces":
+        return None
+    pieces = base["setup"].get("pieces", [])
+    candidates = []
+    for piece in pieces:
+        for pat in piece.get("moves", []):
+            candidates.append(pat)
+    if not candidates:
+        return None
+    pat = _pick(rng, candidates)
+    current = str(pat.get("displacement", "none") or "none")
+    choices = ["none", "push", "swap"]
+    if current == "none" and pat.get("capture", "any") == "empty":
+        return None
+    if not _pattern_is_straight(pat):
+        choices = ["none"] if current != "none" else []
+    choices = [c for c in choices if c != current]
+    if not choices:
+        return None
+    nxt = _pick(rng, choices)
+    if nxt == "none":
+        pat.pop("displacement", None)
+    else:
+        pat["displacement"] = nxt
+        if pat.get("capture", "any") == "empty":
+            pat["capture"] = "any"
+    return _finish(base)
+
+
+def _op_piece_resources(base, rng):
+    if _family(base) != "pieces":
+        return None
+    pieces = base["setup"].get("pieces", [])
+    if not pieces:
+        return None
+    piece = _pick(rng, pieces)
+    action = int(rng.integers(4))
+    if action == 0:
+        if "cooldown" in piece and rng.random() < 0.3:
+            piece.pop("cooldown", None)
+        else:
+            piece["cooldown"] = int(_pick(rng, [v for v in (1, 2, 3) if v != piece.get("cooldown")]))
+    elif action == 1:
+        if "max_uses" in piece and rng.random() < 0.3:
+            piece.pop("max_uses", None)
+        else:
+            piece["max_uses"] = int(_pick(rng, [v for v in (1, 2, 3, 4, 5) if v != piece.get("max_uses")]))
+    elif action == 2:
+        if "cooldown" in piece:
+            piece.pop("cooldown", None)
+        elif "max_uses" in piece:
+            piece.pop("max_uses", None)
+        else:
+            piece["cooldown"] = 1
+    else:
+        if "cooldown" not in piece and "max_uses" not in piece:
+            piece["max_uses"] = int(rng.integers(1, 4))
+        else:
+            piece["cooldown"] = int(rng.integers(1, 4))
     return _finish(base)
 
 
@@ -1039,7 +1285,7 @@ def _random_classic_base(width, height, blocked, rng):
         wt = _pick(rng, CLASSIC_WINS)
         ctx = BoardCtx(width, height, tuple(blocked))
         init_fields = {} if wt == "expr" else None
-        k = 0 if wt in ("majority", "connect", "expr", "goal") else int(rng.integers(3, max(4, max(width, height) + 1)))
+        k = 0 if wt in ("majority", "connect", "expr", "goal", "territory") else int(rng.integers(3, max(4, max(width, height) + 1)))
         spec: dict[str, Any] = {
             "win_type": wt,
             "k": k,
@@ -1061,6 +1307,8 @@ def _random_classic_base(width, height, blocked, rng):
             if gf is None:
                 continue
             spec.update(gf)
+        elif wt == "territory":
+            spec.update(win_type="territory", k=0, directions=[], group_diagonal=False, expr=None)
         initial = _pick(rng, INITIALS) if mode != "place" and rng.random() < 0.4 else "none"
         pie = bool(rng.random() < 0.15)
         if mode == "place":
@@ -1084,24 +1332,29 @@ def _random_classic_base(width, height, blocked, rng):
                 if cand != specs[0]:
                     specs[1] = cand
                     break
+        setup_base = {
+            "mode": mode,
+            "initial": initial,
+            "pie_rule": pie,
+            "max_turns": 2 * n if n <= 2 * n else n,
+            "repetition_limit": 3,
+            "pieces": [],
+            "initial_pieces": [],
+            "komi": 0.0,
+            "ko_rule": "simple",
+            "allow_suicide": False,
+            "passes_to_end": 2,
+            "royal_check": False,
+        }
+        if wt == "territory":
+            regs = _random_regions(ctx, rng)
+            if regs:
+                setup_base["regions"] = regs
         base = {
             "schema": "autogamer.rule-ir",
             "version": 2,
             "board": {"width": width, "height": height, "blocked": list(blocked)},
-            "setup": {
-                "mode": mode,
-                "initial": initial,
-                "pie_rule": pie,
-                "max_turns": 2 * n if n <= 2 * n else n,
-                "repetition_limit": 3,
-                "pieces": [],
-                "initial_pieces": [],
-                "komi": 0.0,
-                "ko_rule": "simple",
-                "allow_suicide": False,
-                "passes_to_end": 2,
-                "royal_check": False,
-            },
+            "setup": setup_base,
             "players": specs,
         }
         cand = _finish(base)
@@ -1147,7 +1400,7 @@ def _random_piece_base(width, height, blocked, rng):
     for _ in range(40):
         ids = list(PIECE_ID_POOL)
         pieces = []
-        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority", "connect", "expr", "goal"))
+        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority", "connect", "expr", "goal", "territory"))
         king_id = ids.pop(0)
         pieces.append(_random_piece_def(rng, king_id, royal=True))
         for _ in range(int(rng.integers(2, 6))):
@@ -1171,6 +1424,8 @@ def _random_piece_base(width, height, blocked, rng):
             if gf is None:
                 continue
             fields = gf
+        elif wt == "territory":
+            fields = {"win_type": "territory", "k": 0, "directions": [], "group_diagonal": False, "misere": False, "expr": None}
         else:
             fields = {"win_type": "royal", "k": 0, "directions": [], "group_diagonal": False, "misere": False, "expr": None}
         spec = dict(fields)
@@ -1192,6 +1447,8 @@ def _random_piece_base(width, height, blocked, rng):
             if gf is None:
                 continue
             fields = gf
+            spec = dict(fields)
+            spec.update({"placement": None, "movement": None, "capture": None})
         if len([p for p in pieces if not p.get("royal")]) >= 2 and rng.random() < 0.25:
             non_royal = [p for p in pieces if not p.get("royal")]
             src = _pick(rng, non_royal)
@@ -1208,24 +1465,29 @@ def _random_piece_base(width, height, blocked, rng):
                 cell = int(_pick(rng, free))
                 occupied.add(cell)
                 initial.append([pl, cell, _pick(rng, extra_types)])
+        setup_base = {
+            "mode": "pieces",
+            "initial": "none",
+            "pie_rule": False,
+            "max_turns": int(_pick(rng, (2, 3, 4))) * n,
+            "repetition_limit": None,
+            "pieces": pieces,
+            "initial_pieces": initial,
+            "komi": 0.0,
+            "ko_rule": "simple",
+            "allow_suicide": False,
+            "passes_to_end": 2,
+            "royal_check": False,
+        }
+        if wt == "territory":
+            regs = _random_regions(ctx, rng)
+            if regs:
+                setup_base["regions"] = regs
         base = {
             "schema": "autogamer.rule-ir",
             "version": 2,
             "board": {"width": width, "height": height, "blocked": list(blocked)},
-            "setup": {
-                "mode": "pieces",
-                "initial": "none",
-                "pie_rule": False,
-                "max_turns": int(_pick(rng, (2, 3, 4))) * n,
-                "repetition_limit": None,
-                "pieces": pieces,
-                "initial_pieces": initial,
-                "komi": 0.0,
-                "ko_rule": "simple",
-                "allow_suicide": False,
-                "passes_to_end": 2,
-                "royal_check": False,
-            },
+            "setup": setup_base,
             "players": [dict(spec), dict(spec)],
         }
         cand = _finish(base)
@@ -1254,6 +1516,65 @@ def _op_convert_family(base, rng):
 # ---------------------------------------------------------------------------
 # module/expression/scoring/trigger operators
 # ---------------------------------------------------------------------------
+
+
+def _op_regions(base, rng):
+    setup = base.get("setup") or {}
+    specs = base.get("players") or []
+    if not setup.get("regions") and not any(
+        s.get("win_type") == "territory" for s in specs
+    ):
+        return None
+    ctx = _board_ctx(base)
+    blocked = set(ctx.blocked)
+    regions = [list(r) for r in (setup.get("regions") or [])]
+    if not regions:
+        regions = _random_regions(ctx, rng)
+        if not regions:
+            return None
+        base["setup"]["regions"] = regions
+        return _finish(base)
+    occupied_regions = {int(c) for r in regions for c in r}
+    free = [c for c in range(ctx.n_cells) if c not in blocked and c not in occupied_regions]
+    action = int(rng.integers(4))
+    if action == 0 and free:
+        ri = int(rng.integers(len(regions)))
+        if len(regions[ri]) < 6:
+            regions[ri].append(int(_pick(rng, free)))
+    elif action == 1:
+        non_single = [i for i, r in enumerate(regions) if len(r) > 1]
+        if non_single:
+            ri = _pick(rng, non_single)
+            cell = _pick(rng, regions[ri])
+            regions[ri].remove(int(cell))
+        elif len(regions) > 1:
+            regions.pop(int(rng.integers(len(regions))))
+        else:
+            return None
+    elif action == 2 and len(regions) < 8 and free:
+        size = int(rng.integers(1, min(3, len(free)) + 1))
+        new_region = [int(c) for c in rng.choice(free, size=size, replace=False)]
+        regions.append(new_region)
+    else:
+        if not regions:
+            return None
+        ri = int(rng.integers(len(regions)))
+        all_cells = [c for c in range(ctx.n_cells) if c not in blocked]
+        regions[ri] = [int(_pick(rng, all_cells)) for _ in range(len(regions[ri]))]
+    seen: set[int] = set()
+    cleaned: list[list[int]] = []
+    for region in regions:
+        kept = []
+        for c in sorted(set(int(x) for x in region)):
+            if c not in blocked and c not in seen:
+                kept.append(c)
+                seen.add(c)
+        if kept:
+            cleaned.append(kept)
+    if not cleaned:
+        return None
+    base["setup"]["regions"] = sorted(cleaned)
+    return _finish(base)
 
 
 def _op_scoring(program, rng):
@@ -1337,6 +1658,9 @@ def _operators_for(program):
         ("max_turns", 0.5, _op_max_turns),
         ("convert_family", 2.5, _op_convert_family),
         ("scoring", 0.5, _op_scoring),
+        ("regions", 0.5, _op_regions),
+        ("action_points", 0.4, _op_action_points),
+        ("phases", 0.5, _op_phases),
         ("capture_trigger", 0.4, _op_capture_trigger),
     ]
     if family == "go":
@@ -1352,6 +1676,8 @@ def _operators_for(program):
             ("piece_objective", 1.0, _op_piece_objective),
             ("piece_moves", 2.0, _op_piece_moves),
             ("promotion", 0.8, _op_promotion),
+            ("displacement", 0.7, _op_displacement),
+            ("resources", 0.6, _op_piece_resources),
             ("piece_set", 1.2, _op_piece_set),
             ("piece_layout", 1.8, _op_piece_layout),
             ("objective_expr", 0.8, _op_piece_expr),
@@ -1497,7 +1823,7 @@ def propose_program_base_mutation(
             w_now /= w_now.sum()
             idx = int(rng.choice(len(ops_now), p=w_now))
             name, _w, fn = ops_now[idx]
-            if name in ("scoring", "capture_trigger"):
+            if name in ("scoring", "capture_trigger", "regions"):
                 nxt = fn(cand, rng)
             else:
                 nxt = fn(_base_of(cand), rng)

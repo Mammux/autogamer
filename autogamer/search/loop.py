@@ -71,6 +71,13 @@ class SearchConfig:
     novelty_prob: float = 0.10
     novelty_weight: float = 0.0
     crossover_prob: float = 0.05
+    # island-style subpopulations and periodic migration
+    islands: int = 1
+    migration_interval_s: float = 60.0
+    migration_every: int | None = None
+    migration_count: int = 1
+    migration_mode: str = "ring"
+    island_selection: str = "least_recent"
     # Pareto-front parent sampling and focused single-op local refinement
     pareto_fraction: float = 0.2
     refine_prob: float = 0.15
@@ -178,6 +185,22 @@ def parse_budget(text: str | float | int) -> float:
     return float(s) * mult
 
 
+@dataclass
+class Island:
+    id: int
+    archive: Archive = field(default_factory=Archive)
+    proxy_by_hash: dict[str, dict[str, Any]] = field(default_factory=dict)
+    bin_counts: dict[str, int] = field(default_factory=dict)
+    operator_weights: dict[str, float] = field(default_factory=dict)
+    inflight: int = 0
+    last_evaluated_at: float = 0.0
+    migrations_in: int = 0
+    migrations_out: int = 0
+    immigrants: list[dict[str, Any]] = field(default_factory=list)
+    proxy_count: int = 0
+    full_count: int = 0
+
+
 def run_search(
     out_dir: str,
     cfg: SearchConfig | None = None,
@@ -189,23 +212,72 @@ def run_search(
     store.set_meta("search_config", asdict(cfg))
     store.set_meta("last_started_at", time.time())
     known = store.known_hashes()
-    archive = Archive(history=store.records(valid_only=True))
-    for rec in store.records(fidelity="full", valid_only=True):
-        known.add(record_key(rec))
-        archive.add(rec)
-    proxy_by_hash: dict[str, dict[str, Any]] = {}
-    for rec in store.records(fidelity="proxy", valid_only=True):
-        known.add(record_key(rec))
-        proxy_by_hash[record_key(rec)] = rec
-    bin_counts: dict[str, int] = {}
+    n_islands = max(1, int(cfg.islands))
+    existing_all = store.records(valid_only=True)
+    loaded_weights = store.get_meta("operator_weights", {}) or {}
+    loaded_island_weights = store.get_meta("island_operator_weights", {}) or {}
+
+    def _stored_island(h: str) -> int:
+        if n_islands <= 1:
+            return 0
+        lin = store.lineage(h)
+        if lin:
+            mut = lin.get("mutation") or {}
+            raw = mut.get("island")
+            if isinstance(raw, int) and 0 <= raw < n_islands:
+                return raw
+        try:
+            return int(str(h)[:8], 16) % n_islands
+        except Exception:
+            return 0
+
+    record_island: dict[str, int] = {}
+    for rec in existing_all:
+        h = record_key(rec)
+        record_island[h] = int(record_island.get(h, _stored_island(h)))
+    islands: list[Island] = []
+    for idx in range(n_islands):
+        hist = [rec for rec in existing_all if record_island.get(record_key(rec), 0) == idx]
+        isl = Island(id=idx, archive=Archive(history=hist))
+        raw_w = loaded_island_weights.get(str(idx), loaded_island_weights.get(idx)) if isinstance(loaded_island_weights, dict) else None
+        isl.operator_weights = {
+            str(k): float(v)
+            for k, v in (raw_w if isinstance(raw_w, dict) and raw_w else loaded_weights).items()
+        }
+        islands.append(isl)
+
     counted_valid: set[str] = set()
-    for rec in store.records(valid_only=True):
+    for rec in store.records(fidelity="full", valid_only=True):
+        h = record_key(rec)
+        known.add(h)
+        isl = islands[record_island.get(h, 0)]
+        isl.archive.add(rec)
+        isl.archive.observe(rec)
+        isl.full_count += 1
+    for rec in store.records(fidelity="proxy", valid_only=True):
+        h = record_key(rec)
+        known.add(h)
+        isl = islands[record_island.get(h, 0)]
+        isl.proxy_by_hash[h] = rec
+        isl.archive.observe(rec)
+        isl.proxy_count += 1
+    for rec in existing_all:
         rh = record_key(rec)
         if rh in counted_valid:
             continue
         counted_valid.add(rh)
+        isl = islands[record_island.get(rh, 0)]
         key = archive_key(rec)
-        bin_counts[key] = bin_counts.get(key, 0) + 1
+        isl.bin_counts[key] = isl.bin_counts.get(key, 0) + 1
+    migration_history: list[dict[str, Any]] = list(store.get_meta("island_migrations", []) or [])
+    for m in migration_history:
+        try:
+            src_i, tgt_i = int(m.get("from", 0)), int(m.get("to", 0))
+            if 0 <= src_i < n_islands and 0 <= tgt_i < n_islands:
+                islands[src_i].migrations_out += 1
+                islands[tgt_i].migrations_in += 1
+        except Exception:
+            pass
     full_durations: list[float] = []
     full_durations_by_family: dict[str, list[float]] = {}
     for rec in store.records(fidelity="full"):
@@ -225,17 +297,15 @@ def run_search(
         "cache_hits": 0,
         "novelty_parents": 0,
         "crossovers": 0,
+        "migrations": 0,
     }
     model_dir = os.path.join(out_dir, "models")
     cache = EvalCache(cfg.cache_path) if cfg.cache_path else None
     executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else SyncExecutor()
     inflight: dict[Future, dict[str, Any]] = {}
-    pending: list[dict[str, Any]] = []
+    pending: list[tuple[int, dict[str, Any]]] = []
     proposal_meta: dict[str, dict[str, Any]] = {}
-    loaded_weights = store.get_meta("operator_weights", {}) or {}
-    operator_weights: dict[str, float] = {
-        str(k): float(v) for k, v in loaded_weights.items()
-    }
+    operator_weights: dict[str, float] = islands[0].operator_weights
 
     def remaining() -> float:
         return deadline - time.time()
@@ -273,6 +343,11 @@ def run_search(
         eval_cfg = task["config"]
         fp = task["fingerprint"]
         fam = task.get("family", "classic")
+        island_id = int(task.get("island", 0))
+        island = islands[island_id]
+        island.inflight = max(0, island.inflight - 1)
+        island.last_evaluated_at = time.time()
+        record_island[h] = island_id
         if from_cache:
             counters["cache_hits"] += 1
             rec["cache_hit"] = True
@@ -295,7 +370,7 @@ def run_search(
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
         if rec.get("valid"):
-            archive.observe(rec)
+            island.archive.observe(rec)
         # Adaptive operator weights: reward operators behind successful full
         # evaluations, decay those behind failures/very weak candidates.
         if cfg.adapt_operators:
@@ -303,31 +378,34 @@ def run_search(
             ops = mut.get("ops") or []
             if ops:
                 score_v = float(rec.get("score", 0.0))
+                weights = island.operator_weights
                 if fidelity == "full":
                     if rec.get("valid") and score_v >= cfg.promote_threshold:
                         for op in ops:
-                            w = operator_weights.get(str(op), 1.0)
-                            operator_weights[str(op)] = min(5.0, w * (1.0 + cfg.operator_reward))
+                            w = weights.get(str(op), 1.0)
+                            weights[str(op)] = min(5.0, w * (1.0 + cfg.operator_reward))
                     elif not rec.get("valid") or score_v < cfg.promote_threshold - 0.15:
                         for op in ops:
-                            w = operator_weights.get(str(op), 1.0)
-                            operator_weights[str(op)] = max(0.1, w * (1.0 - cfg.operator_decay))
+                            w = weights.get(str(op), 1.0)
+                            weights[str(op)] = max(0.1, w * (1.0 - cfg.operator_decay))
                 elif fidelity == "proxy" and rec.get("valid") and score_v < 0.15:
                     for op in ops:
-                        w = operator_weights.get(str(op), 1.0)
-                        operator_weights[str(op)] = max(0.1, w * 0.995)
+                        w = weights.get(str(op), 1.0)
+                        weights[str(op)] = max(0.1, w * 0.995)
         if rec.get("valid") and h not in counted_valid:
             counted_valid.add(h)
             bkey = archive_key(rec)
-            bin_counts[bkey] = bin_counts.get(bkey, 0) + 1
+            island.bin_counts[bkey] = island.bin_counts.get(bkey, 0) + 1
         if fidelity == "proxy":
             counters["proxy"] += 1
+            island.proxy_count += 1
             if rec.get("valid"):
-                proxy_by_hash[h] = rec
-                pending.append(rec)
+                island.proxy_by_hash[h] = rec
+                pending.append((island_id, rec))
         else:
             counters["full"] += 1
-            if rec.get("valid") and archive.add(rec):
+            island.full_count += 1
+            if rec.get("valid") and island.archive.add(rec):
                 counters["promoted"] += 1
         log(
             f"{fidelity:5s} {h} score={rec.get('score', 0.0):.3f} "
@@ -342,6 +420,7 @@ def run_search(
         parent_hash: str | None = None,
         mutation: dict[str, Any] | None = None,
         precomputed_hash: str | None = None,
+        island_id: int | None = None,
     ) -> tuple[Future, dict[str, Any]]:
         prog = canonical_program(program)
         h = precomputed_hash or program_hash(prog)
@@ -349,6 +428,9 @@ def run_search(
         family = program_family(prog)
         eval_cfg = family_config(family, fidelity)
         fp = config_fingerprint(eval_cfg)
+        iid = 0 if island_id is None else int(island_id)
+        if n_islands > 1 and mutation is not None:
+            mutation = {**mutation, "island": iid}
         task = {
             "program": prog,
             "hash": h,
@@ -358,6 +440,7 @@ def run_search(
             "parent_hash": parent_hash,
             "mutation": mutation,
             "config": eval_cfg,
+            "island": iid,
         }
         fut: Future | None = None
         if cache is not None:
@@ -373,7 +456,12 @@ def run_search(
             }
             fut = executor.submit(evaluate_worker, payload)
         if fidelity == "proxy" and (parent_hash is not None or mutation is not None):
-            proposal_meta[h] = {"parent_hash": parent_hash, "mutation": mutation}
+            proposal_meta[h] = {
+                "parent_hash": parent_hash,
+                "mutation": mutation,
+                "island": iid,
+            }
+        islands[iid].inflight += 1
         inflight[fut] = task
         return fut, task
 
@@ -393,10 +481,15 @@ def run_search(
             from_cache = False
         return handle_result(task, raw, from_cache)
 
-    def propose_candidate() -> tuple[dict[str, Any], str, str | None, dict[str, Any]] | None:
+    def propose_candidate(island: Island) -> tuple[dict[str, Any], str, str | None, dict[str, Any]] | None:
         for _ in range(25):
-            archive_entries = archive.entries()
-            entries = archive_entries if archive_entries else list(proxy_by_hash.values())
+            archive_entries = island.archive.entries()
+            entries = list(archive_entries) if archive_entries else list(island.proxy_by_hash.values())
+            if island.immigrants:
+                by_h = {record_key(e): e for e in entries}
+                for imm in island.immigrants:
+                    by_h.setdefault(record_key(imm), imm)
+                entries = list(by_h.values())
             do_restart = (not entries) or rng.random() < cfg.restart_prob
             parent_rec: dict[str, Any] | None = None
             local = False
@@ -405,7 +498,7 @@ def run_search(
                 if local:
                     # Local refinement: pick from the Pareto front (or archive top)
                     # and apply a single focused operator.
-                    front = archive.front_entries() if archive_entries else []
+                    front = island.archive.front_entries() if archive_entries else []
                     pool = front or entries
                     pool = sorted(
                         pool, key=lambda r: r.get("score", 0.0), reverse=True
@@ -415,7 +508,7 @@ def run_search(
                     # Behavior-space novelty pick: favor parents far from what
                     # has already been evaluated.
                     weights = np.array(
-                        [max(1e-6, archive.novelty(e)) for e in entries],
+                        [max(1e-6, island.archive.novelty(e)) for e in entries],
                         dtype=float,
                     )
                     probs = weights / weights.sum()
@@ -426,7 +519,7 @@ def run_search(
                     # before full incumbents exist): rarer behavioral bins are favoured.
                     weights = np.array(
                         [
-                            1.0 / math.sqrt(1.0 + bin_counts.get(archive_key(e), 0))
+                            1.0 / math.sqrt(1.0 + island.bin_counts.get(archive_key(e), 0))
                             for e in entries
                         ],
                         dtype=float,
@@ -436,7 +529,7 @@ def run_search(
                 elif archive_entries and rng.random() < cfg.pareto_fraction:
                     # Pareto parent selection: draw from the non-dominated front
                     # so different criteria trade-offs keep contributing.
-                    front = archive.front_entries() or archive_entries
+                    front = island.archive.front_entries() or archive_entries
                     parent_rec = front[int(rng.integers(len(front)))]
                 else:
                     exploit_entries = entries
@@ -447,7 +540,7 @@ def run_search(
                     scores = np.array(
                         [
                             float(e.get("score", 0.0))
-                            + float(cfg.novelty_weight) * archive.novelty(e)
+                            + float(cfg.novelty_weight) * island.archive.novelty(e)
                             for e in exploit_entries
                         ],
                         dtype=float,
@@ -466,15 +559,14 @@ def run_search(
             else:
                 parent_prog = program_from_record(parent_rec)
                 if (
-                    archive_entries
-                    and len(archive_entries) > 1
+                    len(entries) > 1
                     and not local
                     and rng.random() < float(cfg.crossover_prob)
                 ):
                     parent_family = program_family(parent_prog)
                     mates = [
                         e
-                        for e in archive_entries
+                        for e in entries
                         if record_key(e) != record_key(parent_rec)
                         and program_family(program_from_record(e)) == parent_family
                     ]
@@ -503,7 +595,7 @@ def run_search(
                 res = propose_program_mutation(
                     parent_prog,
                     rng,
-                    operator_weights=operator_weights if cfg.adapt_operators else None,
+                    operator_weights=island.operator_weights if cfg.adapt_operators else None,
                     n_ops=1 if local else None,
                     max_complexity_score=cfg.max_complexity_score,
                 )
@@ -531,7 +623,7 @@ def run_search(
         )
         seed_records: list[dict[str, Any]] = []
         seed_futures: list[Future] = []
-        for name in builtin_names:
+        for idx, name in enumerate(builtin_names):
             if remaining() <= 0 and (seed_records or seed_futures):
                 break
             prog = builtin_program(BUILTINS[name])
@@ -540,8 +632,12 @@ def run_search(
                 rec = store.record_for(h, "proxy")
                 if rec is not None:
                     seed_records.append(rec)
+                    record_island.setdefault(h, idx % n_islands if h not in record_island else record_island[h])
                 continue
-            fut, _task = submit(prog, "proxy", mutation={"type": "seed"})
+            iid = idx % n_islands
+            fut, _task = submit(
+                prog, "proxy", mutation={"type": "seed"}, island_id=iid
+            )
             seed_futures.append(fut)
         if seed_futures:
             wait(seed_futures, return_when=ALL_COMPLETED)
@@ -549,25 +645,39 @@ def run_search(
                 if fut in inflight:
                     seed_records.append(process_future(fut))
 
-        valid_seeds = sorted(
-            [
-                r
-                for r in seed_records
-                if r.get("valid") and r.get("fidelity") == "proxy"
-            ],
-            key=lambda r: r.get("score", 0.0),
-            reverse=True,
-        )
-        for rec in valid_seeds[: cfg.seed_full_top]:
-            if remaining() < est_full() * 0.7:
-                break
-            h = record_key(rec)
-            if store.has(h, "full"):
-                cached_full = store.record_for(h, "full")
-                if cached_full is not None:
-                    archive.add(cached_full)
+        valid_by_island: dict[int, list[dict[str, Any]]] = {isl.id: [] for isl in islands}
+        for rec in seed_records:
+            if not (rec.get("valid") and rec.get("fidelity") == "proxy"):
                 continue
-            submit(program_from_record(rec), "full", precomputed_hash=h, mutation={"type": "seed"})
+            h = record_key(rec)
+            iid = record_island.get(h)
+            if iid is None:
+                iid = _stored_island(h)
+                record_island[h] = iid
+            valid_by_island.setdefault(iid, []).append(rec)
+        for isl in islands:
+            valid_seeds = sorted(
+                valid_by_island.get(isl.id, []),
+                key=lambda r: r.get("score", 0.0),
+                reverse=True,
+            )
+            for rec in valid_seeds[: cfg.seed_full_top]:
+                if remaining() < est_full() * 0.7:
+                    break
+                h = record_key(rec)
+                if store.has(h, "full"):
+                    cached_full = store.record_for(h, "full")
+                    if cached_full is not None:
+                        cached_isl = islands[record_island.get(h, isl.id)]
+                        cached_isl.archive.add(cached_full)
+                    continue
+                submit(
+                    program_from_record(rec),
+                    "full",
+                    precomputed_hash=h,
+                    mutation={"type": "seed"},
+                    island_id=isl.id,
+                )
         if inflight:
             wait(list(inflight.keys()), return_when=ALL_COMPLETED)
             for fut in list(inflight.keys()):
@@ -575,15 +685,96 @@ def run_search(
 
         # ---- evolution loop ---------------------------------------------
         started = 0
+        last_migration_time = t_start
+        last_migration_eval = 0
+        last_migrated_at: dict[str, float] = {}
+
+        def choose_island() -> Island:
+            if n_islands == 1:
+                return islands[0]
+            if cfg.island_selection == "uniform":
+                return islands[int(rng.integers(n_islands))]
+            return min(
+                islands,
+                key=lambda isl: (isl.inflight, isl.last_evaluated_at, isl.id),
+            )
+
+        def maybe_migrate() -> None:
+            nonlocal last_migration_time, last_migration_eval
+            if n_islands <= 1:
+                return
+            now = time.time()
+            due_time = (now - last_migration_time) >= max(0.0, float(cfg.migration_interval_s))
+            due_eval = (
+                cfg.migration_every is not None
+                and (started - last_migration_eval) >= max(1, int(cfg.migration_every))
+            )
+            if not (due_time or due_eval):
+                return
+            moved = 0
+            cooldown = max(1.0, float(cfg.migration_interval_s))
+            for src in islands:
+                entries = src.archive.entries()
+                if not entries:
+                    continue
+                picks: list[dict[str, Any]] = []
+                top = max(entries, key=lambda r: float(r.get("score", 0.0)))
+                picks.append(top)
+                if int(cfg.migration_count) > 1:
+                    others = [e for e in entries if record_key(e) != record_key(top)]
+                    if others:
+                        picks.append(max(others, key=lambda e: src.archive.novelty(e)))
+                if len(picks) < int(cfg.migration_count):
+                    for e in sorted(entries, key=lambda r: float(r.get("score", 0.0)), reverse=True):
+                        if all(record_key(e) != record_key(p) for p in picks):
+                            picks.append(e)
+                        if len(picks) >= int(cfg.migration_count):
+                            break
+                for rec in picks[: max(1, int(cfg.migration_count))]:
+                    h = record_key(rec)
+                    if h in last_migrated_at and now - last_migrated_at[h] < cooldown:
+                        continue
+                    if cfg.migration_mode == "ring":
+                        tgt_id = (src.id + 1) % n_islands
+                    else:
+                        tgt_id = int(rng.integers(n_islands - 1))
+                        if tgt_id >= src.id:
+                            tgt_id += 1
+                    if tgt_id == src.id:
+                        continue
+                    tgt = islands[tgt_id]
+                    tgt.archive.observe(rec)
+                    tgt.archive.add(rec)
+                    if all(record_key(imm) != h for imm in tgt.immigrants):
+                        tgt.immigrants.append(rec)
+                        if len(tgt.immigrants) > 16:
+                            tgt.immigrants = tgt.immigrants[-16:]
+                    src.migrations_out += 1
+                    tgt.migrations_in += 1
+                    last_migrated_at[h] = now
+                    migration_history.append(
+                        {"from": src.id, "to": tgt_id, "hash": h, "time": now}
+                    )
+                    counters["migrations"] = int(counters.get("migrations", 0)) + 1
+                    moved += 1
+            last_migration_time = now
+            last_migration_eval = started
+            if moved and progress is not None:
+                log(f"migrated {moved} elite(s) across {n_islands} islands")
+
         while True:
             if remaining() <= 0 and not inflight:
                 break
             if cfg.max_candidates is not None and started >= cfg.max_candidates and not inflight:
                 break
 
+            maybe_migrate()
+
             # promote the best pending proxy batch whenever a worker slot is free
             if pending and len(inflight) < workers:
-                best = max(pending, key=lambda r: r.get("score", 0.0))
+                prove_iid, best = max(
+                    pending, key=lambda item: item[1].get("score", 0.0)
+                )
                 ready = (
                     best.get("score", 0.0) >= cfg.promote_threshold
                     or len(pending) >= cfg.promote_batch
@@ -601,6 +792,7 @@ def run_search(
                                 parent_hash=meta.get("parent_hash"),
                                 mutation=meta.get("mutation"),
                                 precomputed_hash=h,
+                                island_id=int(meta.get("island", prove_iid)),
                             )
 
             # fill free worker slots with fresh proxy candidates
@@ -609,12 +801,20 @@ def run_search(
                 and len(inflight) < workers
                 and (cfg.max_candidates is None or started < cfg.max_candidates)
             ):
-                proposal = propose_candidate()
+                target_island = choose_island()
+                proposal = propose_candidate(target_island)
                 if proposal is None:
                     break
                 cand_prog, h, ph, mut = proposal
                 started += 1
-                submit(cand_prog, "proxy", ph, mut, precomputed_hash=h)
+                submit(
+                    cand_prog,
+                    "proxy",
+                    ph,
+                    mut,
+                    precomputed_hash=h,
+                    island_id=target_island.id,
+                )
 
             if not inflight:
                 break
@@ -639,21 +839,59 @@ def run_search(
 
     store.set_meta("last_finished_at", time.time())
     if cfg.adapt_operators:
+        merged_weights: dict[str, list[float]] = {}
+        for isl in islands:
+            for k, v in isl.operator_weights.items():
+                merged_weights.setdefault(str(k), []).append(float(v))
+        operator_weights = {
+            k: float(sum(vals) / max(1, len(vals)))
+            for k, vals in merged_weights.items()
+        }
         store.set_meta("operator_weights", operator_weights)
+        if n_islands > 1:
+            store.set_meta(
+                "island_operator_weights",
+                {str(isl.id): isl.operator_weights for isl in islands},
+            )
+    if n_islands > 1:
+        store.set_meta("island_migrations", migration_history)
     full_records = store.records(fidelity="full", valid_only=True)
     best_rec: dict[str, Any] | None = None
     if full_records:
         best_rec = max(full_records, key=lambda r: r.get("score", 0.0))
+    island_summary = []
+    for isl in islands:
+        entries = isl.archive.entries()
+        island_summary.append(
+            {
+                "id": isl.id,
+                "archive_bins": len(isl.archive),
+                "proxy": int(isl.proxy_count),
+                "full": int(isl.full_count),
+                "best_score": (
+                    float(max((r.get("score", 0.0) for r in entries), default=0.0))
+                    if entries
+                    else None
+                ),
+                "migrations_in": int(isl.migrations_in),
+                "migrations_out": int(isl.migrations_out),
+                "inflight": int(isl.inflight),
+            }
+        )
+    total_bins = sum(len(isl.archive) for isl in islands)
+    total_front = sum(len(isl.archive.front_entries()) for isl in islands)
     result = {
         "run_dir": out_dir,
         "elapsed_seconds": round(time.time() - t_start, 2),
         "new_evaluations": counters,
         "total_proxy": store.count("proxy"),
         "total_full": store.count("full"),
-        "archive_bins": len(archive),
-        "pareto_front": len(archive.front_entries()),
+        "archive_bins": total_bins,
+        "pareto_front": total_front,
         "novelty_parents": int(counters.get("novelty_parents", 0)),
         "crossovers": int(counters.get("crossovers", 0)),
+        "islands": island_summary,
+        "migrations": int(counters.get("migrations", 0)),
         "operator_weights": (
             {k: round(v, 3) for k, v in sorted(operator_weights.items())}
             if cfg.adapt_operators

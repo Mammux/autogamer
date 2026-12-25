@@ -70,6 +70,14 @@ class State:
     pieces1: tuple[int, ...] = ()
     # consecutive passes (go mode only)
     passes: int = 0
+    # remaining actions in the current turn for action-point programs
+    actions_left: int = 0
+    # sparse piece resources: sorted (cell, uses_left, cooldown_left); -1 uses = unlimited
+    resources0: tuple[tuple[int, int, int], ...] = ()
+    resources1: tuple[tuple[int, int, int], ...] = ()
+    # phased objectives state
+    phase: int = 0
+    phase_plies: int = 0
 
 
 class CompiledRules:
@@ -105,6 +113,7 @@ class CompiledRules:
         "feature_channels",
         "piece_leapers",
         "piece_rays",
+        "piece_move_effects",
         "go_mode",
         "ko_rule",
         "komi",
@@ -127,6 +136,13 @@ class CompiledRules:
         "initial_pieces",
         "pieces",
         "piece_promotions",
+        "region_masks",
+        "action_points",
+        "piece_cooldowns",
+        "piece_max_uses",
+        "has_piece_resources",
+        "phase_count",
+        "phase_transitions",
     )
 
     def __init__(self, program: dict[str, Any]):
@@ -145,6 +161,16 @@ class CompiledRules:
             self.blocked_mask |= 1 << c
         self.unblocked_mask = ((1 << n) - 1) & ~self.blocked_mask
         self.cell_bits = tuple(1 << c for c in range(n))
+        region_masks = []
+        for region in setup.get("regions") or []:
+            mask = 0
+            for cell in region:
+                ci = int(cell)
+                if 0 <= ci < n:
+                    mask |= 1 << ci
+            if mask:
+                region_masks.append(mask)
+        self.region_masks = tuple(region_masks)
         spec0, spec1 = program_players(program)
         self.specs = (spec0, spec1)
         self.line_masks = (
@@ -159,12 +185,24 @@ class CompiledRules:
         self.mode = str(setup.get("mode", "place"))
         self.initial = str(setup.get("initial", "none"))
         self.max_turns = int(setup.get("max_turns", 2 * n))
+        self.action_points = int(setup.get("action_points", 1) or 1)
         self.repetition_limit = setup.get("repetition_limit")
         self.piece_mode = self.mode == "pieces"
         self.go_mode = self.mode == "go"
         self.pieces = tuple(setup.get("pieces") or ())
         self.piece_ids = tuple(str(p.get("id", "")) for p in self.pieces)
         self.piece_royal = tuple(bool(p.get("royal")) for p in self.pieces)
+        self.piece_cooldowns = tuple(
+            int(p.get("cooldown", 0) or 0) for p in self.pieces
+        )
+        self.piece_max_uses = tuple(
+            int(p.get("max_uses", 0) or 0) for p in self.pieces
+        )
+        self.has_piece_resources = bool(
+            self.piece_mode
+            and any(c > 0 for c in self.piece_cooldowns)
+            or (self.piece_mode and any(u > 0 for u in self.piece_max_uses))
+        )
         self.piece_promotions: dict[int, tuple[int, tuple[int, int]]] = {}
         if self.piece_mode:
             id_to_idx = {pid: i for i, pid in enumerate(self.piece_ids)}
@@ -185,7 +223,11 @@ class CompiledRules:
                 else:
                     masks = far_masks
                 self.piece_promotions[t] = (id_to_idx[str(target_id)], masks)
-        self.feature_channels = (2 * len(self.pieces) + 3) if self.piece_mode else 5
+        self.feature_channels = (
+            ((2 * len(self.pieces) + 3) + (4 if self.has_piece_resources else 0))
+            if self.piece_mode
+            else 5
+        )
         self.initial_pieces = tuple(
             (int(item[0]), int(item[1]), str(item[2]))
             for item in (setup.get("initial_pieces") or ())
@@ -218,6 +260,45 @@ class CompiledRules:
                 }
             )
         self.termination = dict(program.get("termination") or {})
+        setup_phases = setup.get("phases") or []
+        obj_phases = [
+            int(o.get("phase", 0) or 0)
+            for o in (program.get("objectives") or [])
+            if isinstance(o, dict) and o.get("phase") is not None
+        ]
+        self.phase_count = max(
+            [1, len(setup_phases)] + [p + 1 for p in obj_phases]
+        )
+        self.phase_transitions: list[dict[str, Any]] = []
+        for t in program.get("triggers") or []:
+            if not isinstance(t, dict):
+                continue
+            for eff in t.get("effects") or []:
+                if not isinstance(eff, dict) or eff.get("effect") != "advance_phase":
+                    continue
+                when = t.get("when")
+                code = None
+                if when is not None and not (
+                    when.get("op") == "const" and when.get("value") is True
+                ):
+                    try:
+                        code = compile_expr_cached(when)
+                    except Exception:
+                        code = None
+                self.phase_transitions.append(
+                    {
+                        "id": t.get("id"),
+                        "from": int(eff.get("from", 0)),
+                        "to": int(eff.get("to", int(eff.get("from", 0)) + 1)),
+                        "after_plies": (
+                            int(eff["after_plies"])
+                            if eff.get("after_plies") is not None
+                            else None
+                        ),
+                        "on_capture": bool(eff.get("on_capture", False)),
+                        "when_code": code,
+                    }
+                )
         self.action_kinds = {
             str(a.get("kind"))
             for a in (program.get("actions") or [])
@@ -273,18 +354,21 @@ class CompiledRules:
 
         self.piece_leapers: tuple[Any, ...] = ()
         self.piece_rays: tuple[Any, ...] = ()
+        self.piece_move_effects: tuple[dict[int, tuple[str, int | None]], ...] = ()
         if self.piece_mode:
             leapers_players = []
             rays_players = []
+            effects_players = []
             for player in (0, 1):
                 leapers_types = []
                 rays_types = []
-                for piece in self.pieces:
+                effects: dict[int, tuple[str, int | None]] = {}
+                for ti_piece, piece in enumerate(self.pieces):
                     leaper_cells = []
                     ray_cells_list = []
                     for src in range(n):
                         x0, y0 = src % w, src // w
-                        leaper_map: dict[int, list[bool]] = {}
+                        leaper_map: dict[tuple[int, str, int | None], list[bool]] = {}
                         ray_entries = []
                         for pat in piece.get("moves", []):
                             relative = bool(pat.get("relative", False))
@@ -296,6 +380,9 @@ class CompiledRules:
                             cap = str(pat.get("capture", "any"))
                             allow_empty = cap in ("any", "empty")
                             allow_capture = cap in ("any", "capture")
+                            disp = str(pat.get("displacement", "none") or "none")
+                            if disp not in ("none", "push", "swap"):
+                                disp = "none"
                             max_range = pat.get("max_range")
                             for dx, dy in steps:
                                 nx, ny = x0 + dx, y0 + dy
@@ -303,11 +390,26 @@ class CompiledRules:
                                     dst = ny * w + nx
                                     if self.blocked_mask & (1 << dst):
                                         continue
-                                    entry = leaper_map.setdefault(dst, [False, False])
+                                    push_cell: int | None = None
+                                    if disp == "push":
+                                        sdx = 0 if dx == 0 else (1 if dx > 0 else -1)
+                                        sdy = 0 if dy == 0 else (1 if dy > 0 else -1)
+                                        px, py = nx + sdx, ny + sdy
+                                        if 0 <= px < w and 0 <= py < h:
+                                            pc = py * w + px
+                                            if not (self.blocked_mask & (1 << pc)):
+                                                push_cell = pc
+                                    key = (dst, disp, push_cell)
+                                    entry = leaper_map.setdefault(key, [False, False])
                                     entry[0] = entry[0] or allow_empty
                                     entry[1] = entry[1] or allow_capture
+                                    aid = n + src * n + dst
+                                    ekey = ti_piece * self.action_space + aid
+                                    if disp != "none" and ekey not in effects:
+                                        effects[ekey] = (disp, push_cell)
                             for dx, dy in rays:
                                 cells = []
+                                push_cells: list[int | None] = []
                                 nx, ny = x0 + dx, y0 + dy
                                 steps_taken = 0
                                 while 0 <= nx < w and 0 <= ny < h:
@@ -317,15 +419,40 @@ class CompiledRules:
                                     if self.blocked_mask & (1 << dst):
                                         break
                                     cells.append(dst)
+                                    pc: int | None = None
+                                    if disp == "push":
+                                        px, py = nx + dx, ny + dy
+                                        if 0 <= px < w and 0 <= py < h:
+                                            cand_pc = py * w + px
+                                            if not (self.blocked_mask & (1 << cand_pc)):
+                                                pc = cand_pc
+                                    push_cells.append(pc)
                                     steps_taken += 1
                                     nx += dx
                                     ny += dy
                                 if cells:
-                                    ray_entries.append((tuple(cells), allow_empty, allow_capture))
+                                    aid_dummy = None
+                                    for idx_c, dst_c in enumerate(cells):
+                                        aid = n + src * n + dst_c
+                                        ekey = ti_piece * self.action_space + aid
+                                        if disp != "none" and ekey not in effects:
+                                            effects[ekey] = (disp, push_cells[idx_c])
+                                    ray_entries.append(
+                                        (
+                                            tuple(cells),
+                                            allow_empty,
+                                            allow_capture,
+                                            disp,
+                                            tuple(push_cells),
+                                        )
+                                    )
                         leaper_cells.append(
                             tuple(
-                                (dst, flags[0], flags[1])
-                                for dst, flags in sorted(leaper_map.items())
+                                (dst, flags[0], flags[1], disp, push_cell)
+                                for (dst, disp, push_cell), flags in sorted(
+                                    leaper_map.items(),
+                                    key=lambda kv: (kv[0][0], kv[0][2] is None, kv[0][1], kv[0][2] or -1),
+                                )
                             )
                         )
                         ray_cells_list.append(tuple(ray_entries))
@@ -333,8 +460,10 @@ class CompiledRules:
                     rays_types.append(tuple(ray_cells_list))
                 leapers_players.append(tuple(leapers_types))
                 rays_players.append(tuple(rays_types))
+                effects_players.append(effects)
             self.piece_leapers = tuple(leapers_players)
             self.piece_rays = tuple(rays_players)
+            self.piece_move_effects = tuple(effects_players)
 
 
 _COMPILE_CACHE: dict[str, CompiledRules] = {}
@@ -371,12 +500,39 @@ def decode_action(compiled: CompiledRules, action: int) -> tuple[str, int, int]:
     return "swap", -1, -1
 
 
-def position_key(compiled: CompiledRules, p0: int, p1: int, turn: int) -> int:
-    return p0 | (p1 << compiled.n) | (turn << (2 * compiled.n))
+def position_key(
+    compiled: CompiledRules,
+    p0: int,
+    p1: int,
+    turn: int,
+    actions_left: int = 0,
+    phase: int = 0,
+    phase_plies: int = 0,
+) -> int:
+    n = compiled.n
+    key = p0 | (p1 << n) | (turn << (2 * n))
+    shift = 2 * n + 1
+    if int(getattr(compiled, "action_points", 1) or 1) > 1:
+        key |= (int(actions_left) & 0x7) << shift
+        shift += 3
+    if int(getattr(compiled, "phase_count", 1) or 1) > 1:
+        key |= (int(phase) & 0x3) << shift
+        shift += 2
+        key |= (int(phase_plies) & 0x7F) << shift
+        shift += 7
+    return key
 
 
 def position_key_state(compiled: CompiledRules, state: State) -> int:
-    return position_key(compiled, state.p0, state.p1, state.turn)
+    return position_key(
+        compiled,
+        state.p0,
+        state.p1,
+        state.turn,
+        int(getattr(state, "actions_left", 0) or 0),
+        int(getattr(state, "phase", 0) or 0),
+        int(getattr(state, "phase_plies", 0) or 0),
+    )
 
 
 def _iter_bits(mask: int):
@@ -487,6 +643,58 @@ def _move_actions(
     return out
 
 
+def _resources_dict(entries: tuple[tuple[int, int, int], ...]) -> dict[int, list[int]]:
+    out: dict[int, list[int]] = {}
+    for item in entries or ():
+        out[int(item[0])] = [int(item[1]), int(item[2])]
+    return out
+
+
+def _resources_tuple(res: dict[int, list[int]]) -> tuple[tuple[int, int, int], ...]:
+    return tuple(
+        sorted((int(cell), int(vals[0]), int(vals[1])) for cell, vals in res.items())
+    )
+
+
+def _initial_piece_resources(
+    compiled: CompiledRules, player: int
+) -> tuple[tuple[int, int, int], ...]:
+    if not compiled.piece_mode or not compiled.has_piece_resources:
+        return ()
+    idx = {pid: i for i, pid in enumerate(compiled.piece_ids)}
+    out: list[tuple[int, int, int]] = []
+    for pl, cell, pid in compiled.initial_pieces:
+        if int(pl) != int(player):
+            continue
+        ti = idx.get(str(pid))
+        if ti is None:
+            continue
+        cd = compiled.piece_cooldowns[ti]
+        mu = compiled.piece_max_uses[ti]
+        if cd > 0 or mu > 0:
+            out.append((int(cell), int(mu) if mu > 0 else -1, 0))
+    return tuple(sorted(out))
+
+
+def _decay_resources(
+    entries: tuple[tuple[int, int, int], ...]
+) -> tuple[tuple[int, int, int], ...]:
+    if not entries:
+        return entries
+    return tuple(
+        (int(cell), int(uses), max(0, int(cd) - 1))
+        for cell, uses, cd in entries
+    )
+
+
+def _piece_resource_blocked(compiled: CompiledRules, res: dict[int, list[int]], cell: int) -> bool:
+    vals = res.get(int(cell))
+    if vals is None:
+        return False
+    uses, cd = int(vals[0]), int(vals[1])
+    return cd > 0 or (uses >= 0 and uses <= 0)
+
+
 def _piece_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
     if "move" not in getattr(compiled, "action_kinds", ()):
         return []
@@ -502,29 +710,47 @@ def _piece_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
     rays_p = compiled.piece_rays[player]
     acts: list[int] = []
     seen: set[int] = set()
+    own_res = _resources_dict(state.resources0 if player == 0 else state.resources1)
     for t, own in enumerate(own_pieces):
         bits = own
         while bits:
             lsb = bits & -bits
             src = lsb.bit_length() - 1
             bits ^= lsb
+            if _piece_resource_blocked(compiled, own_res, src):
+                continue
             base = n + src * n
-            for dst, allow_empty, allow_capture in leapers_p[t][src]:
+            for dst, allow_empty, allow_capture, disp, push_cell in leapers_p[t][src]:
                 bit = 1 << dst
                 if occupied & bit:
                     if not (opp_board & bit and allow_capture):
                         continue
+                    if disp == "push":
+                        if (
+                            push_cell is None
+                            or push_cell == src
+                            or (occupied & (1 << push_cell))
+                        ):
+                            continue
                 elif not allow_empty:
                     continue
                 a = base + dst
                 if a not in seen:
                     seen.add(a)
                     acts.append(a)
-            for cells, allow_empty, allow_capture in rays_p[t][src]:
-                for dst in cells:
+            for cells, allow_empty, allow_capture, disp, push_cells in rays_p[t][src]:
+                for idx_c, dst in enumerate(cells):
                     bit = 1 << dst
                     if occupied & bit:
                         if opp_board & bit and allow_capture:
+                            if disp == "push":
+                                push_cell = push_cells[idx_c]
+                                if (
+                                    push_cell is None
+                                    or push_cell == src
+                                    or (occupied & (1 << push_cell))
+                                ):
+                                    break
                             a = base + dst
                             if a not in seen:
                                 seen.add(a)
@@ -544,9 +770,17 @@ def _piece_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
         safe: list[int] = []
         for a in acts:
             try:
-                np0, np1, _mover, _dst, _royal, npieces0, npieces1 = _apply_piece_move(
-                    compiled, state, a
-                )
+                (
+                    np0,
+                    np1,
+                    _mover,
+                    _dst,
+                    _royal,
+                    npieces0,
+                    npieces1,
+                    nres0,
+                    nres1,
+                ) = _apply_piece_move(compiled, state, a)
             except ValueError:
                 continue
             if compiled.royal_check and piece_royal_attacked(
@@ -711,7 +945,13 @@ def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
     if compiled.go_mode:
         return _go_legal_actions(compiled, state)
     if compiled.piece_mode:
-        return _piece_legal_actions(compiled, state)
+        piece_acts = _piece_legal_actions(compiled, state)
+        if (
+            compiled.action_points > 1
+            and state.actions_left < compiled.action_points
+        ):
+            piece_acts = piece_acts + [compiled.swap_action]
+        return piece_acts
     spec = compiled.specs[state.turn]
     own, opp, occupied, empty = _boards(compiled, state)
     mode = compiled.mode
@@ -740,6 +980,8 @@ def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
         and state.turn == 1
         and occupied.bit_count() == 1
     ):
+        actions = actions + [compiled.swap_action]
+    if compiled.action_points > 1 and state.actions_left < compiled.action_points:
         actions = actions + [compiled.swap_action]
     return actions
 
@@ -816,7 +1058,17 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
 
 def _apply_piece_move(
     compiled: CompiledRules, state: State, action: int
-) -> tuple[int, int, int, int, bool, tuple[int, ...], tuple[int, ...]]:
+) -> tuple[
+    int,
+    int,
+    int,
+    int,
+    bool,
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[tuple[int, int, int], ...],
+    tuple[tuple[int, int, int], ...],
+]:
     n = compiled.n
     if action < n or action >= compiled.swap_action:
         raise ValueError("piece rulesets only support move actions")
@@ -827,6 +1079,10 @@ def _apply_piece_move(
     pieces1 = list(state.pieces1)
     mover_pieces = pieces0 if mover == 0 else pieces1
     opp_pieces = pieces1 if mover == 0 else pieces0
+    res0 = _resources_dict(state.resources0)
+    res1 = _resources_dict(state.resources1)
+    mover_res = res0 if mover == 0 else res1
+    opp_res = res1 if mover == 0 else res0
     sbit, dbit = 1 << src, 1 << dst
     piece_type = -1
     for t, bb in enumerate(mover_pieces):
@@ -835,14 +1091,73 @@ def _apply_piece_move(
             break
     if piece_type < 0:
         raise ValueError("illegal move source")
+    if _piece_resource_blocked(compiled, mover_res, src):
+        raise ValueError("piece is resting or out of uses")
     mover_pieces[piece_type] &= ~sbit
     captured_royal = False
+    effect = getattr(compiled, "piece_move_effects", ((), ()))[mover].get(
+        piece_type * compiled.action_space + action, ("none", None)
+    )
+    disp, push_cell = effect
+    occupied = 0
+    for bb in pieces0:
+        occupied |= bb
+    for bb in pieces1:
+        occupied |= bb
+    opp_type = -1
     for t, bb in enumerate(opp_pieces):
         if bb & dbit:
-            opp_pieces[t] = bb & ~dbit
-            captured_royal = bool(compiled.piece_royal[t])
+            opp_type = t
             break
+    if opp_type >= 0:
+        if disp == "swap":
+            opp_pieces[opp_type] = (opp_pieces[opp_type] & ~dbit) | sbit
+        elif disp == "push":
+            if push_cell is None or push_cell == src or (occupied & (1 << push_cell)):
+                raise ValueError("illegal push destination")
+            opp_pieces[opp_type] = (opp_pieces[opp_type] & ~dbit) | (1 << push_cell)
+        else:
+            opp_pieces[opp_type] = opp_pieces[opp_type] & ~dbit
+            captured_royal = bool(compiled.piece_royal[opp_type])
     mover_pieces[piece_type] |= dbit
+    # Move piece resources with the piece (including swap/push effects).
+    if compiled.has_piece_resources:
+        mv = mover_res.pop(int(src), None)
+        if mv is None and (
+            compiled.piece_cooldowns[piece_type] > 0
+            or compiled.piece_max_uses[piece_type] > 0
+        ):
+            mu = compiled.piece_max_uses[piece_type]
+            mv = [int(mu) if mu > 0 else -1, 0]
+        if mv is not None:
+            if mv[0] >= 0:
+                mv[0] = max(0, int(mv[0]) - 1)
+            cd_cfg = int(compiled.piece_cooldowns[piece_type])
+            mv[1] = cd_cfg + 1 if cd_cfg > 0 else 0
+            mover_res[int(dst)] = [int(mv[0]), int(mv[1])]
+        if opp_type >= 0:
+            if disp == "swap":
+                ov = opp_res.pop(int(dst), None)
+                if ov is None and (
+                    compiled.piece_cooldowns[opp_type] > 0
+                    or compiled.piece_max_uses[opp_type] > 0
+                ):
+                    mu = compiled.piece_max_uses[opp_type]
+                    ov = [int(mu) if mu > 0 else -1, 0]
+                if ov is not None:
+                    opp_res[int(src)] = [int(ov[0]), int(ov[1])]
+            elif disp == "push":
+                ov = opp_res.pop(int(dst), None)
+                if ov is None and (
+                    compiled.piece_cooldowns[opp_type] > 0
+                    or compiled.piece_max_uses[opp_type] > 0
+                ):
+                    mu = compiled.piece_max_uses[opp_type]
+                    ov = [int(mu) if mu > 0 else -1, 0]
+                if ov is not None:
+                    opp_res[int(push_cell)] = [int(ov[0]), int(ov[1])]
+            else:
+                opp_res.pop(int(dst), None)
     promotion = getattr(compiled, "piece_promotions", {}).get(piece_type)
     if promotion is not None:
         target_type, zone_masks = promotion
@@ -855,7 +1170,17 @@ def _apply_piece_move(
     p1 = 0
     for bb in pieces1:
         p1 |= bb
-    return p0, p1, mover, dst, captured_royal, tuple(pieces0), tuple(pieces1)
+    return (
+        p0,
+        p1,
+        mover,
+        dst,
+        captured_royal,
+        tuple(pieces0),
+        tuple(pieces1),
+        _resources_tuple(res0),
+        _resources_tuple(res1),
+    )
 
 
 def _has_win(
@@ -866,8 +1191,13 @@ def _has_win(
     pieces1: tuple[int, ...] = (),
     full_p0: int | None = None,
     full_p1: int | None = None,
+    phase: int = 0,
 ) -> bool:
-    entries = compiled.objective_plan.get(player, [])
+    entries = [
+        e
+        for e in compiled.objective_plan.get(player, [])
+        if int(e.get("phase", 0) or 0) == int(phase)
+    ]
     if not entries:
         return False
     fast = compiled.objective_fast.get(player)
@@ -992,6 +1322,9 @@ def _make_result(
     history_new: tuple[int, ...],
     mover: int,
     immediate_winner: int | None,
+    actions_left: int = 0,
+    phase: int = 0,
+    phase_plies: int = 0,
 ) -> int:
     if immediate_winner is not None:
         return immediate_winner
@@ -999,7 +1332,9 @@ def _make_result(
     full = (p0 | p1) & compiled.unblocked_mask == compiled.unblocked_mask
     if ply_new >= compiled.max_turns:
         return _score_winner(compiled, p0, p1) if term.get("ply_limit") == "score" else DRAW
-    key = position_key(compiled, p0, p1, next_turn)
+    key = position_key(
+        compiled, p0, p1, next_turn, actions_left, phase, phase_plies
+    )
     rep_limit = compiled.repetition_limit
     rep = rep_limit is not None and history_new.count(key) >= int(rep_limit)
     if rep:
@@ -1010,7 +1345,17 @@ def _make_result(
             return DRAW
     if full and term.get("full_board") == "score":
         return _score_winner(compiled, p0, p1)
-    probe = State(p0, p1, next_turn, ply_new, history_new, ONGOING)
+    probe = State(
+        p0,
+        p1,
+        next_turn,
+        ply_new,
+        history_new,
+        ONGOING,
+        actions_left=actions_left,
+        phase=phase,
+        phase_plies=phase_plies,
+    )
     if not _compute_actions(compiled, probe):
         rule = term.get("no_actions", "full_draw_else_mover_wins")
         if rule == "score":
@@ -1023,6 +1368,94 @@ def _make_result(
             return DRAW if (full and not compiled.has_movement) else mover
         return mover
     return ONGOING
+
+
+def _phase_after_action(
+    compiled: CompiledRules,
+    p0: int,
+    p1: int,
+    pieces0: tuple[int, ...],
+    pieces1: tuple[int, ...],
+    mover: int,
+    next_turn: int,
+    ply_new: int,
+    phase: int,
+    phase_plies: int,
+    result: int,
+    captured: bool,
+) -> tuple[int, int, int]:
+    if int(getattr(compiled, "phase_count", 1) or 1) <= 1:
+        return phase, phase_plies, result
+    new_plies = int(phase_plies) + 1
+    if result != ONGOING:
+        return phase, new_plies, result
+    old_phase = phase
+    if phase < compiled.phase_count - 1:
+        for tr in getattr(compiled, "phase_transitions", ()):
+            if int(tr.get("from", 0)) != phase:
+                continue
+            met = True
+            has_cond = False
+            if tr.get("after_plies") is not None:
+                has_cond = True
+                if new_plies < int(tr["after_plies"]):
+                    met = False
+            if tr.get("on_capture"):
+                has_cond = True
+                if not captured:
+                    met = False
+            if tr.get("when_code") is not None:
+                has_cond = True
+                try:
+                    runtime = ProgramRuntime(
+                        compiled,
+                        p0=p0,
+                        p1=p1,
+                        pieces0=pieces0,
+                        pieces1=pieces1,
+                        player=mover,
+                        turn=next_turn,
+                        ply=ply_new,
+                    )
+                    if not bool(
+                        runtime.eval_code(
+                            tr["when_code"],
+                            {
+                                "player": mover,
+                                "mover": mover,
+                                "opponent": 1 - mover,
+                                "turn": next_turn,
+                                "ply": ply_new,
+                                "phase": phase,
+                                "phase_plies": new_plies,
+                                "captured": 1 if captured else 0,
+                            },
+                        )
+                    ):
+                        met = False
+                except Exception:
+                    met = False
+            if has_cond and met:
+                phase += 1
+                new_plies = 0
+                break
+    if phase != old_phase:
+        for pl in (mover, 1 - mover):
+            if compiled.objective_plan.get(pl):
+                board = p0 if pl == 0 else p1
+                if _has_win(
+                    compiled,
+                    board,
+                    pl,
+                    pieces0,
+                    pieces1,
+                    full_p0=p0,
+                    full_p1=p1,
+                    phase=phase,
+                ):
+                    result = (1 - pl) if compiled.specs[pl].misere else pl
+                    break
+    return phase, new_plies, result
 
 
 def step(compiled: CompiledRules, state: State, action: int) -> State:
@@ -1059,7 +1492,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         result: int | None = None
         if compiled.objective_plan.get(state.turn):
             mover_board = p0 if state.turn == 0 else p1
-            if _has_win(compiled, mover_board, state.turn):
+            if _has_win(compiled, mover_board, state.turn, phase=getattr(state, "phase", 0)):
                 result = (1 - state.turn) if mover_spec.misere else state.turn
         if result is None:
             if ply_new >= compiled.max_turns:
@@ -1071,14 +1504,159 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                 )
             else:
                 result = ONGOING
-        return State(p0, p1, next_turn, ply_new, history_new, result, passes=0)
-    if compiled.piece_mode:
-        p0, p1, mover, _dest, captured_royal, pieces0, pieces1 = _apply_piece_move(
-            compiled, state, action
+        captured_go = (
+            (state.p1 if state.turn == 0 else state.p0).bit_count()
+            > (p1 if state.turn == 0 else p0).bit_count()
         )
+        phase_new, phase_plies_new, result = _phase_after_action(
+            compiled,
+            p0,
+            p1,
+            (),
+            (),
+            state.turn,
+            next_turn,
+            ply_new,
+            int(getattr(state, "phase", 0) or 0),
+            int(getattr(state, "phase_plies", 0) or 0),
+            result,
+            captured_go,
+        )
+        if phase_count_gt1 := (int(getattr(compiled, "phase_count", 1) or 1) > 1):
+            if history_new:
+                history_new = history_new[:-1] + (
+                    position_key(
+                        compiled,
+                        p0,
+                        p1,
+                        next_turn,
+                        0,
+                        phase_new,
+                        phase_plies_new,
+                    ),
+                )
+        return State(
+            p0,
+            p1,
+            next_turn,
+            ply_new,
+            history_new,
+            result,
+            passes=0,
+            phase=phase_new,
+            phase_plies=phase_plies_new,
+        )
+    if compiled.action_points > 1 and action == compiled.swap_action:
+        if state.actions_left >= compiled.action_points:
+            raise ValueError("illegal end-turn before acting")
+        mover = state.turn
         next_turn = 1 - mover
         ply_new = state.ply + 1
-        history_new = state.history
+        actions_new = compiled.action_points
+        key = position_key(
+            compiled,
+            state.p0,
+            state.p1,
+            next_turn,
+            actions_new,
+            int(getattr(state, "phase", 0) or 0),
+            int(getattr(state, "phase_plies", 0) or 0),
+        )
+        history_new = state.history + (key,)
+        next_res0 = state.resources0
+        next_res1 = state.resources1
+        if compiled.has_piece_resources:
+            if next_turn == 0:
+                next_res0 = _decay_resources(next_res0)
+            else:
+                next_res1 = _decay_resources(next_res1)
+        result = _make_result(
+            compiled,
+            state.p0,
+            state.p1,
+            next_turn,
+            ply_new,
+            history_new,
+            mover,
+            None,
+            actions_left=actions_new,
+            phase=int(getattr(state, "phase", 0) or 0),
+            phase_plies=int(getattr(state, "phase_plies", 0) or 0),
+        )
+        phase_new, phase_plies_new, result = _phase_after_action(
+            compiled,
+            state.p0,
+            state.p1,
+            state.pieces0,
+            state.pieces1,
+            mover,
+            next_turn,
+            ply_new,
+            int(getattr(state, "phase", 0) or 0),
+            int(getattr(state, "phase_plies", 0) or 0),
+            result,
+            False,
+        )
+        if int(getattr(compiled, "phase_count", 1) or 1) > 1 and history_new:
+            history_new = history_new[:-1] + (
+                position_key(
+                    compiled,
+                    state.p0,
+                    state.p1,
+                    next_turn,
+                    actions_new,
+                    phase_new,
+                    phase_plies_new,
+                ),
+            )
+        return State(
+            state.p0,
+            state.p1,
+            next_turn,
+            ply_new,
+            history_new,
+            result,
+            state.pieces0,
+            state.pieces1,
+            state.passes,
+            actions_new if result == ONGOING else 0,
+            next_res0,
+            next_res1,
+            phase_new,
+            phase_plies_new,
+        )
+    if compiled.piece_mode:
+        (
+            p0,
+            p1,
+            mover,
+            _dest,
+            captured_royal,
+            pieces0,
+            pieces1,
+            res0,
+            res1,
+        ) = _apply_piece_move(compiled, state, action)
+        ply_new = state.ply + 1
+        if compiled.action_points > 1:
+            current_left = state.actions_left if state.actions_left > 0 else compiled.action_points
+            left_after = current_left - 1
+            if left_after > 0:
+                next_turn = mover
+                actions_new = left_after
+            else:
+                next_turn = 1 - mover
+                actions_new = compiled.action_points
+        else:
+            next_turn = 1 - mover
+            actions_new = 0
+        if compiled.has_piece_resources and next_turn != mover:
+            if next_turn == 0:
+                res0 = _decay_resources(res0)
+            else:
+                res1 = _decay_resources(res1)
+        key = position_key(compiled, p0, p1, next_turn, actions_new)
+        history_new = state.history + (key,) if compiled.action_points > 1 else state.history
         mover_spec = compiled.specs[mover]
         result: int | None = None
         if captured_royal:
@@ -1086,7 +1664,14 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         elif compiled.objective_plan.get(mover):
             mover_board = p0 if mover == 0 else p1
             if _has_win(
-                compiled, mover_board, mover, pieces0, pieces1, full_p0=p0, full_p1=p1
+                compiled,
+                mover_board,
+                mover,
+                pieces0,
+                pieces1,
+                full_p0=p0,
+                full_p1=p1,
+                phase=int(getattr(state, "phase", 0) or 0),
             ):
                 result = (1 - mover) if mover_spec.misere else mover
         if result is None:
@@ -1102,7 +1687,19 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                 result = _score_winner(compiled, p0, p1, pieces0, pieces1)
             else:
                 probe = State(
-                    p0, p1, next_turn, ply_new, history_new, ONGOING, pieces0, pieces1
+                    p0,
+                    p1,
+                    next_turn,
+                    ply_new,
+                    history_new,
+                    ONGOING,
+                    pieces0,
+                    pieces1,
+                    actions_left=actions_new,
+                    resources0=res0,
+                    resources1=res1,
+                    phase=int(getattr(state, "phase", 0) or 0),
+                    phase_plies=int(getattr(state, "phase_plies", 0) or 0),
                 )
                 if _compute_actions(compiled, probe):
                     result = ONGOING
@@ -1116,26 +1713,139 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                     result = _score_winner(compiled, p0, p1, pieces0, pieces1)
                 else:
                     result = mover
+        before_opp_piece_count = sum(
+            int(bb).bit_count()
+            for bb in (state.pieces1 if mover == 0 else state.pieces0)
+        )
+        after_opp_piece_count = sum(
+            int(bb).bit_count() for bb in (pieces1 if mover == 0 else pieces0)
+        )
+        phase_new, phase_plies_new, result = _phase_after_action(
+            compiled,
+            p0,
+            p1,
+            pieces0,
+            pieces1,
+            mover,
+            next_turn,
+            ply_new,
+            int(getattr(state, "phase", 0) or 0),
+            int(getattr(state, "phase_plies", 0) or 0),
+            result,
+            after_opp_piece_count < before_opp_piece_count,
+        )
+        if int(getattr(compiled, "phase_count", 1) or 1) > 1 and history_new:
+            history_new = history_new[:-1] + (
+                position_key(
+                    compiled,
+                    p0,
+                    p1,
+                    next_turn,
+                    actions_new,
+                    phase_new,
+                    phase_plies_new,
+                ),
+            )
         return State(
-            p0, p1, next_turn, ply_new, history_new, result, pieces0, pieces1
+            p0,
+            p1,
+            next_turn,
+            ply_new,
+            history_new,
+            result,
+            pieces0,
+            pieces1,
+            actions_left=actions_new if result == ONGOING else 0,
+            resources0=res0,
+            resources1=res1,
+            phase=phase_new,
+            phase_plies=phase_plies_new,
         )
     p0, p1, mover, _dest = apply_action(compiled, state, action)
-    next_turn = 1 - state.turn
     ply_new = state.ply + 1
-    key = position_key(compiled, p0, p1, next_turn)
+    if compiled.action_points > 1:
+        current_left = state.actions_left if state.actions_left > 0 else compiled.action_points
+        left_after = current_left - 1
+        if left_after > 0:
+            next_turn = mover
+            actions_new = left_after
+        else:
+            next_turn = 1 - mover
+            actions_new = compiled.action_points
+    else:
+        next_turn = 1 - mover
+        actions_new = 0
+    key = position_key(compiled, p0, p1, next_turn, actions_new)
     history_new = state.history + (key,)
 
     immediate: int | None = None
     mover_spec = compiled.specs[mover]
     if compiled.objective_plan.get(mover):
         mover_board = p0 if mover == 0 else p1
-        if _has_win(compiled, mover_board, mover, full_p0=p0, full_p1=p1):
+        if _has_win(
+            compiled,
+            mover_board,
+            mover,
+            full_p0=p0,
+            full_p1=p1,
+            phase=int(getattr(state, "phase", 0) or 0),
+        ):
             immediate = (1 - mover) if mover_spec.misere else mover
 
     result = _make_result(
-        compiled, p0, p1, next_turn, ply_new, history_new, mover, immediate
+        compiled,
+        p0,
+        p1,
+        next_turn,
+        ply_new,
+        history_new,
+        mover,
+        immediate,
+        actions_left=actions_new,
+        phase=int(getattr(state, "phase", 0) or 0),
+        phase_plies=int(getattr(state, "phase_plies", 0) or 0),
     )
-    return State(p0, p1, next_turn, ply_new, history_new, result)
+    before_opp_stones = (
+        state.p1.bit_count() if mover == 0 else state.p0.bit_count()
+    )
+    after_opp_stones = (p1.bit_count() if mover == 0 else p0.bit_count())
+    phase_new, phase_plies_new, result = _phase_after_action(
+        compiled,
+        p0,
+        p1,
+        (),
+        (),
+        mover,
+        next_turn,
+        ply_new,
+        int(getattr(state, "phase", 0) or 0),
+        int(getattr(state, "phase_plies", 0) or 0),
+        result,
+        after_opp_stones < before_opp_stones,
+    )
+    if int(getattr(compiled, "phase_count", 1) or 1) > 1 and history_new:
+        history_new = history_new[:-1] + (
+            position_key(
+                compiled,
+                p0,
+                p1,
+                next_turn,
+                actions_new,
+                phase_new,
+                phase_plies_new,
+            ),
+        )
+    return State(
+        p0,
+        p1,
+        next_turn,
+        ply_new,
+        history_new,
+        result,
+        actions_left=actions_new if result == ONGOING else 0,
+        phase=phase_new,
+        phase_plies=phase_plies_new,
+    )
 
 
 def _program_initial_bitboards(compiled: CompiledRules) -> tuple[int, int]:
@@ -1183,7 +1893,22 @@ def initial_state(compiled: CompiledRules) -> State:
                 ):
                     result = (1 - pl) if spec.misere else pl
                     break
-        st = State(p0, p1, 0, 0, (), result, pieces0_t, pieces1_t)
+        actions_init = compiled.action_points if compiled.action_points > 1 else 0
+        res0_init = _initial_piece_resources(compiled, 0)
+        res1_init = _initial_piece_resources(compiled, 1)
+        st = State(
+            p0,
+            p1,
+            0,
+            0,
+            (),
+            result,
+            pieces0_t,
+            pieces1_t,
+            actions_left=actions_init,
+            resources0=res0_init,
+            resources1=res1_init,
+        )
         if result == ONGOING and not _compute_actions(compiled, st):
             term = compiled.termination
             if compiled.royal_check:
@@ -1194,11 +1919,24 @@ def initial_state(compiled: CompiledRules) -> State:
                 result = DRAW
             else:
                 result = 1
-            st = State(p0, p1, 0, 0, (), result, pieces0_t, pieces1_t)
+            st = State(
+                p0,
+                p1,
+                0,
+                0,
+                (),
+                result,
+                pieces0_t,
+                pieces1_t,
+                actions_left=actions_init if result == ONGOING else 0,
+                resources0=res0_init,
+                resources1=res1_init,
+            )
         return st
     p0, p1 = _program_initial_bitboards(compiled)
-    key0 = position_key(compiled, p0, p1, 0)
-    st = State(p0, p1, 0, 0, (key0,), ONGOING)
+    actions_init = compiled.action_points if compiled.action_points > 1 else 0
+    key0 = position_key(compiled, p0, p1, 0, actions_init)
+    st = State(p0, p1, 0, 0, (key0,), ONGOING, actions_left=actions_init)
     result = ONGOING
     if compiled.objective_plan.get(0) or compiled.objective_plan.get(1):
         if compiled.objective_plan.get(0) and _has_win(compiled, p0, 0, full_p0=p0, full_p1=p1):
@@ -1221,7 +1959,15 @@ def initial_state(compiled: CompiledRules) -> State:
             else:
                 result = 1  # player to move (P0) loses immediately
     if result != ONGOING:
-        st = State(st.p0, st.p1, st.turn, st.ply, st.history, result)
+        st = State(
+            st.p0,
+            st.p1,
+            st.turn,
+            st.ply,
+            st.history,
+            result,
+            actions_left=0,
+        )
     return st
 
 

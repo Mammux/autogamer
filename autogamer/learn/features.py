@@ -58,8 +58,14 @@ def _blocked_grid(compiled: CompiledRules) -> np.ndarray:
     return arr
 
 
+def _scalar_dim(compiled: CompiledRules) -> int:
+    extra = 1 if int(getattr(compiled, "action_points", 1) or 1) > 1 else 0
+    extra += 2 if int(getattr(compiled, "phase_count", 1) or 1) > 1 else 0
+    return 3 + CONTEXT_DIM + extra
+
+
 def feature_shapes(compiled: CompiledRules) -> tuple[tuple[int, int, int], int]:
-    return (compiled.feature_channels, compiled.h, compiled.w), 3 + CONTEXT_DIM
+    return (compiled.feature_channels, compiled.h, compiled.w), _scalar_dim(compiled)
 
 
 def batch_features(
@@ -86,13 +92,16 @@ def batch_features(
     blocked_grid = _blocked_grid(compiled)
     b = len(states)
     x = np.zeros((b, channels, h, w), dtype=np.float32)
-    scalars = np.zeros((b, 3 + CONTEXT_DIM), dtype=np.float32)
+    scalar_dim = _scalar_dim(compiled)
+    scalars = np.zeros((b, scalar_dim), dtype=np.float32)
     context = rule_context_features(compiled)
-    scalars[:, 3:] = context
+    scalars[:, 3 : 3 + CONTEXT_DIM] = context
     piece_count = len(compiled.piece_ids) if compiled.piece_mode else 1
     blocked_idx = 2 * piece_count
     empty_idx = blocked_idx + 1
     seat_idx = blocked_idx + 2
+    has_resources = bool(getattr(compiled, "has_piece_resources", False))
+    res_start = 2 * piece_count + 3
 
     for i, st in enumerate(states):
         if st.turn == 0:
@@ -113,7 +122,62 @@ def batch_features(
         x[i, blocked_idx] = blocked_grid
         x[i, empty_idx] = ~(own_grid | opp_grid | (blocked_grid > 0))
         x[i, seat_idx] = 1.0 if st.turn == 0 else 0.0
+        if has_resources:
+            def _fill_resources(planes, player_resources, player_pieces, base_idx):
+                for item in player_resources or ():
+                    cell = int(item[0])
+                    uses = int(item[1])
+                    cd = int(item[2])
+                    unavailable = cd > 0 or (uses >= 0 and uses <= 0)
+                    t_found = -1
+                    for ti, bb in enumerate(player_pieces):
+                        if int(bb) & (1 << cell):
+                            t_found = ti
+                            break
+                    cd_cfg = (
+                        int(compiled.piece_cooldowns[t_found])
+                        if t_found >= 0 and t_found < len(compiled.piece_cooldowns)
+                        else 0
+                    )
+                    u_cfg = (
+                        int(compiled.piece_max_uses[t_found])
+                        if t_found >= 0 and t_found < len(compiled.piece_max_uses)
+                        else 0
+                    )
+                    cd_norm = (
+                        min(1.0, float(cd) / max(1.0, float(cd_cfg + 1)))
+                        if cd > 0
+                        else 0.0
+                    )
+                    use_pressure = (
+                        max(0.0, min(1.0, 1.0 - float(uses) / max(1.0, float(u_cfg))))
+                        if u_cfg > 0 and uses >= 0
+                        else 0.0
+                    )
+                    activity = max(cd_norm, use_pressure)
+                    cx, cy = cell % w, cell // w
+                    if unavailable:
+                        planes[base_idx, cy, cx] = 1.0
+                    planes[base_idx + 1, cy, cx] = activity
+
+            _fill_resources(x[i], st.resources0 if st.turn == 0 else st.resources1,
+                            st.pieces0 if st.turn == 0 else st.pieces1, res_start)
+            _fill_resources(x[i], st.resources1 if st.turn == 0 else st.resources0,
+                            st.pieces1 if st.turn == 0 else st.pieces0, res_start + 2)
         scalars[i, 0] = own_bits.bit_count() / n
         scalars[i, 1] = opp_bits.bit_count() / n
         scalars[i, 2] = st.ply / max(1, compiled.max_turns)
+        extra_idx = 3 + CONTEXT_DIM
+        if int(getattr(compiled, "action_points", 1) or 1) > 1:
+            ap = int(getattr(compiled, "action_points", 1) or 1)
+            scalars[i, extra_idx] = (
+                float(getattr(st, "actions_left", 0) or 0) / max(1, ap)
+            )
+            extra_idx += 1
+        if int(getattr(compiled, "phase_count", 1) or 1) > 1:
+            pc = int(getattr(compiled, "phase_count", 1) or 1)
+            scalars[i, extra_idx] = float(getattr(st, "phase", 0) or 0) / max(1, pc - 1)
+            scalars[i, extra_idx + 1] = min(
+                1.0, float(getattr(st, "phase_plies", 0) or 0) / 20.0
+            )
     return x, scalars

@@ -229,6 +229,18 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.novelty_weight = float(args.novelty_weight)
     if getattr(args, "crossover_prob", None) is not None:
         cfg.crossover_prob = float(args.crossover_prob)
+    if getattr(args, "islands", None) is not None:
+        cfg.islands = max(1, int(args.islands))
+    if getattr(args, "migration_interval", None) is not None:
+        cfg.migration_interval_s = float(args.migration_interval)
+    if getattr(args, "migration_every", None) is not None:
+        cfg.migration_every = int(args.migration_every)
+    if getattr(args, "migration_count", None) is not None:
+        cfg.migration_count = int(args.migration_count)
+    if getattr(args, "migration_mode", None) is not None:
+        cfg.migration_mode = str(args.migration_mode)
+    if getattr(args, "island_selection", None) is not None:
+        cfg.island_selection = str(args.island_selection)
     cfg.workers = max(1, int(args.workers))
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path
@@ -598,6 +610,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="novelty bonus added to exploit parent scores")
     sp.add_argument("--crossover-prob", type=float, default=None,
                     help="probability of recombining two archive parents")
+    sp.add_argument("--islands", type=int, default=None,
+                    help="number of island subpopulations (default: 1)")
+    sp.add_argument("--migration-interval", type=float, default=None,
+                    help="seconds between island migration events")
+    sp.add_argument("--migration-every", type=int, default=None,
+                    help="candidate evaluations between island migration events")
+    sp.add_argument("--migration-count", type=int, default=None,
+                    help="elites migrated per island per event")
+    sp.add_argument("--migration-mode", choices=["ring", "random"], default=None)
+    sp.add_argument("--island-selection", choices=["least_recent", "uniform"], default=None)
     sp.set_defaults(func=_cmd_search)
 
     sp = sub.add_parser("verify", help="re-evaluate top finalists with more seeds/rounds and a larger model")

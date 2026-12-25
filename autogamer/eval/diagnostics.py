@@ -26,7 +26,7 @@ from autogamer.engine.game import (
 from autogamer.rules.expr import primitive_names
 from autogamer.rules.program import piece_royal_attacked, piece_royal_count
 
-TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie", "promotion", "goal")
+TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie", "promotion", "displacement", "resources", "goal", "territory")
 
 
 def declared_mechanisms(compiled: CompiledRules) -> list[str]:
@@ -37,6 +37,8 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
     if compiled.go_mode:
         mechs.append("placement")
         mechs.append("capture")
+        if any(spec.win_type == "territory" for spec in compiled.specs):
+            mechs.append("territory")
         return mechs
     if compiled.piece_mode:
         mechs.append("movement")
@@ -49,8 +51,18 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
             mechs.append("capture")
         if any(piece.get("promotes_to") for piece in pieces):
             mechs.append("promotion")
+        if any(
+            str(pat.get("displacement", "none") or "none") != "none"
+            for piece in pieces
+            for pat in (piece.get("moves") or [])
+        ):
+            mechs.append("displacement")
+        if any(piece.get("cooldown") or piece.get("max_uses") for piece in pieces):
+            mechs.append("resources")
         if any(spec.win_type == "goal" for spec in compiled.specs):
             mechs.append("goal")
+        if any(spec.win_type == "territory" for spec in compiled.specs):
+            mechs.append("territory")
         return mechs
     specs = compiled.specs
     if any(spec.placement is not None for spec in specs):
@@ -63,6 +75,8 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
         mechs.append("pie")
     if any(spec.win_type == "goal" for spec in compiled.specs):
         mechs.append("goal")
+    if any(spec.win_type == "territory" for spec in compiled.specs):
+        mechs.append("territory")
     return mechs
 
 
@@ -125,6 +139,8 @@ def analyze_utilization(
     check_seen = False
     checkmate_seen = False
     promotion_seen = False
+    displacement_seen = False
+    territory_seen = False
     goal_touched_count = 0
     goal_contested_count = 0
     is_check_game = bool(getattr(compiled, "piece_mode", False) and getattr(compiled, "royal_check", False))
@@ -139,7 +155,10 @@ def analyze_utilization(
         "pie": 0,
         "pass": 0,
         "promotion": 0,
+        "displacement": 0,
+        "resources": 0,
         "goal": 0,
+        "territory": 0,
     }
     reachable: dict[str, bool] = {m: False for m in TRACKED_MECHANISMS}
     sampled_states: set[tuple[Any, ...]] = set()
@@ -263,6 +282,17 @@ def analyze_utilization(
             if getattr(compiled, "piece_mode", False) and kind == "move":
                 src, dst = int(_x), int(_y)
                 before_mover = st.pieces0 if mover == 0 else st.pieces1
+                try:
+                    eff_map = getattr(compiled, "piece_move_effects", ((), ()))[mover]
+                    for ti, bb in enumerate(before_mover):
+                        if bb & (1 << src):
+                            eff = eff_map.get(ti * compiled.action_space + int(a))
+                            if eff and eff[0] in ("push", "swap"):
+                                exercised_counts["displacement"] += 1
+                                displacement_seen = True
+                            break
+                except Exception:
+                    pass
                 after_mover = nxt.pieces0 if mover == 0 else nxt.pieces1
                 for ti, bb in enumerate(before_mover):
                     if bb & (1 << src):
@@ -293,6 +323,18 @@ def analyze_utilization(
                         goal_touched_count += 1
                     if owned > 0 and opp_owned > 0:
                         goal_contested_count += 1
+            if "territory" in declared:
+                occ = int(nxt.p0) | int(nxt.p1)
+                for rmask in getattr(compiled, "region_masks", ()):
+                    if occ & int(rmask):
+                        exercised_counts["territory"] += 1
+                        territory_seen = True
+                        break
+            if "resources" in declared and (
+                getattr(st, "resources0", ()) != getattr(nxt, "resources0", ())
+                or getattr(st, "resources1", ()) != getattr(nxt, "resources1", ())
+            ):
+                exercised_counts["resources"] += 1
             st = nxt
         if error:
             break
@@ -309,6 +351,12 @@ def analyze_utilization(
         reachable["goal"] = True
     if "promotion" in declared:
         reachable["promotion"] = True
+    if "displacement" in declared:
+        reachable["displacement"] = True
+    if "resources" in declared:
+        reachable["resources"] = True
+    if "territory" in declared:
+        reachable["territory"] = True
 
     exercised = {
         m: exercised_counts.get(m, 0) > 0 for m in TRACKED_MECHANISMS
@@ -592,7 +640,7 @@ def behavior_profile(
                 float((util.get("exercised_counts") or {}).get(k, 0))
                 / max(1, len(sequences))
             )
-            for k in ("promotion", "goal")
+            for k in ("promotion", "displacement", "resources", "goal", "territory")
         },
         "rules": {
             "declared_modules": mods_declared,

@@ -92,14 +92,14 @@ def piece_royal_attacked(compiled: Any, player: int, pieces0, pieces1) -> bool:
             lsb = bits & -bits
             src = lsb.bit_length() - 1
             bits ^= lsb
-            for dst, _allow_empty, allow_capture in leapers_p[t][src]:
-                if allow_capture and (royal_mask & (1 << dst)):
+            for dst, _allow_empty, allow_capture, disp, _push in leapers_p[t][src]:
+                if disp == "none" and allow_capture and (royal_mask & (1 << dst)):
                     return True
-            for cells, _allow_empty, allow_capture in rays_p[t][src]:
+            for cells, _allow_empty, allow_capture, disp, _push_cells in rays_p[t][src]:
                 for dst in cells:
                     bit = 1 << dst
                     if occupied & bit:
-                        if (royal_mask & bit) and allow_capture:
+                        if disp == "none" and (royal_mask & bit) and allow_capture:
                             return True
                         break
     return False
@@ -363,6 +363,18 @@ class ProgramRuntime:
             if self.p1 & bit:
                 return 1
             return -1
+        if name == "region_score":
+            player = int(args[0])
+            own = self._board(player)
+            opp = self._board(1 - player)
+            total = 0
+            for mask in getattr(c, "region_masks", ()):
+                mc = int(mask)
+                own_n = (int(own) & mc).bit_count()
+                opp_n = (int(opp) & mc).bit_count()
+                if own_n > opp_n:
+                    total += mc.bit_count()
+            return total
         if name == "goal_cells":
             player = int(args[0])
             cells = [int(x) for x in (args[1] or [])]
@@ -421,6 +433,11 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
     setup["pieces"] = sorted(
         pieces_canon, key=lambda x: str(x.get("id", ""))
     )
+    if isinstance(setup.get("regions"), list):
+        setup["regions"] = sorted(
+            sorted({int(c) for c in (region or [])})
+            for region in setup["regions"]
+        )
     p["setup"] = setup
     players = p.get("players") or []
     for spec in players:
@@ -431,6 +448,25 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
         if spec.get("win_type") == "goal" or spec.get("goal_cells") is not None:
             spec["goal_cells"] = sorted({int(c) for c in (spec.get("goal_cells") or [])})
             spec["goal_mode"] = str(spec.get("goal_mode", "all"))
+        po = spec.get("phase_objectives")
+        if isinstance(po, list):
+            new_po = []
+            for item in po:
+                if not isinstance(item, dict):
+                    new_po.append(item)
+                    continue
+                ps = dict(item)
+                if ps.get("expr") is not None:
+                    ps["expr"] = canonical_expr(ps["expr"])
+                if isinstance(ps.get("directions"), list):
+                    ps["directions"] = sorted(set(ps["directions"]))
+                if ps.get("win_type") == "goal" or ps.get("goal_cells") is not None:
+                    ps["goal_cells"] = sorted(
+                        {int(c) for c in (ps.get("goal_cells") or [])}
+                    )
+                    ps["goal_mode"] = str(ps.get("goal_mode", "all"))
+                new_po.append(ps)
+            spec["phase_objectives"] = new_po
     p["players"] = players
     actions = p.get("actions") or []
     for a in actions:
@@ -535,14 +571,15 @@ def compile_program(program: dict[str, Any]) -> dict[str, Any]:
         "termination": p.get("termination") or {},
     }
     for o in p["objectives"]:
-        plan["objectives"].append(
-            {
-                "id": o.get("id"),
-                "player": o.get("player"),
-                "outcome": o.get("outcome", "win"),
-                "code": compile_expr_cached(o["when"]),
-            }
-        )
+        oentry = {
+            "id": o.get("id"),
+            "player": o.get("player"),
+            "outcome": o.get("outcome", "win"),
+            "code": compile_expr_cached(o["when"]),
+        }
+        if o.get("phase") is not None:
+            oentry["phase"] = int(o.get("phase", 0) or 0)
+        plan["objectives"].append(oentry)
     for l in p["legality"]:
         plan["legality"].append(
             {"id": l.get("id"), "applies_to": l.get("applies_to"), "code": compile_expr_cached(l["when"])}
@@ -626,6 +663,7 @@ def objective_plan_from_program(program: dict[str, Any]) -> tuple[dict[int, list
     p = canonical_program(program)
     per_player: dict[int, list[dict[str, Any]]] = {0: [], 1: []}
     fast: dict[str, Any] = {}
+    has_phase = any(o.get("phase") is not None for o in p["objectives"])
     for o in p["objectives"]:
         pl = o.get("player")
         if pl not in (0, 1):
@@ -634,8 +672,14 @@ def objective_plan_from_program(program: dict[str, Any]) -> tuple[dict[int, list
             continue
         when = o["when"]
         code = compile_expr_cached(when)
-        per_player[pl].append({"id": o.get("id"), "code": code, "expr": when})
-        if pl not in fast:
+        entry: dict[str, Any] = {
+            "id": o.get("id"),
+            "code": code,
+            "expr": when,
+            "phase": int(o.get("phase", 0) or 0),
+        }
+        per_player[pl].append(entry)
+        if not has_phase and pl not in fast:
             fast_expr = _fast_from_expr(when)
             if fast_expr is not None:
                 fast[pl] = fast_expr

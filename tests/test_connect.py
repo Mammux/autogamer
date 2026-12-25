@@ -88,7 +88,7 @@ def test_connect_mutation_can_switch_to_and_from_connect():
     for _ in range(20):
         cand = _op_misere(_base_of(connect), rng)
         assert cand is not None and not structural_program_errors(cand)
-        assert cand["players"][0]["win_type"] in ("line", "group", "majority", "connect", "expr", "goal")
+        assert cand["players"][0]["win_type"] in ("line", "group", "majority", "connect", "expr", "goal", "territory")
 
 
 def test_complexity_descriptor():

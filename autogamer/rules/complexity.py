@@ -19,6 +19,19 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
     win_type = str(players[0].get("win_type", "line")) if players else "line"
     features: list[str] = []
     score = 1
+    if win_type == "territory":
+        score += 1
+        features.append("territory")
+    regions = setup.get("regions") or []
+    if regions:
+        score += min(2, len(regions))
+        features.append(f"regions:{len(regions)}")
+    if int(setup.get("action_points", 1) or 1) > 1:
+        score += 1
+        features.append("action_points")
+    if setup.get("phases"):
+        score += min(2, len(setup.get("phases") or []))
+        features.append(f"phases:{len(setup.get('phases') or [])}")
     if blocked:
         score += 1
         features.append("blocked")
@@ -58,6 +71,19 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
         if any(piece.get("promotes_to") for piece in pieces):
             score += 1
             features.append("promotion")
+        if any(
+            str(pat.get("displacement", "none") or "none") != "none"
+            for piece in pieces
+            for pat in (piece.get("moves") or [])
+        ):
+            score += 1
+            features.append("displacement")
+        if any(piece.get("cooldown") for piece in pieces):
+            score += 1
+            features.append("cooldown")
+        if any(piece.get("max_uses") for piece in pieces):
+            score += 1
+            features.append("limited_uses")
         if win_type == "goal":
             score += 1
             features.append("goal_zone")

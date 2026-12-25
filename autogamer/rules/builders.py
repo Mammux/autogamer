@@ -7,6 +7,7 @@ objects or converters) and derive the executable modules via
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from .program import canonical_program
@@ -34,16 +35,20 @@ def move_pattern(
     max_range: int | None = None,
     capture: str = "any",
     relative: bool = False,
+    displacement: str = "none",
 ) -> dict[str, Any]:
     norm_steps = sorted({(int(s[0]), int(s[1])) for s in steps})
     norm_rays = sorted({(int(r[0]), int(r[1])) for r in rays})
-    return {
+    out = {
         "steps": [[a, b] for a, b in norm_steps],
         "rays": [[a, b] for a, b in norm_rays],
         "max_range": int(max_range) if max_range is not None else None,
         "capture": str(capture),
         "relative": bool(relative),
     }
+    if displacement not in (None, "", "none"):
+        out["displacement"] = str(displacement)
+    return out
 
 
 def piece_def(
@@ -52,6 +57,8 @@ def piece_def(
     royal: bool = False,
     promotes_to: str | None = None,
     promotion_cells: tuple[Any, ...] | list[Any] | None = None,
+    cooldown: int | None = None,
+    max_uses: int | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": str(id),
@@ -65,6 +72,10 @@ def piece_def(
             sorted({int(c) for c in group})
             for group in list(promotion_cells)[:2]
         ]
+    if cooldown is not None and int(cooldown) > 0:
+        out["cooldown"] = int(cooldown)
+    if max_uses is not None and int(max_uses) > 0:
+        out["max_uses"] = int(max_uses)
     return out
 
 
@@ -88,7 +99,7 @@ def player_spec(
         dirs = []
     else:
         dirs = []
-    if win_type in ("majority", "connect", "expr", "area", "royal"):
+    if win_type in ("majority", "connect", "expr", "area", "royal", "territory"):
         k = 0
         directions_out = []
         group_diagonal = False
@@ -149,6 +160,10 @@ def build_program(
     expr: dict[str, Any] | None = None,
     goal_cells: tuple[int, ...] | list[int] = (),
     goal_mode: str = "all",
+    regions: tuple[Any, ...] | list[Any] = (),
+    action_points: int = 1,
+    phases: list[dict[str, Any]] | None = None,
+    phase_objectives: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     shared = player_spec(
         win_type=win_type,
@@ -204,6 +219,33 @@ def build_program(
                     "royal": bool(piece.royal),
                 }
             )
+    setup: dict[str, Any] = {
+        "mode": str(mode),
+        "initial": str(initial),
+        "pie_rule": bool(pie_rule),
+        "max_turns": int(max_turns if max_turns is not None else 2 * n),
+        "repetition_limit": repetition_limit,
+        "pieces": sorted(piece_dicts, key=lambda p: str(p.get("id", ""))),
+        "initial_pieces": sorted(
+            [[int(i[0]), int(i[1]), str(i[2])] for i in initial_pieces]
+        ),
+        "komi": float(komi),
+        "ko_rule": str(ko_rule),
+        "allow_suicide": bool(allow_suicide),
+        "passes_to_end": int(passes_to_end),
+        "royal_check": bool(royal_check),
+    }
+    if regions:
+        setup["regions"] = sorted(
+            sorted({int(c) for c in region}) for region in regions
+        )
+    if int(action_points) > 1:
+        setup["action_points"] = int(action_points)
+    if phases is not None:
+        setup["phases"] = deepcopy(phases)
+    if phase_objectives is not None:
+        for spec in specs:
+            spec["phase_objectives"] = deepcopy(phase_objectives)
     base = {
         "schema": "autogamer.rule-ir",
         "version": 2,
@@ -212,22 +254,7 @@ def build_program(
             "height": int(height),
             "blocked": sorted(int(c) for c in blocked),
         },
-        "setup": {
-            "mode": str(mode),
-            "initial": str(initial),
-            "pie_rule": bool(pie_rule),
-            "max_turns": int(max_turns if max_turns is not None else 2 * n),
-            "repetition_limit": repetition_limit,
-            "pieces": sorted(piece_dicts, key=lambda p: str(p.get("id", ""))),
-            "initial_pieces": sorted(
-                [[int(i[0]), int(i[1]), str(i[2])] for i in initial_pieces]
-            ),
-            "komi": float(komi),
-            "ko_rule": str(ko_rule),
-            "allow_suicide": bool(allow_suicide),
-            "passes_to_end": int(passes_to_end),
-            "royal_check": bool(royal_check),
-        },
+        "setup": setup,
         "players": specs,
     }
     return canonical_program(sync_program_modules(base))

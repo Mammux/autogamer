@@ -39,6 +39,7 @@ class _SpecView:
         self.expr = spec.get("expr")
         self.goal_cells = tuple(int(c) for c in (spec.get("goal_cells") or ()))
         self.goal_mode = str(spec.get("goal_mode", "all"))
+        self.phase_objectives = tuple(spec.get("phase_objectives") or ())
 
 
 class _PatternView:
@@ -48,6 +49,7 @@ class _PatternView:
         self.max_range = pat.get("max_range")
         self.capture = str(pat.get("capture", "any"))
         self.relative = bool(pat.get("relative", False))
+        self.displacement = str(pat.get("displacement", "none") or "none")
 
 
 class _PieceView:
@@ -57,6 +59,8 @@ class _PieceView:
         self.moves = tuple(_PatternView(m) for m in piece.get("moves", ()))
         self.promotes_to = piece.get("promotes_to")
         self.promotion_cells = piece.get("promotion_cells")
+        self.cooldown = int(piece.get("cooldown", 0) or 0)
+        self.max_uses = int(piece.get("max_uses", 0) or 0)
 
 
 class _ProgramView:
@@ -77,6 +81,10 @@ class _ProgramView:
         self.allow_suicide = bool(setup.get("allow_suicide", False))
         self.passes_to_end = int(setup.get("passes_to_end", 2))
         self.royal_check = bool(setup.get("royal_check", False))
+        self.action_points = int(setup.get("action_points", 1) or 1)
+        self.regions = tuple(
+            tuple(sorted(int(c) for c in region)) for region in (setup.get("regions") or ())
+        )
         self.pieces = tuple(_PieceView(piece) for piece in setup.get("pieces", ()))
         self.initial_pieces = tuple(
             (int(i[0]), int(i[1]), str(i[2])) for i in setup.get("initial_pieces", ())
@@ -95,6 +103,8 @@ class _ProgramView:
         self.expr = spec0.expr
         self.goal_cells = spec0.goal_cells
         self.goal_mode = spec0.goal_mode
+        self.phases = tuple(setup.get("phases") or ())
+        self.phase_objectives = spec0.phase_objectives
         self.p0_rules = None if spec0.__dict__ == spec1.__dict__ else spec0
         self.p1_rules = None if spec0.__dict__ == spec1.__dict__ else spec1
         self.has_movement = self.mode in ("move", "both", "place_then_move") or self.mode == "pieces"
@@ -128,6 +138,11 @@ def _goal_text(spec: Any) -> str:
         text = (
             "satisfy the custom objective: "
             + (describe_expr(spec.expr) if spec.expr else "missing expression")
+        )
+    elif spec.win_type == "territory":
+        text = (
+            "control more region cells than your opponent when the game ends "
+            "(each region goes to the player with more stones in it)"
         )
     elif spec.win_type == "goal":
         cells = list(getattr(spec, "goal_cells", ()) or ())
@@ -187,6 +202,10 @@ def _pattern_description(pat) -> str:
         "empty": "to empty squares only, non-capturing",
         "capture": "only to capture",
     }.get(pat.capture, pat.capture)
+    if getattr(pat, "displacement", "none") == "push":
+        cap = "pushes the enemy one square further instead of capturing"
+    elif getattr(pat, "displacement", "none") == "swap":
+        cap = "swaps places with the enemy instead of capturing"
     parts = []
     if pat.steps:
         parts.append(f"{_steps_label(pat.steps)} ({cap})")
@@ -199,9 +218,38 @@ def _pattern_description(pat) -> str:
     return text
 
 
+def _phase_rules_bullet(rs: Any) -> str | None:
+    phases = getattr(rs, "phases", ()) or ()
+    if len(phases) < 2:
+        return None
+    specs = getattr(rs, "phase_objectives", ()) or ()
+    bits = []
+    for i, pdef in enumerate(phases):
+        obj = specs[i] if i < len(specs) else {}
+        try:
+            goal = _goal_text(_SpecView(obj)) if isinstance(obj, dict) and obj else "objective"
+        except Exception:
+            goal = "objective"
+        adv = (pdef or {}).get("advance") if isinstance(pdef, dict) else None
+        if isinstance(adv, dict) and adv:
+            if adv.get("after_plies") is not None:
+                until = f"after {adv.get('after_plies')} actions"
+            elif adv.get("on_capture"):
+                until = "after a capture"
+            else:
+                until = "when its trigger fires"
+        else:
+            until = "final phase"
+        bits.append(f"phase {i + 1}: {goal} ({until})")
+    return "<strong>Phases:</strong> " + _esc("; ".join(bits)) + "."
+
+
 def _piece_rules_bullets(rs: Any) -> list[str]:
     spec = _player_view(rs, 0)
     bullets = [f"<strong>Goal:</strong> {_esc(_goal_text(spec))}."]
+    pb = _phase_rules_bullet(rs)
+    if pb:
+        bullets.append(pb)
     has_royal = any(p.royal for p in rs.pieces)
     if has_royal and spec.win_type != "royal":
         bullets.append(
@@ -218,10 +266,28 @@ def _piece_rules_bullets(rs: Any) -> list[str]:
             promo_bits.append(f"{_esc(piece.id)} promotes to {_esc(piece.promotes_to)} on the far rank")
     if promo_bits:
         bullets.append("<strong>Promotion:</strong> " + "; ".join(promo_bits) + ".")
+    res_bits = []
+    for piece in rs.pieces:
+        bits = []
+        if getattr(piece, "cooldown", 0):
+            bits.append(f"rests {piece.cooldown} turn(s) after moving")
+        if getattr(piece, "max_uses", 0):
+            bits.append(f"can move at most {piece.max_uses} time(s)")
+        if bits:
+            res_bits.append(f"{_esc(piece.id)} " + " and ".join(bits))
+    if res_bits:
+        bullets.append("<strong>Resources:</strong> " + "; ".join(res_bits) + ".")
+    if getattr(rs, "action_points", 1) > 1:
+        bullets.append(
+            f"<strong>Actions per turn:</strong> You may take up to {rs.action_points} piece moves "
+            "on your turn. Use End turn after acting if you do not want to use all actions."
+        )
     bullets.append(
         "<strong>Moves:</strong> On your turn, move one of your pieces according to its pattern. "
         "Landing on an opponent's piece captures it when that pattern allows capture; pieces "
-        "cannot jump over or land on friendly pieces (unless the pattern is a leap)."
+        "cannot jump over or land on friendly pieces (unless the pattern is a leap). "
+        "Push patterns displace the enemy instead of capturing (needing the next square free), "
+        "and swap patterns exchange the two pieces."
     )
     if rs.royal_check:
         bullets.append(
@@ -230,6 +296,13 @@ def _piece_rules_bullets(rs: Any) -> list[str]:
             "having no legal move while not in check is stalemate and a draw."
         )
     setup = []
+    if rs.regions:
+        setup.append(
+            "; ".join(
+                f"region {i + 1}: cells " + ", ".join(str(c) for c in region)
+                for i, region in enumerate(rs.regions)
+            )
+        )
     if rs.blocked:
         setup.append(f"{len(rs.blocked)} blocked square" + ("s" if len(rs.blocked) != 1 else ""))
     setup.append(f"{len(rs.initial_pieces)} starting pieces")
@@ -245,19 +318,25 @@ def _piece_rules_bullets(rs: Any) -> list[str]:
         end_bits.append("completing your goal-zone control condition wins immediately")
     if has_royal:
         end_bits.append("capturing a royal piece wins immediately")
-    if spec.win_type == "majority":
-        end_bits.append(
-            "when the game ends (move limit or no legal moves), the player with more pieces wins "
-            "(misère reverses this); ties are draws"
-        )
+    if spec.win_type in ("majority", "territory"):
+        if spec.win_type == "territory":
+            end_bits.append(
+                "when the game ends, the player controlling more region cells wins "
+                "(total pieces break ties)"
+            )
+        else:
+            end_bits.append(
+                "when the game ends (move limit or no legal moves), the player with more pieces wins "
+                "(misère reverses this); ties are draws"
+            )
     if rs.royal_check:
         end_bits.append(
             "a player with no legal moves in check loses (checkmate); no legal moves without check is stalemate (draw)"
         )
     else:
         end_bits.append("a player with no legal moves loses")
-    if spec.win_type == "majority":
-        end_bits.append(f"reaching the {rs.max_turns}-ply limit resolves by piece count")
+    if spec.win_type in ("majority", "territory"):
+        end_bits.append(f"reaching the {rs.max_turns}-ply limit resolves by score")
     else:
         end_bits.append(f"reaching the {rs.max_turns}-ply limit is a draw")
     bullets.append("<strong>How a game ends:</strong> " + _esc("; ".join(end_bits)) + ".")
@@ -405,6 +484,9 @@ def _rules_bullets(rs) -> list[str]:
             f"<strong>Goal:</strong> X needs to {_esc(_goal_text(s0))}; "
             f"O needs to {_esc(_goal_text(s1))}."
         )
+    pb = _phase_rules_bullet(rs)
+    if pb:
+        bullets.append(pb)
 
     mode = rs.mode
     t0 = _move_text(s0, mode)
@@ -451,6 +533,12 @@ def _rules_bullets(rs) -> list[str]:
         extra.append(f"{len(rs.blocked)} blocked square" + ("s" if len(rs.blocked) != 1 else ""))
     if rs.pie_rule:
         extra.append("after X's first placement, O may use the pie rule to swap sides instead of moving")
+    if rs.regions:
+        reg_txt = "; ".join(
+            f"region {i + 1}: cells " + ", ".join(str(c) for c in region)
+            for i, region in enumerate(rs.regions)
+        )
+        extra.append(reg_txt)
     if extra:
         bullets.append("<strong>Setup:</strong> " + _esc("; ".join(extra)) + ".")
     end_bits: list[str] = []
@@ -480,6 +568,8 @@ def _rules_bullets(rs) -> list[str]:
             end_bits.append("a player with no legal moves loses")
     elif rs.win_type == "majority":
         end_bits.append("when the game ends the player with more stones wins (misère reverses this); ties are draws")
+    elif rs.win_type == "territory":
+        end_bits.append("when the game ends the player controlling more region cells wins (total stones break ties)")
     else:
         end_bits.append("the game ends when the objective is met or no moves remain")
     if rs.repetition_limit is not None:
@@ -587,7 +677,8 @@ PLAY_ENGINE_JS = r"""
       movement: rs.movement === undefined ? null : rs.movement,
       capture: rs.capture === undefined ? null : rs.capture,
       goal_cells: rs.goal_cells || [],
-      goal_mode: rs.goal_mode || "all"
+      goal_mode: rs.goal_mode || "all",
+      phase_objectives: rs.phase_objectives || []
     };
   }
 
@@ -605,7 +696,8 @@ PLAY_ENGINE_JS = r"""
           movement: s.movement === undefined ? null : s.movement,
           capture: s.capture === undefined ? null : s.capture,
           goal_cells: s.goal_cells || [],
-          goal_mode: s.goal_mode || "all"
+          goal_mode: s.goal_mode || "all",
+          phase_objectives: s.phase_objectives || []
         };
       }
     }
@@ -650,7 +742,8 @@ PLAY_ENGINE_JS = r"""
         movement: s.movement === undefined ? null : s.movement,
         capture: s.capture === undefined ? null : s.capture,
         goal_cells: s.goal_cells || [],
-        goal_mode: s.goal_mode || "all"
+        goal_mode: s.goal_mode || "all",
+        phase_objectives: s.phase_objectives || []
       };
     });
     while (specs.length < 2) specs.push(Object.assign({}, specs[0] || {}));
@@ -669,6 +762,9 @@ PLAY_ENGINE_JS = r"""
       group_diagonal: !!specs[0].group_diagonal, misere: !!specs[0].misere,
       placement: specs[0].placement, movement: specs[0].movement, capture: specs[0].capture,
       goal_cells: specs[0].goal_cells || [], goal_mode: specs[0].goal_mode || "all",
+      regions: setup.regions || [],
+      phases: setup.phases || [],
+      action_points: Number(setup.action_points || 1),
       mode: setup.mode || "place",
       pie_rule: mech ? !!mech.pie_swap : !!setup.pie_rule,
       initial: setup.initial || "none",
@@ -693,12 +789,18 @@ PLAY_ENGINE_JS = r"""
       specs: [effectiveSpec(rs, 0), effectiveSpec(rs, 1)],
       blocked: new Array(N).fill(false),
       swapAction: N + N * N,
+      actionPoints: Number(rs.action_points || 1),
+      phases: rs.phases || [],
+      phaseCount: (rs.phases && rs.phases.length) || 1,
       maxTurns: rs.max_turns,
       ortho: [], king: [], windows: [[], []],
       hasMovement: false,
       pieceMode: rs.mode === "pieces", goMode: rs.mode === "go",
       passAction: -1, pieceIds: [], pieceRoyal: [],
-      pieceLeapers: [[], []], pieceRays: [[], []],
+      piecePromotesTo: [], piecePromotionCells: [],
+      pieceCooldown: [], pieceMaxUses: [],
+      pieceLeapers: [[], []], pieceRays: [[], []], pieceEffects: [[], []],
+      goalCells: [], regions: rs.regions || [], regionCells: [],
       koRule: rs.ko_rule || "simple", komi: Number(rs.komi || 0),
       allowSuicide: !!rs.allow_suicide, passesToEnd: Number(rs.passes_to_end || 2),
       royalCheck: !!rs.royal_check,
@@ -730,12 +832,20 @@ PLAY_ENGINE_JS = r"""
       for (var gci = 0; gci < gcells.length; gci++) goalSet[Number(gcells[gci])] = true;
     }
     game.goalCells = Object.keys(goalSet).map(Number).sort(function (a, b2) { return a - b2; });
+    var regionSet = {};
+    for (var rg = 0; rg < game.regions.length; rg++) {
+      var rcells = game.regions[rg] || [];
+      for (var rci = 0; rci < rcells.length; rci++) regionSet[Number(rcells[rci])] = true;
+    }
+    game.regionCells = Object.keys(regionSet).map(Number).sort(function (a, b2) { return a - b2; });
     game.hasMovement = game.pieceMode || !!(game.specs[0].movement || game.specs[1].movement);
     if (game.goMode) game.passAction = game.swapAction;
     if (game.pieceMode) {
       var pieces = rs.pieces || [];
       game.pieceIds = pieces.map(function (p) { return p.id; });
       game.pieceRoyal = pieces.map(function (p) { return !!p.royal; });
+      game.pieceCooldown = pieces.map(function (p) { return Number(p.cooldown || 0); });
+      game.pieceMaxUses = pieces.map(function (p) { return Number(p.max_uses || 0); });
       game.piecePromotesTo = pieces.map(function (p) {
         if (!p.promotes_to) return -1;
         var idx = game.pieceIds.indexOf(String(p.promotes_to));
@@ -754,7 +864,7 @@ PLAY_ENGINE_JS = r"""
         return [far0, far1];
       });
       for (var pl = 0; pl < 2; pl++) {
-        var lepTypes = [], rayTypes = [];
+        var lepTypes = [], rayTypes = [], effMap = {};
         for (var ti = 0; ti < pieces.length; ti++) {
           var lepCells = [], rayCells = [];
           for (var src = 0; src < N; src++) {
@@ -766,6 +876,7 @@ PLAY_ENGINE_JS = r"""
               var sgn = (pat.relative && pl === 1) ? -1 : 1;
               var allowEmpty = pat.capture === "any" || pat.capture === "empty";
               var allowCapture = pat.capture === "any" || pat.capture === "capture";
+              var disp = pat.displacement || "none";
               var steps = pat.steps || [];
               for (var si = 0; si < steps.length; si++) {
                 var sd = [steps[si][0] * sgn, steps[si][1] * sgn];
@@ -773,34 +884,67 @@ PLAY_ENGINE_JS = r"""
                 if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
                   var dst = ty * W + tx;
                   if (game.blocked[dst]) continue;
-                  if (!lepMap[dst]) lepMap[dst] = [false, false];
-                  lepMap[dst][0] = lepMap[dst][0] || allowEmpty;
-                  lepMap[dst][1] = lepMap[dst][1] || allowCapture;
+                  var pushDst = null;
+                  if (disp === "push") {
+                    var pdx = sd[0] === 0 ? 0 : (sd[0] > 0 ? 1 : -1);
+                    var pdy = sd[1] === 0 ? 0 : (sd[1] > 0 ? 1 : -1);
+                    var px = tx + pdx, py = ty + pdy;
+                    if (px >= 0 && px < W && py >= 0 && py < H) {
+                      var pc = py * W + px;
+                      if (!game.blocked[pc]) pushDst = pc;
+                    }
+                  }
+                  var lkey = dst + "|" + disp + "|" + (pushDst === null ? "x" : String(pushDst));
+                  if (!lepMap[lkey]) lepMap[lkey] = [dst, false, false, disp, pushDst];
+                  lepMap[lkey][1] = lepMap[lkey][1] || allowEmpty;
+                  lepMap[lkey][2] = lepMap[lkey][2] || allowCapture;
+                  var aidL = N + src * N + dst;
+                  if (disp !== "none") {
+                    var ekL = ti + ":" + aidL;
+                    if (!effMap[ekL]) effMap[ekL] = [disp, pushDst];
+                  }
                 }
               }
               var rayDirs = pat.rays || [];
               for (var ri = 0; ri < rayDirs.length; ri++) {
                 var rd = [rayDirs[ri][0] * sgn, rayDirs[ri][1] * sgn];
-                var cells = [];
+                var cells = [], pushCells = [];
                 var rx = sx + rd[0], ry = sy + rd[1], taken = 0;
                 while (rx >= 0 && rx < W && ry >= 0 && ry < H) {
                   if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
                   var rc = ry * W + rx;
                   if (game.blocked[rc]) break;
                   cells.push(rc);
+                  var rpc = null;
+                  if (disp === "push") {
+                    var qx = rx + rd[0], qy = ry + rd[1];
+                    if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
+                      var qc = qy * W + qx;
+                      if (!game.blocked[qc]) rpc = qc;
+                    }
+                  }
+                  pushCells.push(rpc);
+                  var aidR = N + src * N + rc;
+                  if (disp !== "none") {
+                    var ekR = ti + ":" + aidR;
+                    if (!effMap[ekR]) effMap[ekR] = [disp, rpc];
+                  }
                   taken++;
                   rx += rd[0];
                   ry += rd[1];
                 }
-                if (cells.length) rays.push([cells, allowEmpty, allowCapture]);
+                if (cells.length) rays.push([cells, allowEmpty, allowCapture, disp, pushCells]);
               }
             }
             var lepList = [];
-            var dstKeys = Object.keys(lepMap).map(Number).sort(function (a, b2) { return a - b2; });
-            for (var dk = 0; dk < dstKeys.length; dk++) {
-              var dd = dstKeys[dk];
-              lepList.push([dd, lepMap[dd][0], lepMap[dd][1]]);
+            var lkeys = Object.keys(lepMap).sort();
+            for (var lk = 0; lk < lkeys.length; lk++) {
+              lepList.push(lepMap[lkeys[lk]]);
             }
+            lepList.sort(function (a, b2) {
+              if (a[0] !== b2[0]) return a[0] - b2[0];
+              return String(a[3]).localeCompare(String(b2[3]));
+            });
             lepCells.push(lepList);
             rayCells.push(rays);
           }
@@ -809,6 +953,7 @@ PLAY_ENGINE_JS = r"""
         }
         game.pieceLeapers[pl] = lepTypes;
         game.pieceRays[pl] = rayTypes;
+        game.pieceEffects[pl] = effMap;
       }
     }
     return game;
@@ -818,8 +963,10 @@ PLAY_ENGINE_JS = r"""
     return "ABCDEF"[cell % game.W] + String(Math.floor(cell / game.W) + 1);
   }
 
-  function positionKey(board, turn) {
-    return board.join("") + "|" + turn;
+  function positionKey(board, turn, actionsLeft) {
+    var key = board.join("") + "|" + turn;
+    if (actionsLeft !== undefined && actionsLeft !== null) key += "|" + actionsLeft;
+    return key;
   }
 
   function countOccurrences(arr, value) {
@@ -1044,15 +1191,15 @@ PLAY_ENGINE_JS = r"""
       var leps = lepP[at][src];
       for (var li = 0; li < leps.length; li++) {
         var e = leps[li];
-        if (e[2] && royal[e[0]]) return true;
+        if (e[2] && (e[3] || "none") === "none" && royal[e[0]]) return true;
       }
       var rays = rayP[at][src];
       for (var ri = 0; ri < rays.length; ri++) {
-        var cells = rays[ri][0], allowC = rays[ri][2];
+        var cells = rays[ri][0], allowC = rays[ri][2], dispAtk = rays[ri][3] || "none";
         for (var ci = 0; ci < cells.length; ci++) {
           var dst = cells[ci];
           if (board[dst] !== 0) {
-            if (allowC && royal[dst]) return true;
+            if (dispAtk === "none" && allowC && royal[dst]) return true;
             break;
           }
         }
@@ -1065,10 +1212,21 @@ PLAY_ENGINE_JS = r"""
     var N = game.N;
     var q = action - N, src = Math.floor(q / N), dst = q % N;
     var b = state.board.slice(), pt = state.pieceType.slice();
-    var mover = state.turn, mine = mover + 1;
+    var mover = state.turn, mine = mover + 1, oppStone = 2 - mover;
     var t = pt[src];
+    var effect = (game.pieceEffects && game.pieceEffects[mover] && game.pieceEffects[mover][t + ":" + action]) || ["none", null];
+    var disp = effect[0] || "none";
+    var pushCell = effect[1];
     b[src] = 0;
     pt[src] = -1;
+    if (b[dst] === oppStone && (disp === "swap" || disp === "push")) {
+      var ot = pt[dst];
+      var target = disp === "swap" ? src : pushCell;
+      if (target !== null && target !== undefined && target >= 0) {
+        b[target] = oppStone;
+        pt[target] = ot;
+      }
+    }
     b[dst] = mine;
     pt[dst] = t;
     return { board: b, pieceType: pt };
@@ -1098,6 +1256,21 @@ PLAY_ENGINE_JS = r"""
       return false;
     }
     if (name === "ring") return ruleRing(game, board, Number(args[0]));
+    if (name === "region_score") {
+      var rp = Number(args[0]) + 1;
+      var total = 0;
+      for (var ri2 = 0; ri2 < game.regions.length; ri2++) {
+        var reg = game.regions[ri2] || [];
+        var mineR = 0, oppR = 0;
+        for (var rj = 0; rj < reg.length; rj++) {
+          var vv = board[Number(reg[rj])];
+          if (vv === rp) mineR++;
+          else if (vv !== 0) oppR++;
+        }
+        if (mineR > oppR) total += reg.length;
+      }
+      return total;
+    }
     if (name === "stone_count") {
       var stone = Number(args[0]) + 1, cnt = 0;
       for (var c = 0; c < game.N; c++) if (board[c] === stone) cnt++;
@@ -1239,6 +1412,7 @@ PLAY_ENGINE_JS = r"""
   function evalObjectiveExpr(game, board, player, pieceType, turn, ply, state) {
     var plan = game.plan;
     if (!plan || !plan.objectives) return false;
+    var activePhase = (state && state.phase !== undefined) ? Number(state.phase) : 0;
     var env = {
       player: player, mover: (turn !== undefined && turn !== null) ? turn : player,
       opponent: 1 - player, turn: (turn !== undefined && turn !== null) ? turn : player,
@@ -1248,6 +1422,7 @@ PLAY_ENGINE_JS = r"""
     for (var i = 0; i < plan.objectives.length; i++) {
       var o = plan.objectives[i];
       if (o.player !== player || (o.outcome && o.outcome !== "win")) continue;
+      if (o.phase !== undefined && Number(o.phase) !== activePhase) continue;
       if (String(o.id || "").indexOf("royal_capture") === 0) continue;
       try {
         if (evalRuleCode(game, o.code, env, ctx)) return true;
@@ -1258,6 +1433,10 @@ PLAY_ENGINE_JS = r"""
 
   function isObjectiveWinType(wt) {
     return wt === "line" || wt === "group" || wt === "connect" || wt === "expr" || wt === "goal";
+  }
+
+  function isScoreWinType(wt) {
+    return wt === "majority" || wt === "territory";
   }
 
   function goalMet(spec, board, stone) {
@@ -1272,8 +1451,86 @@ PLAY_ENGINE_JS = r"""
     return false;
   }
 
+  function applyPhaseAfter(game, nextState, mover, captured) {
+    var phase = Number(nextState.phase || 0);
+    var plies = Number(nextState.phasePlies || 0) + 1;
+    if (game.phaseCount <= 1) {
+      nextState.phase = phase;
+      nextState.phasePlies = 0;
+      return nextState;
+    }
+    if (game.phaseCount > 1) {
+      var phases = game.rs.phases || [];
+      if (nextState.result === null && phase < game.phaseCount - 1) {
+        var adv = (phases[phase] || {}).advance;
+        if (adv && typeof adv === "object") {
+          var met = true;
+          if (adv.after_plies !== undefined && adv.after_plies !== null && plies < Number(adv.after_plies)) met = false;
+          if (adv.on_capture && !captured) met = false;
+          if (adv.when) {
+            var whenCode = null;
+            var planP = game.plan;
+            if (planP && planP.triggers) {
+              for (var tiT = 0; tiT < planP.triggers.length; tiT++) {
+                var trg = planP.triggers[tiT];
+                if (trg && trg.effects) {
+                  for (var eiT = 0; eiT < trg.effects.length; eiT++) {
+                    var ef = trg.effects[eiT];
+                    if (ef && ef.effect === "advance_phase" && Number(ef.from) === phase) {
+                      whenCode = trg.when_code || null;
+                    }
+                  }
+                }
+              }
+            }
+            if (whenCode) {
+              try {
+                var envP = {
+                  player: mover, mover: mover, opponent: 1 - mover,
+                  turn: nextState.turn, ply: nextState.ply,
+                  phase: phase, phase_plies: plies, captured: captured ? 1 : 0
+                };
+                var ctxP = { board: nextState.board, pieceType: nextState.pieceType || null, state: nextState };
+                if (!evalRuleCode(game, whenCode, envP, ctxP)) met = false;
+              } catch (eP) { met = false; }
+            }
+          }
+          if (met) {
+            phase += 1;
+            plies = 0;
+            var stFor = {
+              board: nextState.board, pieceType: nextState.pieceType || null,
+              phase: phase, phasePlies: plies, turn: nextState.turn,
+              ply: nextState.ply, history: nextState.history || []
+            };
+            for (var k = 0; k < 2; k++) {
+              var pl = k === 0 ? mover : 1 - mover;
+              if (hasWin(game, nextState.board, pl, nextState.pieceType || null, mover, nextState.ply, stFor)) {
+                nextState.result = game.specs[pl].misere ? (1 - pl) : pl;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    nextState.phase = phase;
+    nextState.phasePlies = plies;
+    return nextState;
+  }
+
+  function specForPhase(game, player, phase) {
+    var base = game.specs[player];
+    var po = base.phase_objectives || [];
+    if (po.length && phase >= 0 && phase < po.length) {
+      return Object.assign({}, base, po[phase]);
+    }
+    return base;
+  }
+
   function hasWin(game, board, player, pieceType, turn, ply, state) {
-    var spec = game.specs[player];
+    var phaseNow = (state && state.phase !== undefined) ? Number(state.phase) : 0;
+    var spec = specForPhase(game, player, phaseNow);
     var stone = player + 1;
     if (spec.win_type === "expr") {
       return evalObjectiveExpr(game, board, player, pieceType, turn, ply, state);
@@ -1315,8 +1572,8 @@ PLAY_ENGINE_JS = r"""
     return false;
   }
 
-  function winningCells(game, board, player) {
-    var spec = game.specs[player];
+  function winningCells(game, board, player, phase) {
+    var spec = specForPhase(game, player, phase === undefined ? 0 : phase);
     var stone = player + 1;
     if (spec.win_type === "line") {
       var wins = game.windows[player];
@@ -1356,6 +1613,10 @@ PLAY_ENGINE_JS = r"""
   function isFull(game, board) {
     for (var c = 0; c < game.N; c++) if (!game.blocked[c] && board[c] === 0) return false;
     return true;
+  }
+
+  function fullBoardForClassic(game, board) {
+    return isFull(game, board);
   }
 
   function planScoreWinner(game, board) {
@@ -1486,23 +1747,32 @@ PLAY_ENGINE_JS = r"""
     var b = state.board, pt = state.pieceType;
     var lepP = game.pieceLeapers[mover], rayP = game.pieceRays[mover];
     var acts = [], seen = {};
+    var useArrA = mover === 0 ? state.uses0 : state.uses1;
+    var cdArrA = mover === 0 ? state.cooldown0 : state.cooldown1;
     for (var src = 0; src < game.N; src++) {
       var t = pt[src];
       if (t < 0 || b[src] !== mine) continue;
+      if (cdArrA && cdArrA[src] > 0) continue;
+      if (useArrA && useArrA[src] >= 0 && useArrA[src] <= 0) continue;
       var base = game.N + src * game.N;
       var leps = lepP[t][src];
       for (var li = 0; li < leps.length; li++) {
-        var e = leps[li], dst = e[0], allowEmpty = e[1], allowCapture = e[2];
+        var e = leps[li], dst = e[0], allowEmpty = e[1], allowCapture = e[2], dispL = e[3], pushDstL = e[4];
         var v = b[dst];
         if (v === mine) continue;
         if (v === 0) { if (!allowEmpty) continue; }
-        else if (!allowCapture) continue;
+        else {
+          if (!allowCapture) continue;
+          if (dispL === "push") {
+            if (pushDstL === null || pushDstL === undefined || pushDstL === src || b[pushDstL] !== 0) continue;
+          }
+        }
         var a = base + dst;
         if (!seen[a]) { seen[a] = true; acts.push(a); }
       }
       var rays = rayP[t][src];
       for (var ri = 0; ri < rays.length; ri++) {
-        var entry = rays[ri], cells = entry[0], allowE = entry[1], allowC = entry[2];
+        var entry = rays[ri], cells = entry[0], allowE = entry[1], allowC = entry[2], dispR = entry[3], pushCellsR = entry[4];
         for (var ci = 0; ci < cells.length; ci++) {
           var dcell = cells[ci], val = b[dcell];
           if (val === 0) {
@@ -1512,6 +1782,10 @@ PLAY_ENGINE_JS = r"""
             }
           } else {
             if (val === opp && allowC) {
+              if (dispR === "push") {
+                var pcr = pushCellsR ? pushCellsR[ci] : null;
+                if (pcr === null || pcr === undefined || pcr === src || b[pcr] !== 0) break;
+              }
               var ac = base + dcell;
               if (!seen[ac]) { seen[ac] = true; acts.push(ac); }
             }
@@ -1636,7 +1910,7 @@ PLAY_ENGINE_JS = r"""
     var scored = planScoreWinner(game, board);
     if (scored !== null) return scored;
     var wt = game.rs.win_type || "area";
-    if (wt === "majority") {
+    if (wt === "majority" || wt === "territory") {
       var c0 = 0, c1 = 0;
       for (var i = 0; i < game.N; i++) { if (board[i] === 1) c0++; else if (board[i] === 2) c1++; }
       var score1 = c1 + game.komi;
@@ -1654,7 +1928,13 @@ PLAY_ENGINE_JS = r"""
 
   function legalActions(game, state) {
     if (state.result !== null) return [];
-    if (game.pieceMode) return pieceActions(game, state);
+    if (game.pieceMode) {
+      var pacts = pieceActions(game, state);
+      if (game.actionPoints > 1 && (state.actionsLeft || 0) < game.actionPoints) {
+        pacts = pacts.concat([game.swapAction]);
+      }
+      return pacts;
+    }
     if (game.goMode) return goActions(game, state);
     var spec = game.specs[state.turn];
     var acts = [];
@@ -1674,6 +1954,9 @@ PLAY_ENGINE_JS = r"""
       var stones = 0;
       for (var c = 0; c < game.N; c++) if (state.board[c] !== 0) stones++;
       if (stones === 1) acts = acts.concat([game.swapAction]);
+    }
+    if (game.actionPoints > 1 && (state.actionsLeft || 0) < game.actionPoints) {
+      acts = acts.concat([game.swapAction]);
     }
     return acts;
   }
@@ -1706,9 +1989,26 @@ PLAY_ENGINE_JS = r"""
         var ti = game.pieceIds.indexOf(pid);
         if (ti >= 0) { pb[cell] = pl + 1; pt[cell] = ti; }
       }
+      var uses0 = new Array(game.N).fill(-1), uses1 = new Array(game.N).fill(-1);
+      var cd0 = new Array(game.N).fill(0), cd1 = new Array(game.N).fill(0);
+      for (var ii = 0; ii < init.length; ii++) {
+        var ipl = Number(init[ii][0]), icell = Number(init[ii][1]), ipid = String(init[ii][2]);
+        var iti = game.pieceIds.indexOf(ipid);
+        if (iti < 0) continue;
+        var icd = game.pieceCooldown[iti] || 0;
+        var imu = game.pieceMaxUses[iti] || 0;
+        if (icd > 0 || imu > 0) {
+          var uval = imu > 0 ? imu : -1;
+          if (ipl === 0) { uses0[icell] = uval; cd0[icell] = 0; }
+          else { uses1[icell] = uval; cd1[icell] = 0; }
+        }
+      }
       var pst = {
         board: pb, pieceType: pt, turn: 0, ply: 0, result: null,
-        history: [positionKey(pb, 0)], passes: 0,
+        history: [game.actionPoints > 1 ? positionKey(pb, 0, game.actionPoints) : positionKey(pb, 0)],
+        passes: 0, actionsLeft: game.actionPoints > 1 ? game.actionPoints : 0,
+        phase: 0, phasePlies: 0,
+        uses0: uses0, uses1: uses1, cooldown0: cd0, cooldown1: cd1,
         lastMove: null, lastAction: null, lastAffected: [],
         lastFlips: 0, lastRemoved: 0, winningCells: []
       };
@@ -1725,7 +2025,9 @@ PLAY_ENGINE_JS = r"""
     var board = initialBoard(game);
     var state = {
       board: board, turn: 0, ply: 0, result: null,
-      history: [positionKey(board, 0)],
+      history: [game.actionPoints > 1 ? positionKey(board, 0, game.actionPoints) : positionKey(board, 0)],
+      passes: 0, actionsLeft: game.actionPoints > 1 ? game.actionPoints : 0,
+      phase: 0, phasePlies: 0,
       lastMove: null, lastAction: null, lastAffected: [],
       lastFlips: 0, lastRemoved: 0, winningCells: []
     };
@@ -1735,10 +2037,10 @@ PLAY_ENGINE_JS = r"""
     }
     if (state.result === null) {
       var full = isFull(game, board);
-      if (game.rs.win_type === "majority" && full) {
+      if (isScoreWinType(game.rs.win_type) && full) {
         state.result = majorityWinner(game, board);
       } else if (legalActions(game, state).length === 0) {
-        if (game.rs.win_type === "majority") state.result = majorityWinner(game, board);
+        if (isScoreWinType(game.rs.win_type)) state.result = majorityWinner(game, board);
         else if (full && !game.hasMovement) state.result = "draw";
         else state.result = 1;
       }
@@ -1752,20 +2054,79 @@ PLAY_ENGINE_JS = r"""
     var q = action - N, src = Math.floor(q / N), dst = q % N;
     var mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
     var b = state.board.slice(), pt = state.pieceType.slice();
+    var oppCountBefore = 0;
+    for (var ob = 0; ob < N; ob++) if (b[ob] === oppStone) oppCountBefore++;
     var t = pt[src];
     if (b[src] !== mine || t < 0) throw new Error("illegal piece move source");
+    var uses0 = state.uses0 ? state.uses0.slice() : new Array(N).fill(-1);
+    var uses1 = state.uses1 ? state.uses1.slice() : new Array(N).fill(-1);
+    var cd0 = state.cooldown0 ? state.cooldown0.slice() : new Array(N).fill(0);
+    var cd1 = state.cooldown1 ? state.cooldown1.slice() : new Array(N).fill(0);
+    var moverUses = mover === 0 ? uses0 : uses1;
+    var moverCd = mover === 0 ? cd0 : cd1;
+    var oppUses = mover === 0 ? uses1 : uses0;
+    var oppCd = mover === 0 ? cd1 : cd0;
+    if (moverCd[src] > 0) throw new Error("piece is on cooldown");
+    if (moverUses[src] >= 0 && moverUses[src] <= 0) throw new Error("piece has no uses left");
+    var savedMoverUses = moverUses[src], savedMoverCd = moverCd[src];
+    var effect = (game.pieceEffects && game.pieceEffects[mover] && game.pieceEffects[mover][t + ":" + action]) || ["none", null];
+    var disp = effect[0] || "none";
+    var pushCell = effect[1];
     b[src] = 0;
     pt[src] = -1;
+    moverUses[src] = -1;
+    moverCd[src] = 0;
     var capturedRoyal = false, removed = 0, affected = [];
+    var enemyUses = oppUses[dst], enemyCd = oppCd[dst];
     if (b[dst] === oppStone) {
-      if (game.pieceRoyal[pt[dst]]) capturedRoyal = true;
-      b[dst] = 0;
-      pt[dst] = -1;
-      removed++;
-      affected.push(dst);
+      if (disp === "swap") {
+        var otSwap = pt[dst];
+        b[src] = oppStone;
+        pt[src] = otSwap;
+        oppUses[src] = enemyUses;
+        oppCd[src] = enemyCd;
+        oppUses[dst] = -1;
+        oppCd[dst] = 0;
+        b[dst] = mine;
+        pt[dst] = t;
+        affected.push(src);
+        affected.push(dst);
+      } else if (disp === "push") {
+        if (pushCell === null || pushCell === undefined || pushCell < 0 || pushCell === src || b[pushCell] !== 0) {
+          throw new Error("illegal push destination");
+        }
+        var otPush = pt[dst];
+        b[pushCell] = oppStone;
+        pt[pushCell] = otPush;
+        oppUses[pushCell] = enemyUses;
+        oppCd[pushCell] = enemyCd;
+        oppUses[dst] = -1;
+        oppCd[dst] = 0;
+        b[dst] = mine;
+        pt[dst] = t;
+        affected.push(dst);
+        affected.push(pushCell);
+      } else {
+        if (game.pieceRoyal[pt[dst]]) capturedRoyal = true;
+        b[dst] = 0;
+        pt[dst] = -1;
+        oppUses[dst] = -1;
+        oppCd[dst] = 0;
+        removed++;
+        affected.push(dst);
+        b[dst] = mine;
+        pt[dst] = t;
+      }
+    } else {
+      b[dst] = mine;
+      pt[dst] = t;
     }
-    b[dst] = mine;
-    pt[dst] = t;
+    if (savedMoverUses !== undefined) moverUses[dst] = savedMoverUses;
+    moverCd[dst] = savedMoverCd || 0;
+    if (game.pieceCooldown[t] > 0 || game.pieceMaxUses[t] > 0 || moverUses[dst] !== -1 || moverCd[dst] > 0) {
+      if (moverUses[dst] >= 0) moverUses[dst] = Math.max(0, moverUses[dst] - 1);
+      moverCd[dst] = game.pieceCooldown[t] > 0 ? game.pieceCooldown[t] + 1 : 0;
+    }
     var promoted = false;
     if (game.piecePromotesTo && game.piecePromotesTo.length) {
       var targetType = game.piecePromotesTo[t];
@@ -1776,22 +2137,43 @@ PLAY_ENGINE_JS = r"""
         affected.push(dst);
       }
     }
-    var ply = state.ply + 1, nextTurn = 1 - mover;
-    var history = state.history;
+    var ply = state.ply + 1;
+    var nextTurn = 1 - mover;
+    var nextActionsLeft = 0;
+    if (game.actionPoints > 1) {
+      var curLeft = (state.actionsLeft || 0) > 0 ? state.actionsLeft : game.actionPoints;
+      var leftAfter = curLeft - 1;
+      if (leftAfter > 0) {
+        nextTurn = mover;
+        nextActionsLeft = leftAfter;
+      } else {
+        nextTurn = 1 - mover;
+        nextActionsLeft = game.actionPoints;
+      }
+    }
+    if (nextTurn !== mover) {
+      var decCd = nextTurn === 0 ? cd0 : cd1;
+      for (var dci = 0; dci < decCd.length; dci++) {
+        if (decCd[dci] > 0) decCd[dci] = Math.max(0, decCd[dci] - 1);
+      }
+    }
+    var history = game.actionPoints > 1
+      ? state.history.concat([positionKey(b, nextTurn, nextActionsLeft)])
+      : state.history;
     var spec = game.specs[mover];
     var result = null, winCells = [];
     if (capturedRoyal) {
       result = mover;
     } else if (isObjectiveWinType(spec.win_type)) {
-      if (hasWin(game, b, mover, pt, mover, ply, { board: b, pieceType: pt })) {
+      if (hasWin(game, b, mover, pt, mover, ply, { board: b, pieceType: pt, phase: state.phase || 0, phasePlies: state.phasePlies || 0 })) {
         result = spec.misere ? opp : mover;
         winCells = winningCells(game, b, mover);
       }
     }
     if (result === null) {
       var full = isFull(game, b);
-      if (game.rs.win_type === "majority") {
-        var probeM = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history };
+      if (isScoreWinType(game.rs.win_type)) {
+        var probeM = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
         if (ply >= game.maxTurns || full) {
           result = majorityWinner(game, b);
         } else if (legalActions(game, probeM).length === 0) {
@@ -1801,19 +2183,25 @@ PLAY_ENGINE_JS = r"""
       } else if (ply >= game.maxTurns) {
         result = "draw";
       } else {
-        var probe = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history };
+        var probe = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
         if (legalActions(game, probe).length === 0) {
           if (game.royalCheck) result = ruleRoyalAttacked(game, b, pt, nextTurn) ? mover : "draw";
           else result = mover;
         }
       }
     }
-    return {
+    var oppCountAfter = 0;
+    for (var oa = 0; oa < N; oa++) if (b[oa] === oppStone) oppCountAfter++;
+    var outState = {
       board: b, pieceType: pt, turn: nextTurn, ply: ply, result: result, history: history,
       passes: state.passes || 0,
+      actionsLeft: result === null ? (game.actionPoints > 1 ? nextActionsLeft : 0) : 0,
+      phase: state.phase || 0, phasePlies: state.phasePlies || 0,
+      uses0: uses0, uses1: uses1, cooldown0: cd0, cooldown1: cd1,
       lastMove: dst, lastAction: action, lastAffected: affected,
       lastFlips: 0, lastRemoved: removed, winningCells: winCells
     };
+    return applyPhaseAfter(game, outState, mover, oppCountAfter < oppCountBefore);
   }
 
   function applyGoAction(game, state, action) {
@@ -1852,14 +2240,57 @@ PLAY_ENGINE_JS = r"""
     };
   }
 
+  function applyEndTurn(game, state) {
+    if (state.actionsLeft >= game.actionPoints) throw new Error("illegal end-turn before acting");
+    var mover = state.turn, nextTurn = 1 - mover, ply = state.ply + 1;
+    var actionsLeft = game.actionPoints;
+    var history = state.history.concat([positionKey(state.board, nextTurn, actionsLeft)]);
+    var eu0 = state.uses0 ? state.uses0.slice() : undefined;
+    var eu1 = state.uses1 ? state.uses1.slice() : undefined;
+    var ec0 = state.cooldown0 ? state.cooldown0.slice() : undefined;
+    var ec1 = state.cooldown1 ? state.cooldown1.slice() : undefined;
+    if (ec0 && ec1) {
+      var decEnd = nextTurn === 0 ? ec0 : ec1;
+      for (var ei = 0; ei < decEnd.length; ei++) {
+        if (decEnd[ei] > 0) decEnd[ei] = Math.max(0, decEnd[ei] - 1);
+      }
+    }
+    var next = {
+      board: state.board.slice(), pieceType: state.pieceType ? state.pieceType.slice() : undefined,
+      turn: nextTurn, ply: ply, result: null, history: history,
+      passes: state.passes || 0, actionsLeft: actionsLeft,
+      phase: state.phase || 0, phasePlies: state.phasePlies || 0,
+      uses0: eu0, uses1: eu1, cooldown0: ec0, cooldown1: ec1,
+      lastMove: null, lastAction: game.swapAction, lastAffected: [],
+      lastFlips: 0, lastRemoved: 0, winningCells: []
+    };
+    var result = null;
+    if (ply >= game.maxTurns) {
+      if (isScoreWinType(game.rs.win_type)) result = majorityWinner(game, next.board);
+      else if (game.goMode) result = goEndResult(game, next.board);
+      else result = "draw";
+    } else if (legalActions(game, next).length === 0) {
+      if (isScoreWinType(game.rs.win_type)) result = majorityWinner(game, next.board);
+      else if (game.goMode) result = goEndResult(game, next.board);
+      else if (game.rs.win_type === "majority" || game.rs.win_type === "territory") result = majorityWinner(game, next.board);
+      else result = fullBoardForClassic(game, next.board) && !game.hasMovement ? "draw" : mover;
+    }
+    next.result = result;
+    if (result !== null) next.actionsLeft = 0;
+    return applyPhaseAfter(game, next, mover, false);
+  }
+
   function applyAction(game, state, action) {
     if (state.result !== null) throw new Error("game is over");
+    if (game.actionPoints > 1 && action === game.swapAction) return applyEndTurn(game, state);
     if (game.pieceMode) return applyPieceAction(game, state, action);
     if (game.goMode) return applyGoAction(game, state, action);
     var N = game.N, W = game.W, H = game.H;
     var b = state.board.slice();
     var mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
     var spec = game.specs[mover];
+    var oppCountBeforeC = 0;
+    for (var obc = 0; obc < N; obc++) if (state.board[obc] === oppStone) oppCountBeforeC++;
     var affected = [], flips = 0, removed = 0, dest = -1;
     if (action === game.swapAction) {
       for (var s = 0; s < N; s++) {
@@ -1913,11 +2344,25 @@ PLAY_ENGINE_JS = r"""
 
     var ply = state.ply + 1;
     var nextTurn = 1 - mover;
-    var history = state.history.concat([positionKey(b, nextTurn)]);
+    var nextActionsLeft = 0;
+    if (game.actionPoints > 1) {
+      var curLeftC = (state.actionsLeft || 0) > 0 ? state.actionsLeft : game.actionPoints;
+      var leftAfterC = curLeftC - 1;
+      if (leftAfterC > 0) {
+        nextTurn = mover;
+        nextActionsLeft = leftAfterC;
+      } else {
+        nextTurn = 1 - mover;
+        nextActionsLeft = game.actionPoints;
+      }
+    }
+    var history = state.history.concat([
+      game.actionPoints > 1 ? positionKey(b, nextTurn, nextActionsLeft) : positionKey(b, nextTurn)
+    ]);
     var result = null;
     var winCells = [];
     if (isObjectiveWinType(spec.win_type)) {
-      if (hasWin(game, b, mover, null, mover, ply, { board: b })) {
+      if (hasWin(game, b, mover, null, mover, ply, { board: b, phase: state.phase || 0, phasePlies: state.phasePlies || 0 })) {
         result = spec.misere ? opp : mover;
         winCells = winningCells(game, b, mover);
       }
@@ -1926,8 +2371,8 @@ PLAY_ENGINE_JS = r"""
       var full = isFull(game, b);
       var key = history[history.length - 1];
       var rep = countOccurrences(history, key) >= 3;
-      if (game.rs.win_type === "majority") {
-        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history };
+      if (isScoreWinType(game.rs.win_type)) {
+        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
         if (full || ply >= game.maxTurns || rep || legalActions(game, probeM).length === 0) {
           result = majorityWinner(game, b);
         }
@@ -1935,7 +2380,7 @@ PLAY_ENGINE_JS = r"""
         if (ply >= game.maxTurns || rep) {
           result = "draw";
         } else {
-          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history };
+          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
           if (legalActions(game, probe).length === 0) {
             if (full && !game.hasMovement) result = "draw";
             else result = mover;
@@ -1943,13 +2388,19 @@ PLAY_ENGINE_JS = r"""
         }
       }
     }
-    return {
+    var oppCountAfterC = 0;
+    for (var oac = 0; oac < N; oac++) if (b[oac] === oppStone) oppCountAfterC++;
+    var outC = {
       board: b, turn: nextTurn, ply: ply, result: result, history: history,
+      passes: state.passes || 0,
+      actionsLeft: result === null ? (game.actionPoints > 1 ? nextActionsLeft : 0) : 0,
+      phase: state.phase || 0, phasePlies: state.phasePlies || 0,
       lastMove: action === game.swapAction ? null : dest,
       lastAction: action, lastAffected: affected,
       lastFlips: flips, lastRemoved: removed,
       winningCells: winCells
     };
+    return applyPhaseAfter(game, outC, mover, oppCountAfterC < oppCountBeforeC);
   }
 
   // ---- small generic heuristic bot ---------------------------------------
@@ -2002,6 +2453,17 @@ PLAY_ENGINE_JS = r"""
         if (player === 0 ? (row === 0 || row === H - 1) : (col === 0 || col === W - 1)) val += 1.5;
         if (b[c] === mine) score += val;
         else score -= val * 1.05;
+      }
+    } else if (spec.win_type === "territory") {
+      for (var rgi = 0; rgi < game.regions.length; rgi++) {
+        var regB = game.regions[rgi] || [];
+        var mcount = 0, tcount = 0;
+        for (var rgi2 = 0; rgi2 < regB.length; rgi2++) {
+          if (b[regB[rgi2]] === mine) mcount++;
+          else if (b[regB[rgi2]] === theirs) tcount++;
+        }
+        if (mcount > tcount) score += 8 * regB.length;
+        else if (tcount > mcount) score -= 8.4 * regB.length;
       }
     } else {
       var cMine = 0, cTheirs = 0;
@@ -2266,6 +2728,10 @@ PLAY_APP_JS = r"""
       var v = state.board[i];
       cell.className = "cell";
       var label = P.cellName(game, i);
+      if (game.regionCells && game.regionCells.indexOf(i) >= 0) {
+        cell.classList.add("region");
+        label += ", region cell";
+      }
       if (game.goalCells && game.goalCells.indexOf(i) >= 0) {
         cell.classList.add("goal");
         label += ", goal cell";
@@ -2289,6 +2755,14 @@ PLAY_APP_JS = r"""
         if (pti >= 0 && pti < game.pieceIds.length) {
           pieceLetter = game.pieceIds[pti];
           label += " " + pieceLetter;
+        }
+        var pOwner = v === 1 ? 0 : 1;
+        var uArr = pOwner === 0 ? state.uses0 : state.uses1;
+        var cArr = pOwner === 0 ? state.cooldown0 : state.cooldown1;
+        if (uArr && uArr[i] >= 0) label += ", uses left " + uArr[i];
+        if (cArr && cArr[i] > 0) {
+          label += ", resting " + cArr[i];
+          cell.classList.add("resting");
         }
       }
       if (i === state.lastMove) cell.classList.add("last-move");
@@ -2320,6 +2794,7 @@ PLAY_APP_JS = r"""
     else {
       discClass = state.turn === 0 ? "x" : "o";
       text = (state.turn === 0 ? "X" : "O") + " to move";
+      if (game.phaseCount > 1) text += " · phase " + ((state.phase || 0) + 1) + " / " + game.phaseCount;
       if (game.rs.mode === "place_then_move") {
         var hasPlace = false, hasMove = false;
         for (var ph = 0; ph < legal.length; ph++) {
@@ -2340,7 +2815,7 @@ PLAY_APP_JS = r"""
     var specialAction = game.goMode ? game.passAction : game.swapAction;
     var specialLegal = state.result === null && !locked && !!legalSet[specialAction];
     els.swapBtn.hidden = !specialLegal;
-    els.swapBtn.textContent = game.goMode ? "Pass" : "Swap sides (pie rule)";
+    els.swapBtn.textContent = game.actionPoints > 1 ? "End turn" : (game.goMode ? "Pass" : "Swap sides (pie rule)");
     els.undoBtn.disabled = botThinking || history.length === 0;
     els.scoreX.textContent = String(scores.x);
     els.scoreO.textContent = String(scores.o);
@@ -2563,6 +3038,8 @@ h1 .accent { background: linear-gradient(90deg, var(--x) 10%, var(--gold) 90%); 
 }
 .cell.filled { cursor: default; background: rgba(255, 255, 255, 0.045); }
 .cell.goal { box-shadow: inset 0 0 0 2px rgba(255, 209, 102, 0.55); }
+.cell.region { background-image: linear-gradient(135deg, rgba(117, 184, 255, 0.08), rgba(117, 184, 255, 0.02)); }
+.cell.resting .disc { opacity: 0.55; filter: grayscale(0.35); }
 .cell.blocked { background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.045) 0 6px, rgba(255, 255, 255, 0.015) 6px 12px); cursor: default; border-color: rgba(255, 255, 255, 0.04); }
 .cell.empty.placeable:hover, .cell.movable:hover { background: rgba(255, 255, 255, 0.085); border-color: rgba(255, 255, 255, 0.16); }
 .board:not(.locked) .cell.placeable:active { transform: scale(0.97); }

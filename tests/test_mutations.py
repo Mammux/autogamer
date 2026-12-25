@@ -65,7 +65,7 @@ def test_program_mutations_cover_families_and_features():
         c[_family(cand)] += 1
         if _family(cand) == "classic":
             assert cand["players"][0]["win_type"] in (
-                "line", "group", "majority", "connect", "expr", "goal"
+                "line", "group", "majority", "connect", "expr", "goal", "territory"
             )
     assert c["classic"] > 20 and c["go"] > 0 and c["pieces"] > 0
 

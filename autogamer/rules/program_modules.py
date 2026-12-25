@@ -93,7 +93,7 @@ def _default_termination(setup: dict[str, Any], players: list[dict[str, Any]]) -
             "repetition": "none",
         }
     if mode == "pieces":
-        if win_type == "majority":
+        if win_type in ("majority", "territory"):
             return {
                 "ply_limit": "score",
                 "no_actions": "score",
@@ -106,7 +106,7 @@ def _default_termination(setup: dict[str, Any], players: list[dict[str, Any]]) -
             "full_board": "none",
             "repetition": "none",
         }
-    if win_type == "majority":
+    if win_type in ("majority", "territory"):
         return {
             "ply_limit": "score",
             "no_actions": "score",
@@ -152,6 +152,8 @@ def program_summary(program: dict[str, Any]) -> str:
             mode = spec.get("goal_mode", "all")
             detail = mode if mode != "at_least" else f"at_least>{spec.get('k', 1)}"
             text = f"goal[{detail}:{cells}]"
+        elif wt == "territory":
+            text = f"territory[{len(setup.get('regions') or [])} regions]"
         else:
             text = "majority"
         if spec.get("misere"):
@@ -159,10 +161,11 @@ def program_summary(program: dict[str, Any]) -> str:
         return text
 
     if mode == "go":
+        obj_bits = "" if win_type == "area" else f" objective={win_type}"
         return (
             f"{w}x{h} area-score-Go komi={float(setup.get('komi', 0.0)):g} ko={setup.get('ko_rule', 'simple')} "
             f"suicide={'allowed' if setup.get('allow_suicide') else 'forbidden'} "
-            f"passes={setup.get('passes_to_end', 2)} max_turns={setup.get('max_turns', 2 * w * h)}"
+            f"passes={setup.get('passes_to_end', 2)}{obj_bits} max_turns={setup.get('max_turns', 2 * w * h)}"
         )
     if mode == "pieces":
         pieces = setup.get("pieces") or []
@@ -176,9 +179,21 @@ def program_summary(program: dict[str, Any]) -> str:
             if piece.get("promotes_to")
         ]
         promo_text = f" promotions={'/'.join(promos)}" if promos else ""
+        res_bits = []
+        for piece in pieces:
+            parts = []
+            if piece.get("cooldown"):
+                parts.append(f"cd={piece.get('cooldown')}")
+            if piece.get("max_uses"):
+                parts.append(f"uses={piece.get('max_uses')}")
+            if parts:
+                res_bits.append(f"{piece.get('id')}({','.join(parts)})")
+        res_text = f" resources=[{'/'.join(res_bits)}]" if res_bits else ""
+        ap = int(setup.get("action_points", 1) or 1)
+        ap_text = f" actions={ap}" if ap > 1 else ""
         return (
             f"{w}x{h} {obj} pieces=[{ids}] royals={royals} "
-            f"start={len(setup.get('initial_pieces') or [])} mode=pieces{check}{promo_text} max_turns={setup.get('max_turns', 2 * w * h)}"
+            f"start={len(setup.get('initial_pieces') or [])} mode=pieces{check}{promo_text}{res_text}{ap_text} max_turns={setup.get('max_turns', 2 * w * h)}"
         )
     bits = [f"{w}x{h}"]
     if blocked:
@@ -196,11 +211,16 @@ def program_summary(program: dict[str, Any]) -> str:
         gmode = s0.get("goal_mode", "all")
         detail = gmode if gmode != "at_least" else f"at_least>{s0.get('k', 1)}"
         bits.append(f"goal[{detail}:{cells}]")
+    elif win_type == "territory":
+        bits.append(f"territory[{len(setup.get('regions') or [])} regions]")
     else:
         bits.append("majority")
     if misere:
         bits.append("misere")
     bits.append(f"mode={mode}")
+    ap = int(setup.get("action_points", 1) or 1)
+    if ap > 1:
+        bits.append(f"actions={ap}")
     if s0.get("placement"):
         bits.append(f"place={s0.get('placement')}")
     if s0.get("movement"):
@@ -212,6 +232,8 @@ def program_summary(program: dict[str, Any]) -> str:
     if setup.get("pie_rule"):
         bits.append("pie")
     bits.append(f"max_turns={setup.get('max_turns', 2 * w * h)}")
+    if setup.get("phases"):
+        bits.append(f"phases={len(setup.get('phases') or [])}")
     if s0 != s1:
         diffs = []
         if obj_label(s0) != obj_label(s1):
@@ -402,10 +424,62 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
+    phases = list(setup.get("phases") or [])
+    has_phases = bool(phases) and any(spec.get("phase_objectives") for spec in players)
+    if phases:
+        for pi, pdef in enumerate(phases):
+            adv = (pdef or {}).get("advance") if isinstance(pdef, dict) else None
+            if not isinstance(adv, dict) or not adv:
+                continue
+            eff: dict[str, Any] = {
+                "effect": "advance_phase",
+                "from": pi,
+                "to": pi + 1,
+            }
+            if adv.get("after_plies") is not None:
+                eff["after_plies"] = int(adv["after_plies"])
+            if adv.get("on_capture"):
+                eff["on_capture"] = True
+            when_expr = adv.get("when")
+            triggers.append(
+                {
+                    "id": f"phase_advance_{pi}",
+                    "event": "after_action",
+                    "when": when_expr if isinstance(when_expr, dict) else const(True),
+                    "effects": [eff],
+                }
+            )
     for pl, spec in enumerate(players):
         wt = spec.get("win_type")
         expr = _objective_expr_for(pl, spec)
-        if wt == "expr":
+        if has_phases:
+            phase_objs = spec.get("phase_objectives") or []
+            for pi, pspec in enumerate(phase_objs):
+                if not isinstance(pspec, dict):
+                    continue
+                pwt = str(pspec.get("win_type", wt))
+                pexpr = _objective_expr_for(pl, pspec)
+                if pwt == "royal":
+                    objectives.append(
+                        {
+                            "id": f"phase_{pi}_royal_{pl}",
+                            "player": pl,
+                            "phase": pi,
+                            "when": call("eq", call("royal_count", const(1 - pl)), const(0)),
+                            "outcome": "win",
+                        }
+                    )
+                elif pwt in ("line", "group", "connect", "goal", "expr") and pexpr is not None:
+                    objectives.append(
+                        {
+                            "id": f"phase_{pi}_{pwt}_{pl}",
+                            "player": pl,
+                            "phase": pi,
+                            "when": pexpr,
+                            "outcome": "win",
+                        }
+                    )
+        elif wt == "expr":
             if expr is not None:
                 objectives.append(
                     {"id": f"constructor_{pl}", "player": pl, "when": expr, "outcome": "win"}
@@ -441,11 +515,20 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
-    if win_type == "majority" or mode == "go":
+    if win_type in ("majority", "territory") or mode == "go":
         for pl in (0, 1):
-            if mode == "go":
+            if win_type == "territory":
+                n_cells = int((p.get("board") or {}).get("width", 3)) * int(
+                    (p.get("board") or {}).get("height", 3)
+                )
+                value = call(
+                    "add",
+                    call("mul", call("region_score", const(pl)), const(n_cells + 1)),
+                    call("stone_count", const(pl)),
+                )
+            elif mode == "go":
                 if win_type == "majority":
-                    value: dict[str, Any] = call("stone_count", const(pl))
+                    value = call("stone_count", const(pl))
                 else:
                     value = call("area_score", const(pl))
                 komi = float(setup.get("komi", 0.0) or 0.0)

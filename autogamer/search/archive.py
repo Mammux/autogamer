@@ -293,7 +293,10 @@ def behavior_vector(record: dict[str, Any]) -> tuple[float, ...]:
     )
     mech_events = b.get("mechanic_events") or {}
     promo_rate = _clamp01(mech_events.get("promotion", 0.0))
+    displacement_rate = _clamp01(mech_events.get("displacement", 0.0))
+    resource_rate = _clamp01(mech_events.get("resources", 0.0))
     goal_rate = _clamp01(mech_events.get("goal", 0.0))
+    territory_rate = _clamp01(mech_events.get("territory", 0.0))
     sv = b.get("search") or d.get("search_verification") or {}
     search_skill = _clamp01(
         (sv.get("skill") or {}).get("band_score", sv.get("skill_band", 0.0))
@@ -336,7 +339,10 @@ def behavior_vector(record: dict[str, Any]) -> tuple[float, ...]:
         decision_change,
         search_entropy,
         promo_rate,
+        displacement_rate,
+        resource_rate,
         goal_rate,
+        territory_rate,
     ]
     cats: list[float] = []
     cats.extend(_one_hot(setup.get("mode", "place"), _MODE_VALUES))

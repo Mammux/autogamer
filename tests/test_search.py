@@ -345,3 +345,37 @@ def test_program_recombination_same_and_cross_family():
     assert propose_program_recombination(
         a, BUILTINS["simple_chess"], np.random.default_rng(0)
     ) is None
+
+
+def test_islands_partition_migrate_and_resume(tmp_path):
+    import time
+
+    run_dir = str(tmp_path / "islands")
+    cfg = _tiny_search(
+        islands=2,
+        migration_interval_s=0.0,
+        migration_count=1,
+        max_candidates=4,
+    )
+    res = run_search(run_dir, cfg)
+    assert len(res["islands"]) == 2
+    assert sum(1 for isl in res["islands"] if isl["proxy"] > 0) == 2
+    assert res["migrations"] >= 1
+    store = RunStore(run_dir)
+    assert store.get_meta("island_migrations")
+    tagged = [
+        r for r in store.records(valid_only=True)
+        if (store.lineage(r["program_hash"]) or {}).get("mutation", {}).get("island") is not None
+    ]
+    assert tagged
+    store.close()
+
+    cfg2 = _tiny_search(
+        islands=2,
+        migration_interval_s=0.0,
+        migration_count=1,
+        max_candidates=1,
+    )
+    res2 = run_search(run_dir, cfg2)
+    assert len(res2["islands"]) == 2
+    assert res2["archive_bins"] >= 1

@@ -34,6 +34,7 @@ PRIMITIVES: dict[str, tuple[int, int, str, str]] = {
     "group": (3, 3, "bool", "player has a connected group of size >= k"),
     "connect": (3, 3, "bool", "player connects the source edge to the target edge"),
     "goal_cells": (4, 4, "bool", "player controls all/any/k of the given goal cells"),
+    "region_score": (1, 1, "number", "count of cells in regions controlled by player (strict majority)"),
     "ring": (1, 1, "bool", "player encloses at least one non-player point with a stone loop"),
     "stone_count": (1, 1, "number", "number of stones/pieces owned by player"),
     "piece_count": (2, 2, "number", "number of pieces of player of a given piece id"),

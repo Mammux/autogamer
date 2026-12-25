@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DIRECTIONS = ("h", "v", "d1", "d2")
-WIN_TYPES = ("line", "group", "majority", "royal", "area", "connect", "expr", "goal")
+WIN_TYPES = ("line", "group", "majority", "royal", "area", "connect", "expr", "goal", "territory")
 KO_RULES = ("simple", "superko", "none")
 PLACEMENTS = ("any", "adjacent_own", "adjacent_stones", "gravity")
 MOVEMENTS = ("step", "king", "slide", "queen", "any")
