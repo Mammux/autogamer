@@ -19,6 +19,7 @@ from autogamer.engine.game import (
     legal_actions,
 )
 from autogamer.learn.features import batch_features
+from autogamer.learn.mcts import root_policy, run_mcts
 from autogamer.learn.model import PolicyValueNet
 from autogamer.learn.train import TrainingConfig, TrainingResult, train
 from autogamer.rules.complexity import program_complexity
@@ -30,8 +31,13 @@ from autogamer.rules.program import (
 )
 from autogamer.rules.program_modules import program_summary
 from autogamer.rules.program_validate import validate_program_playable
-from .arena import GreedyAgent, NeuralAgent, RandomAgent, play_games
-from .diagnostics import analyze_utilization, tension_details, trajectory_metrics
+from .arena import GreedyAgent, MCTSAgent, NeuralAgent, RandomAgent, play_games
+from .diagnostics import (
+    analyze_utilization,
+    behavior_profile,
+    tension_details,
+    trajectory_metrics,
+)
 from .ratings import fit_elo, match_record
 from .solver import SolveResult, solve
 
@@ -60,6 +66,10 @@ class EvalConfig:
     playouts: int = 16
     depth_min_gain: float = 35.0
     diversity_q_margin: float = 0.1
+    search_eval_sims: int = 0
+    search_eval_games: int = 8
+    search_eval_c_puct: float = 1.5
+    search_eval_weight: float = 0.10
     interesting_threshold: float = 0.58
     seed_base: int = 0
     save_games_max: int = 4
@@ -118,6 +128,8 @@ def verify_config(**overrides: Any) -> EvalConfig:
         games_strong=56,
         solver_max_states=50000,
         playouts=16,
+        search_eval_sims=4,
+        search_eval_games=4,
         train_overrides={
             "games_per_round": 128,
             "updates_per_round": 24,
@@ -276,6 +288,199 @@ def _initial_q_viability(
     else:
         gap_norm = 0.0
     return viable / len(legal), viable, len(legal), max(0.0, min(1.0, gap_norm))
+
+
+def _normalized_entropy(probs: np.ndarray) -> float:
+    p = np.asarray(probs, dtype=np.float64)
+    if p.size <= 1:
+        return 0.0
+    p = p[p > 1e-12]
+    if p.size <= 1:
+        return 0.0
+    p = p / p.sum()
+    ent = -float((p * np.log(p)).sum())
+    return max(0.0, min(1.0, ent / math.log(p.size)))
+
+
+def _raw_opening_stats(
+    model: PolicyValueNet, compiled: CompiledRules, state
+) -> tuple[float, int]:
+    legal = legal_actions(compiled, state)
+    if not legal:
+        return 0.0, 0
+    x, s = batch_features(compiled, [state])
+    with torch.no_grad():
+        logits, _ = model(torch.from_numpy(x), torch.from_numpy(s))
+    vals = logits[0].numpy()[legal].astype(np.float64)
+    vals = vals - vals.max()
+    probs = np.exp(vals)
+    probs /= max(1e-12, float(probs.sum()))
+    return _normalized_entropy(probs), len(legal)
+
+
+def _mcts_opening_stats(
+    model: PolicyValueNet,
+    compiled: CompiledRules,
+    state,
+    sims: int,
+    rng: np.random.Generator,
+    c_puct: float,
+) -> tuple[float, int, int]:
+    root = run_mcts(
+        compiled,
+        model,
+        [state],
+        sims=sims,
+        rng=rng,
+        c_puct=c_puct,
+    )[0]
+    legal, probs = root_policy(root)
+    if legal.size == 0:
+        return 0.0, 0, 0
+    return (
+        _normalized_entropy(probs),
+        int(np.count_nonzero(probs > 0.0)),
+        int(legal.size),
+    )
+
+
+def _search_verification(
+    compiled: CompiledRules,
+    cfg: EvalConfig,
+    models_by_seed: list[list[PolicyValueNet]],
+) -> dict[str, Any] | None:
+    """Optional MCTS-based lookahead check of finalist checkpoints."""
+    if int(cfg.search_eval_sims) <= 0 or not models_by_seed:
+        return None
+    games = max(1, int(cfg.search_eval_games))
+    sims = int(cfg.search_eval_sims)
+    c_puct = float(cfg.search_eval_c_puct)
+    skill_wins = skill_losses = skill_draws = 0
+    skill_traces: list[list[float]] = []
+    skill_results: list[int] = []
+    lift_search_wins = lift_raw_wins = lift_draws = 0
+    decisions = decision_changes = 0
+    raw_entropies: list[float] = []
+    mcts_entropies: list[float] = []
+    mcts_visited: list[int] = []
+    legal_counts: list[int] = []
+    st0 = initial_state(compiled)
+
+    for si, models in enumerate(models_by_seed):
+        if not models:
+            continue
+        final_model = models[-1]
+        raw_ent, n_legal = _raw_opening_stats(final_model, compiled, st0)
+        raw_entropies.append(raw_ent)
+        legal_counts.append(n_legal)
+        mcts_ent, n_visited, _ = _mcts_opening_stats(
+            final_model,
+            compiled,
+            st0,
+            sims=sims,
+            rng=np.random.default_rng(_mix(cfg.seed_base, si, 103, sims)),
+            c_puct=c_puct,
+        )
+        mcts_entropies.append(mcts_ent)
+        mcts_visited.append(n_visited)
+
+        if len(models) >= 2:
+            earlier_idx = max(0, (len(models) - 1) // 2)
+            earlier_model = models[earlier_idx]
+            skill_agent = MCTSAgent(
+                final_model,
+                sims=sims,
+                c_puct=c_puct,
+                name=f"mcts_final_s{si}",
+            )
+            early_agent = MCTSAgent(
+                earlier_model,
+                sims=sims,
+                c_puct=c_puct,
+                name=f"mcts_early_s{si}",
+            )
+            rg = play_games(
+                compiled,
+                skill_agent,
+                early_agent,
+                games,
+                seed=_mix(cfg.seed_base, si, 101, sims),
+                opening_plies_max=cfg.opening_plies_max,
+                greedy=True,
+                collect_values=True,
+                collect_games=True,
+            )
+            skill_wins += int(rg["a_wins"])
+            skill_losses += int(rg["b_wins"])
+            skill_draws += int(rg["draws"])
+            skill_traces.extend(rg.get("values", []))
+            skill_results.extend(
+                int(r["result"]) for r in rg.get("records", [])
+            )
+
+        lift_agent = MCTSAgent(
+            final_model,
+            sims=sims,
+            c_puct=c_puct,
+            name=f"mcts_lift_s{si}",
+            track_policy_diff=True,
+        )
+        raw_agent = NeuralAgent(final_model, name=f"raw_final_s{si}")
+        lr = play_games(
+            compiled,
+            lift_agent,
+            raw_agent,
+            games,
+            seed=_mix(cfg.seed_base, si, 102, sims),
+            opening_plies_max=cfg.opening_plies_max,
+            greedy=True,
+        )
+        lift_search_wins += int(lr["a_wins"])
+        lift_raw_wins += int(lr["b_wins"])
+        lift_draws += int(lr["draws"])
+        decisions += lift_agent.decisions
+        decision_changes += lift_agent.decision_changes
+
+    skill_games = skill_wins + skill_losses + skill_draws
+    skill_rate = skill_wins / max(1, skill_games) if skill_games else 0.0
+    lift_games = lift_search_wins + lift_raw_wins + lift_draws
+    lift_search_rate = lift_search_wins / max(1, lift_games) if lift_games else 0.0
+    lift_raw_rate = lift_raw_wins / max(1, lift_games) if lift_games else 0.0
+    tdetails = tension_details(skill_traces, skill_results)
+    return {
+        "sims": sims,
+        "games_per_match": games,
+        "c_puct": c_puct,
+        "skill": {
+            "games": skill_games,
+            "wins": skill_wins,
+            "losses": skill_losses,
+            "draws": skill_draws,
+            "win_rate": skill_rate,
+            "draw_rate": skill_draws / max(1, skill_games) if skill_games else 0.0,
+            "loss_rate": skill_losses / max(1, skill_games) if skill_games else 0.0,
+            "band_score": band_score(skill_rate),
+            "ci95": list(wilson_interval(skill_wins, skill_games)),
+        },
+        "lift": {
+            "games": lift_games,
+            "search_wins": lift_search_wins,
+            "raw_wins": lift_raw_wins,
+            "draws": lift_draws,
+            "search_win_rate": lift_search_rate,
+            "raw_win_rate": lift_raw_rate,
+        },
+        "decisions": decisions,
+        "decision_changes": decision_changes,
+        "decision_change_rate": decision_changes / max(1, decisions) if decisions else 0.0,
+        "opening": {
+            "legal_actions": float(np.mean(legal_counts)) if legal_counts else 0.0,
+            "raw_entropy": float(np.mean(raw_entropies)) if raw_entropies else 0.0,
+            "mcts_entropy": float(np.mean(mcts_entropies)) if mcts_entropies else 0.0,
+            "mcts_visited_actions": float(np.mean(mcts_visited)) if mcts_visited else 0.0,
+        },
+        "tension": tdetails,
+    }
 
 
 def _jsonable(obj: Any) -> Any:
@@ -517,6 +722,8 @@ def evaluate_program(
     strong_p1_rate = p1_wins / max(1, n_strong)
     strong_mean_length = float(np.mean(strong_lengths)) if strong_lengths else 0.0
 
+    search_verification = _search_verification(compiled, cfg, models_by_seed)
+
     # ---- ratings & depth ------------------------------------------------
     ratings = fit_elo(matches, anchor_shift="random")
     seed_curves: list[list[float]] = []
@@ -632,6 +839,18 @@ def evaluate_program(
         random_playouts=4 if (piece_mode or go_mode) else 8,
         seed=cfg.seed_base,
     )
+    complexity_info = program_complexity(prog)
+    behavior = behavior_profile(
+        compiled,
+        action_sequences=strong_sequences,
+        game_results=[int(r.get("result", DRAW)) for r in strong_records],
+        random_stats=stats,
+        utilization=utilization,
+        trajectory=traj,
+        tension=tdetails,
+        complexity=complexity_info,
+        search_verification=search_verification,
+    )
 
     criteria_vals = {
         "depth": depth_score,
@@ -641,7 +860,23 @@ def evaluate_program(
         "tension": max(0.0, min(1.0, tension)),
         "diversity": max(0.0, min(1.0, diversity)),
     }
-    raw_score = float(sum(cfg.weights.get(k, 0.0) * v for k, v in criteria_vals.items()))
+    planning_info: dict[str, Any] | None = None
+    planning_weight = float(cfg.search_eval_weight)
+    if search_verification is not None and planning_weight > 0.0:
+        sv_skill = search_verification["skill"]["band_score"]
+        lift_rate = float(search_verification["lift"]["search_win_rate"])
+        lift_score = max(0.0, min(1.0, (lift_rate - 0.5) / 0.3))
+        planning_score = 0.5 * sv_skill + 0.5 * lift_score
+        planning_info = {
+            "score": planning_score,
+            "skill_band": sv_skill,
+            "lift_score": lift_score,
+        }
+        criteria_vals["planning"] = planning_score
+    raw_score = float(sum(cfg.weights.get(k, 0.0) * v for k, v in criteria_vals.items() if k != "planning"))
+    if planning_info is not None:
+        w = max(0.0, min(1.0, planning_weight))
+        raw_score = (1.0 - w) * raw_score + w * float(planning_info["score"])
     raw_score = max(0.0, min(1.0, raw_score))
     score = max(0.0, min(1.0, raw_score * utilization["multiplier"]))
 
@@ -716,6 +951,7 @@ def evaluate_program(
                 "unique_state_ratio": traj["unique_state_ratio"],
                 "opening_diversity": traj["opening_diversity"],
             },
+            **({"planning": planning_info} if planning_info is not None else {}),
         },
         "descriptors": {
             "board": f"{board['width']}x{board['height']}",
@@ -740,7 +976,8 @@ def evaluate_program(
             "max_turns": setup.get("max_turns"),
             "live_modules": [m for m in utilization["declared"] if m not in utilization["dead"]],
             "rule_usage": utilization,
-            "complexity": program_complexity(prog),
+            "complexity": complexity_info,
+            "behavior": behavior,
             "rule_program": {
                 "schema": IR_SCHEMA,
                 "version": IR_SCHEMA_VERSION,
@@ -757,6 +994,11 @@ def evaluate_program(
             },
             "strong_games": n_strong,
             "strong_mean_length": strong_mean_length,
+            **(
+                {"search_verification": search_verification}
+                if search_verification is not None
+                else {}
+            ),
         },
         "training": {
             "rounds": cfg.rounds,

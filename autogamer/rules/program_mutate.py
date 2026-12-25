@@ -94,6 +94,12 @@ def objective_expr_from_spec(
         return canonical_expr(call("group", var("player"), int(spec.k), bool(spec.group_diagonal)))
     if spec.win_type == "connect":
         return canonical_expr(_edge_connect_expr())
+    if spec.win_type == "goal" and getattr(spec, "goal_cells", None):
+        mode = str(getattr(spec, "goal_mode", "all") or "all")
+        k = int(getattr(spec, "k", 0) or 0) if mode == "at_least" else 0
+        return canonical_expr(
+            call("goal_cells", var("player"), sorted(int(c) for c in spec.goal_cells), mode, k)
+        )
     return random_objective_expr(rs, rng)
 
 

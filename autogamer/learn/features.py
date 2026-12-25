@@ -9,8 +9,8 @@ import numpy as np
 from autogamer.engine.game import CompiledRules, State
 
 _BLOCKED_CACHE: dict[int, np.ndarray] = {}
-_WIN_TYPE_FEATURES = ("line", "group", "majority", "royal", "area", "connect", "expr")
-CONTEXT_DIM = 16
+_WIN_TYPE_FEATURES = ("line", "group", "majority", "royal", "area", "connect", "expr", "goal")
+CONTEXT_DIM = 17
 
 
 def rule_context_features(compiled: CompiledRules) -> np.ndarray:
@@ -40,9 +40,9 @@ def rule_context_features(compiled: CompiledRules) -> np.ndarray:
         if win_type == wt:
             ctx[7 + idx] = 1.0
     cx = program_complexity(program)
-    ctx[14] = min(1.0, float(cx.get("score", 1)) / 10.0)
+    ctx[15] = min(1.0, float(cx.get("score", 1)) / 10.0)
     blocked = (program.get("board") or {}).get("blocked") or []
-    ctx[15] = float(len(blocked)) / max(1, compiled.n)
+    ctx[16] = float(len(blocked)) / max(1, compiled.n)
     return ctx
 
 

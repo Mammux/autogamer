@@ -126,6 +126,7 @@ class CompiledRules:
         "action_kinds",
         "initial_pieces",
         "pieces",
+        "piece_promotions",
     )
 
     def __init__(self, program: dict[str, Any]):
@@ -164,6 +165,26 @@ class CompiledRules:
         self.pieces = tuple(setup.get("pieces") or ())
         self.piece_ids = tuple(str(p.get("id", "")) for p in self.pieces)
         self.piece_royal = tuple(bool(p.get("royal")) for p in self.pieces)
+        self.piece_promotions: dict[int, tuple[int, tuple[int, int]]] = {}
+        if self.piece_mode:
+            id_to_idx = {pid: i for i, pid in enumerate(self.piece_ids)}
+            far_masks = (
+                sum(1 << x for x in range(self.w)),
+                sum(1 << ((self.h - 1) * self.w + x) for x in range(self.w)),
+            )
+            for t, piece in enumerate(self.pieces):
+                target_id = piece.get("promotes_to")
+                if target_id is None or str(target_id) not in id_to_idx:
+                    continue
+                pc = piece.get("promotion_cells")
+                if isinstance(pc, list) and len(pc) == 2:
+                    masks = (
+                        sum(1 << int(c) for c in (pc[0] or [])),
+                        sum(1 << int(c) for c in (pc[1] or [])),
+                    )
+                else:
+                    masks = far_masks
+                self.piece_promotions[t] = (id_to_idx[str(target_id)], masks)
         self.feature_channels = (2 * len(self.pieces) + 3) if self.piece_mode else 5
         self.initial_pieces = tuple(
             (int(item[0]), int(item[1]), str(item[2]))
@@ -822,6 +843,12 @@ def _apply_piece_move(
             captured_royal = bool(compiled.piece_royal[t])
             break
     mover_pieces[piece_type] |= dbit
+    promotion = getattr(compiled, "piece_promotions", {}).get(piece_type)
+    if promotion is not None:
+        target_type, zone_masks = promotion
+        if int(zone_masks[mover]) & dbit:
+            mover_pieces[piece_type] &= ~dbit
+            mover_pieces[target_type] |= dbit
     p0 = 0
     for bb in pieces0:
         p0 |= bb
@@ -866,6 +893,21 @@ def _has_win(
                 return has_connection(board, compiled.w, compiled.h, player)
             if fast.get("source") == "left" and fast.get("target") == "right" and player == 1:
                 return has_connection(board, compiled.w, compiled.h, player)
+        if kind == "goal":
+            cells = tuple(int(c) for c in (fast.get("cells") or ()))
+            if not cells:
+                return False
+            owned = sum(
+                1 for cell in cells if int(board) & (1 << cell)
+            )
+            mode = str(fast.get("mode", "all"))
+            if mode == "all":
+                return owned == len(cells)
+            if mode == "any":
+                return owned > 0
+            if mode == "at_least":
+                return owned >= int(fast.get("k", 1))
+            return False
     if full_p0 is not None and full_p1 is not None:
         p0, p1 = full_p0, full_p1
     else:

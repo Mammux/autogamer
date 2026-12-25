@@ -47,9 +47,25 @@ def move_pattern(
 
 
 def piece_def(
-    id: str, moves: tuple[Any, ...] | list[Any] = (), royal: bool = False
+    id: str,
+    moves: tuple[Any, ...] | list[Any] = (),
+    royal: bool = False,
+    promotes_to: str | None = None,
+    promotion_cells: tuple[Any, ...] | list[Any] | None = None,
 ) -> dict[str, Any]:
-    return {"id": str(id), "moves": list(moves), "royal": bool(royal)}
+    out: dict[str, Any] = {
+        "id": str(id),
+        "moves": list(moves),
+        "royal": bool(royal),
+    }
+    if promotes_to is not None:
+        out["promotes_to"] = str(promotes_to)
+    if promotion_cells is not None:
+        out["promotion_cells"] = [
+            sorted({int(c) for c in group})
+            for group in list(promotion_cells)[:2]
+        ]
+    return out
 
 
 def player_spec(
@@ -62,6 +78,8 @@ def player_spec(
     movement: str | None = None,
     capture: str | None = None,
     expr: dict[str, Any] | None = None,
+    goal_cells: tuple[int, ...] | list[int] = (),
+    goal_mode: str = "all",
 ) -> dict[str, Any]:
     dirs = list(directions)
     if win_type == "line":
@@ -76,6 +94,11 @@ def player_spec(
         group_diagonal = False
         if win_type in ("connect", "area", "royal"):
             misere = False
+    elif win_type == "goal":
+        directions_out = []
+        group_diagonal = False
+        if goal_mode != "at_least":
+            k = 0
     else:
         directions_out = dirs
     out: dict[str, Any] = {
@@ -90,6 +113,9 @@ def player_spec(
     }
     if expr is not None:
         out["expr"] = expr
+    if win_type == "goal":
+        out["goal_cells"] = sorted({int(c) for c in goal_cells})
+        out["goal_mode"] = str(goal_mode)
     return out
 
 
@@ -121,6 +147,8 @@ def build_program(
     passes_to_end: int = 2,
     royal_check: bool = False,
     expr: dict[str, Any] | None = None,
+    goal_cells: tuple[int, ...] | list[int] = (),
+    goal_mode: str = "all",
 ) -> dict[str, Any]:
     shared = player_spec(
         win_type=win_type,
@@ -132,6 +160,8 @@ def build_program(
         movement=movement,
         capture=capture,
         expr=expr,
+        goal_cells=goal_cells,
+        goal_mode=goal_mode,
     )
     specs = [dict(shared), dict(shared)]
     if p0_rules is not None:

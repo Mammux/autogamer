@@ -33,6 +33,7 @@ PRIMITIVES: dict[str, tuple[int, int, str, str]] = {
     "line": (3, 3, "bool", "player has k in a row in one of the given directions"),
     "group": (3, 3, "bool", "player has a connected group of size >= k"),
     "connect": (3, 3, "bool", "player connects the source edge to the target edge"),
+    "goal_cells": (4, 4, "bool", "player controls all/any/k of the given goal cells"),
     "ring": (1, 1, "bool", "player encloses at least one non-player point with a stone loop"),
     "stone_count": (1, 1, "number", "number of stones/pieces owned by player"),
     "piece_count": (2, 2, "number", "number of pieces of player of a given piece id"),
@@ -554,6 +555,13 @@ def describe_expr(expr: dict[str, Any]) -> str:
             return f"group({describe_expr(args[0])}, k={describe_expr(args[1])}, diag={describe_expr(args[2])})"
         if op == "connect":
             return f"connect({describe_expr(args[0])}, {describe_expr(args[1])}–{describe_expr(args[2])})"
+        if op == "goal_cells":
+            return (
+                f"control goal cells {describe_expr(args[1])} "
+                f"({describe_expr(args[2])}"
+                + (f", k={describe_expr(args[3])}" if args[2].get("value") == "at_least" else "")
+                + ")"
+            )
         return f"{op}(" + ", ".join(describe_expr(a) for a in args) + ")"
     return str(op)
 

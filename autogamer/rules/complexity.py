@@ -55,6 +55,12 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
         if setup.get("royal_check"):
             score += 1
             features.append("royal_check")
+        if any(piece.get("promotes_to") for piece in pieces):
+            score += 1
+            features.append("promotion")
+        if win_type == "goal":
+            score += 1
+            features.append("goal_zone")
         if win_type == "expr" and players and players[0].get("expr") is not None:
             score += min(3, 1 + count_nodes(players[0]["expr"]) // 4)
             features.append(f"objective_expr:{count_nodes(players[0]['expr'])}")
@@ -85,6 +91,9 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
         if win_type == "connect":
             score += 1
             features.append("connect")
+        if win_type == "goal":
+            score += 1
+            features.append("goal_zone")
         if win_type == "expr" and s0.get("expr") is not None:
             score += min(3, 1 + count_nodes(s0["expr"]) // 4)
             features.append(f"objective_expr:{count_nodes(s0['expr'])}")

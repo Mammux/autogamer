@@ -28,6 +28,7 @@ from autogamer.rules.search_mutate import (
     program_family,
     program_from_record,
     propose_program_mutation,
+    propose_program_recombination,
 )
 from .archive import Archive, archive_key
 from .cache import EvalCache, config_fingerprint
@@ -66,6 +67,10 @@ class SearchConfig:
     initial_full_estimate: float = 14.0
     parent_temperature: float = 0.12
     exploration_prob: float = 0.3
+    # novelty-driven parent sampling and recombination
+    novelty_prob: float = 0.10
+    novelty_weight: float = 0.0
+    crossover_prob: float = 0.05
     # Pareto-front parent sampling and focused single-op local refinement
     pareto_fraction: float = 0.2
     refine_prob: float = 0.15
@@ -184,7 +189,7 @@ def run_search(
     store.set_meta("search_config", asdict(cfg))
     store.set_meta("last_started_at", time.time())
     known = store.known_hashes()
-    archive = Archive()
+    archive = Archive(history=store.records(valid_only=True))
     for rec in store.records(fidelity="full", valid_only=True):
         known.add(record_key(rec))
         archive.add(rec)
@@ -213,7 +218,14 @@ def run_search(
     rng = np.random.default_rng(cfg.seed + 1009 * store.count())
     t_start = time.time()
     deadline = t_start + max(0.0, cfg.budget_seconds)
-    counters = {"proxy": 0, "full": 0, "promoted": 0, "cache_hits": 0}
+    counters = {
+        "proxy": 0,
+        "full": 0,
+        "promoted": 0,
+        "cache_hits": 0,
+        "novelty_parents": 0,
+        "crossovers": 0,
+    }
     model_dir = os.path.join(out_dir, "models")
     cache = EvalCache(cfg.cache_path) if cfg.cache_path else None
     executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else SyncExecutor()
@@ -282,6 +294,8 @@ def run_search(
             rec["program_hash"] = h
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
+        if rec.get("valid"):
+            archive.observe(rec)
         # Adaptive operator weights: reward operators behind successful full
         # evaluations, decay those behind failures/very weak candidates.
         if cfg.adapt_operators:
@@ -397,6 +411,16 @@ def run_search(
                         pool, key=lambda r: r.get("score", 0.0), reverse=True
                     )[: max(1, min(8, len(pool)))]
                     parent_rec = pool[int(rng.integers(len(pool)))]
+                elif rng.random() < cfg.novelty_prob:
+                    # Behavior-space novelty pick: favor parents far from what
+                    # has already been evaluated.
+                    weights = np.array(
+                        [max(1e-6, archive.novelty(e)) for e in entries],
+                        dtype=float,
+                    )
+                    probs = weights / weights.sum()
+                    parent_rec = entries[int(rng.choice(len(entries), p=probs))]
+                    counters["novelty_parents"] += 1
                 elif rng.random() < cfg.exploration_prob:
                     # novelty-weighted pick across all archive bins (or the proxy pool
                     # before full incumbents exist): rarer behavioral bins are favoured.
@@ -420,7 +444,14 @@ def run_search(
                         exploit_entries = sorted(
                             entries, key=lambda r: r.get("score", 0.0), reverse=True
                         )[:20]
-                    scores = np.array([e.get("score", 0.0) for e in exploit_entries], dtype=float)
+                    scores = np.array(
+                        [
+                            float(e.get("score", 0.0))
+                            + float(cfg.novelty_weight) * archive.novelty(e)
+                            for e in exploit_entries
+                        ],
+                        dtype=float,
+                    )
                     z = (scores - scores.max()) / max(1e-6, cfg.parent_temperature)
                     probs = np.exp(z)
                     probs /= probs.sum()
@@ -434,6 +465,41 @@ def run_search(
                 mut: dict[str, Any] = {"type": "random"}
             else:
                 parent_prog = program_from_record(parent_rec)
+                if (
+                    archive_entries
+                    and len(archive_entries) > 1
+                    and not local
+                    and rng.random() < float(cfg.crossover_prob)
+                ):
+                    parent_family = program_family(parent_prog)
+                    mates = [
+                        e
+                        for e in archive_entries
+                        if record_key(e) != record_key(parent_rec)
+                        and program_family(program_from_record(e)) == parent_family
+                    ]
+                    if mates:
+                        mate = mates[int(rng.integers(len(mates)))]
+                        crossed = propose_program_recombination(
+                            parent_prog,
+                            program_from_record(mate),
+                            rng,
+                            max_complexity_score=cfg.max_complexity_score,
+                        )
+                        if crossed is not None:
+                            ch = program_hash(crossed)
+                            if ch not in known:
+                                counters["crossovers"] += 1
+                                return (
+                                    crossed,
+                                    ch,
+                                    record_key(parent_rec),
+                                    {
+                                        "type": "crossover",
+                                        "ops": ["crossover"],
+                                        "parent2_hash": record_key(mate),
+                                    },
+                                )
                 res = propose_program_mutation(
                     parent_prog,
                     rng,
@@ -586,6 +652,8 @@ def run_search(
         "total_full": store.count("full"),
         "archive_bins": len(archive),
         "pareto_front": len(archive.front_entries()),
+        "novelty_parents": int(counters.get("novelty_parents", 0)),
+        "crossovers": int(counters.get("crossovers", 0)),
         "operator_weights": (
             {k: round(v, 3) for k, v in sorted(operator_weights.items())}
             if cfg.adapt_operators

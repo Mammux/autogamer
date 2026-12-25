@@ -5,7 +5,14 @@ import torch
 from autogamer.cli import main
 from autogamer.eval.evaluate import EvalConfig
 from autogamer.search import Archive, RunStore, SearchConfig, parse_budget, run_search
-from autogamer.search.archive import Archive, archive_key, descriptor, pareto_front
+from autogamer.search.archive import (
+    Archive,
+    archive_key,
+    behavior_vector,
+    descriptor,
+    novelty_distance,
+    pareto_front,
+)
 from autogamer.rules import build_program
 
 
@@ -236,3 +243,105 @@ def test_cli_show_and_replay(tmp_path, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert ("sample game" in out) or ("no saved sample games" in out)
+
+
+def test_behavior_novelty_and_rich_archive_keys():
+    import numpy as np
+
+    p1 = build_program(width=3, height=3, k=3, mode="place", max_turns=18)
+    p2 = build_program(width=4, height=4, k=3, mode="place", capture="flip", max_turns=32)
+    base_desc = {
+        "strong_mean_length": 10.0,
+        "rule_usage": {"dead": [], "exercised_counts": {"capture": 0}},
+        "complexity": {"score": 2, "label": "simple"},
+    }
+    r1 = {
+        "program": p1,
+        "program_hash": "n1",
+        "valid": True,
+        "score": 0.5,
+        "criteria": {},
+        "descriptors": {
+            **base_desc,
+            "behavior": {
+                "games": 4,
+                "length": {"mean": 10.0, "std": 1.0},
+                "outcomes": {"draw_rate": 0.0, "p0_win_rate": 0.5, "p1_win_rate": 0.5},
+                "branching": {"mean": 4.0},
+                "action_mix": {"place": 1.0, "move": 0.0, "swap": 0.0, "pass": 0.0},
+                "capture_rate": 0.0,
+                "state": {"unique_state_ratio": 1.0, "opening_diversity": 0.8},
+                "tension": {"lead_changes": 0.5, "comeback_rate": 0.05},
+                "rules": {"live_fraction": 1.0, "exercised_fraction": 1.0, "trigger_fire_rate": 1.0, "complexity_score": 2},
+                "mechanic_events": {"promotion": 0.0, "goal": 0.0},
+            },
+            "search_verification": {
+                "skill": {"band_score": 0.5},
+                "lift": {"search_win_rate": 0.55},
+                "decision_change_rate": 0.2,
+                "opening": {"mcts_entropy": 0.7},
+            },
+        },
+    }
+    r2 = {
+        "program": p2,
+        "program_hash": "n2",
+        "valid": True,
+        "score": 0.5,
+        "criteria": {},
+        "descriptors": {
+            **base_desc,
+            "behavior": {
+                "games": 4,
+                "length": {"mean": 25.0, "std": 5.0},
+                "outcomes": {"draw_rate": 0.5, "p0_win_rate": 0.25, "p1_win_rate": 0.25},
+                "branching": {"mean": 12.0},
+                "action_mix": {"place": 0.4, "move": 0.6, "swap": 0.0, "pass": 0.0},
+                "capture_rate": 0.8,
+                "state": {"unique_state_ratio": 0.7, "opening_diversity": 0.3},
+                "tension": {"lead_changes": 2.0, "comeback_rate": 0.3},
+                "rules": {"live_fraction": 0.7, "exercised_fraction": 0.8, "trigger_fire_rate": 0.5, "complexity_score": 6},
+                "mechanic_events": {"promotion": 0.5, "goal": 0.0},
+            },
+            "search_verification": {
+                "skill": {"band_score": 0.9},
+                "lift": {"search_win_rate": 0.8},
+                "decision_change_rate": 0.5,
+                "opening": {"mcts_entropy": 0.9},
+            },
+        },
+    }
+    v1, v2 = behavior_vector(r1), behavior_vector(r2)
+    assert len(v1) == len(v2)
+    assert novelty_distance(v1, v1) == 0.0
+    assert novelty_distance(v1, v2) > 0.05
+    assert archive_key(r1) != archive_key(r2)
+    arch = Archive(history=[r1])
+    assert arch.novelty(r1) == 1.0
+    assert 0.0 < arch.novelty(r2) <= 1.0
+    before = arch.novelty(r2)
+    arch.observe(r2)
+    assert abs(arch.novelty(r2) - before) < 1e-9
+    assert len(arch._vectors) == 2
+
+
+def test_program_recombination_same_and_cross_family():
+    import numpy as np
+
+    from autogamer.rules.search_mutate import propose_program_recombination
+    from autogamer.rules.program_validate import structural_program_errors
+    from autogamer.rules import BUILTINS
+
+    a = build_program(width=3, height=3, win_type="line", k=3, mode="place", max_turns=18)
+    b = build_program(width=3, height=3, win_type="group", k=3, mode="place", max_turns=27)
+    cand = None
+    for seed in range(8):
+        cand = propose_program_recombination(a, b, np.random.default_rng(seed))
+        if cand is not None:
+            break
+    assert cand is not None
+    assert structural_program_errors(cand) == []
+    assert cand["schema"] == "autogamer.rule-ir"
+    assert propose_program_recombination(
+        a, BUILTINS["simple_chess"], np.random.default_rng(0)
+    ) is None

@@ -25,6 +25,8 @@ class ProgramPlayer:
     movement: str | None = None
     capture: str | None = None
     expr: dict[str, Any] | None = None
+    goal_cells: tuple[int, ...] = ()
+    goal_mode: str = "all"
 
 
 def program_players(program: dict[str, Any]) -> tuple[ProgramPlayer, ProgramPlayer]:
@@ -42,6 +44,8 @@ def program_players(program: dict[str, Any]) -> tuple[ProgramPlayer, ProgramPlay
                 movement=spec.get("movement"),
                 capture=spec.get("capture"),
                 expr=spec.get("expr"),
+                goal_cells=tuple(int(c) for c in (spec.get("goal_cells") or ())),
+                goal_mode=str(spec.get("goal_mode", "all")),
             )
         )
     while len(out) < 2:
@@ -66,6 +70,11 @@ def _objective_expr_for(player: int, spec: dict[str, Any]) -> dict[str, Any] | N
     if wt == "expr":
         expr = spec.get("expr")
         return expr
+    if wt == "goal":
+        cells = sorted(int(c) for c in (spec.get("goal_cells") or []))
+        mode = str(spec.get("goal_mode", "all"))
+        k = int(spec.get("k", 0)) if mode == "at_least" else 0
+        return call("goal_cells", const(player), const(cells), const(mode), const(k))
     if wt == "royal":
         return call("eq", call("royal_count", const(player)), const(1))
     return None
@@ -138,6 +147,11 @@ def program_summary(program: dict[str, Any]) -> str:
             text = "connect edges"
         elif wt == "expr":
             text = f"expr[{describe_expr(spec.get('expr')) if spec.get('expr') else 'missing'}]"
+        elif wt == "goal":
+            cells = spec.get("goal_cells") or []
+            mode = spec.get("goal_mode", "all")
+            detail = mode if mode != "at_least" else f"at_least>{spec.get('k', 1)}"
+            text = f"goal[{detail}:{cells}]"
         else:
             text = "majority"
         if spec.get("misere"):
@@ -156,9 +170,15 @@ def program_summary(program: dict[str, Any]) -> str:
         royals = sum(1 for piece in pieces if piece.get("royal"))
         obj = "royal-capture" if win_type == "royal" else f"{win_type}-goal"
         check = " check" if setup.get("royal_check") else ""
+        promos = [
+            f"{piece.get('id')}->{piece.get('promotes_to')}"
+            for piece in pieces
+            if piece.get("promotes_to")
+        ]
+        promo_text = f" promotions={'/'.join(promos)}" if promos else ""
         return (
             f"{w}x{h} {obj} pieces=[{ids}] royals={royals} "
-            f"start={len(setup.get('initial_pieces') or [])} mode=pieces{check} max_turns={setup.get('max_turns', 2 * w * h)}"
+            f"start={len(setup.get('initial_pieces') or [])} mode=pieces{check}{promo_text} max_turns={setup.get('max_turns', 2 * w * h)}"
         )
     bits = [f"{w}x{h}"]
     if blocked:
@@ -171,6 +191,11 @@ def program_summary(program: dict[str, Any]) -> str:
         bits.append("connect(X top-bottom, O left-right)")
     elif win_type == "expr":
         bits.append(f"expr-goal[{describe_expr(s0.get('expr')) if s0.get('expr') else 'missing'}]")
+    elif win_type == "goal":
+        cells = s0.get("goal_cells") or []
+        gmode = s0.get("goal_mode", "all")
+        detail = gmode if gmode != "at_least" else f"at_least>{s0.get('k', 1)}"
+        bits.append(f"goal[{detail}:{cells}]")
     else:
         bits.append("majority")
     if misere:
@@ -270,6 +295,15 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
                 "effects": [{"effect": "remove_destination_opponent_piece"}],
             }
         )
+        if any(piece.get("promotes_to") for piece in pieces):
+            triggers.append(
+                {
+                    "id": "piece_promotion",
+                    "event": "after_move",
+                    "when": const(True),
+                    "effects": [{"effect": "promote_moved_piece"}],
+                }
+            )
         if any(bool(piece.get("royal")) for piece in pieces):
             triggers.append(
                 {
@@ -380,6 +414,11 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
             if expr is not None:
                 objectives.append(
                     {"id": f"pattern_{pl}", "player": pl, "when": expr, "outcome": "win"}
+                )
+        elif wt == "goal":
+            if expr is not None:
+                objectives.append(
+                    {"id": f"goal_{pl}", "player": pl, "when": expr, "outcome": "win"}
                 )
         elif wt == "royal":
             objectives.append(

@@ -3,6 +3,7 @@ import pytest
 import torch
 
 from autogamer.engine import compile_rules, initial_state, legal_actions, step
+from autogamer.eval.arena import MCTSAgent
 from autogamer.eval.evaluate import EvalConfig, evaluate_program
 from autogamer.learn import PolicyValueNet, TrainingConfig, feature_shapes, train
 from autogamer.learn.mcts import root_policy, run_mcts, search, select_root_action
@@ -164,6 +165,55 @@ def test_evaluate_program_with_alphazero_overrides():
     assert 0.0 <= rec["score"] <= 1.0
 
 
+def test_mcts_agent_tactical_move_and_policy_diff():
+    c = compile_rules(BUILTINS["tic_tac_toe"])
+    model = _uniform_model(c)
+    st = initial_state(c)
+    for a in (6, 0, 7, 3):
+        st = step(c, st, a)
+    agent = MCTSAgent(model, sims=24, track_policy_diff=True)
+    acts, vals, pol = agent.choose(
+        c, [st, initial_state(c)], np.random.default_rng(0), greedy=True, return_logits=True
+    )
+    assert int(acts[0]) == 8
+    assert len(vals) == 2
+    assert pol.shape == (2, c.action_space)
+    assert pol[0, 8] > 0.0
+    assert pol.sum(axis=1).max() <= 1.0 + 1e-5
+    assert agent.decisions == 2
+    assert 0 <= agent.decision_changes <= 2
+
+
+def test_search_eval_planning_criterion_present():
+    cfg = EvalConfig(
+        fidelity="test",
+        rounds=3,
+        seeds=1,
+        games_anchor=2,
+        games_ladder=2,
+        games_gap=2,
+        games_strong=2,
+        use_solver=False,
+        playouts=4,
+        search_eval_sims=2,
+        search_eval_games=2,
+        train_overrides={
+            "games_per_round": 4,
+            "updates_per_round": 2,
+            "channels": 8,
+            "emb": 8,
+            "hidden": 16,
+            "qk_dim": 4,
+        },
+    )
+    rec = evaluate_program(BUILTINS["tic_tac_toe"], cfg)
+    assert "planning" in rec["criteria"]
+    sv = rec["descriptors"]["search_verification"]
+    assert sv["sims"] == 2
+    assert "opening" in sv and "tension" in sv and "lift" in sv
+    assert rec["descriptors"]["behavior"]["search"]
+
+
 def test_cli_eval_accepts_trainer_flags(tmp_path, capsys):
     from autogamer.cli import main
 
@@ -184,6 +234,10 @@ def test_cli_eval_accepts_trainer_flags(tmp_path, capsys):
             "alphazero",
             "--search-sims",
             "2",
+            "--eval-search-sims",
+            "2",
+            "--search-eval-games",
+            "1",
             "--out",
             out,
             "--json",
@@ -195,3 +249,5 @@ def test_cli_eval_accepts_trainer_flags(tmp_path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["training"]["train_overrides"]["algorithm"] == "alphazero"
     assert data["training"]["train_overrides"]["search_sims"] == 2
+    assert data["config"]["search_eval_sims"] == 2
+    assert data["config"]["search_eval_games"] == 1

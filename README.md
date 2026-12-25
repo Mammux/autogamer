@@ -93,8 +93,8 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 |---|---|---|
 | `width`, `height` | 3..8, at most 64 cells | rectangular board; cells indexed row-major |
 | `blocked` | tuple of cell indices | permanently blocked cells |
-| `win_type` | `line`, `group`, `majority`, `connect`, `expr` | k-in-a-row, connected component of size k, most stones, (Hex/Y-style) connect X top-bottom / O left-right orthogonally, or a bounded objective expression in `expr` |
-| `k` | >= 3 | line/group size (0 for majority/connect/expr) |
+| `win_type` | `line`, `group`, `majority`, `connect`, `expr`, `goal` | k-in-a-row, connected component of size k, most stones, (Hex/Y-style) connect X top-bottom / O left-right orthogonally, bounded objective expression, or control of designated goal cells (`goal_cells`, `goal_mode=all|any|at_least`, `k`) |
+| `k` | >= 3 for line/group; goal threshold for `goal_mode=at_least` | line/group size (0 for majority/connect/expr, or when goal mode is all/any) |
 | `directions` | `h`, `v`, `d1`, `d2` | line directions |
 | `group_diagonal` | bool | 8-connected groups instead of 4-connected |
 | `misere` | bool | completing the objective loses; for majority, fewer stones wins |
@@ -106,7 +106,7 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 | `pie_rule` | bool | second player may swap sides after the first placement |
 | `max_turns` | between N and 4N plies | hard ply bound (and the only draw for piece rulesets) |
 | `p0_rules`, `p1_rules` | optional per-player `PlayerRules` | asymmetric objective/capabilities (stored when the two players differ) |
-| `pieces` | optional tuple of `PieceDef` | piece definitions for `mode=pieces` (movement patterns + `royal` flag) |
+| `pieces` | optional tuple of `PieceDef` | piece definitions for `mode=pieces` (movement patterns, `royal` flag, optional `promotes_to` and `promotion_cells`) |
 | `initial_pieces` | optional `(player, cell, piece_id)` tuples | explicit starting layout in piece mode |
 | `repetition_limit` | int or `None` (default 3) | threefold-style repetition draw limit; piece and Go rulesets require `None` |
 | `komi`, `ko_rule`, `allow_suicide`, `passes_to_end` | Go-mode options | area-scoring komi (added to O), `simple`/`superko`/`none` ko, suicide policy, consecutive passes that end the game |
@@ -115,8 +115,9 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 
 By default both players share the same player spec. A program can give X and O separate specs
 (`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`,
-`expr`); both players must share the objective family (`win_type`), while line length, directions,
-misère, capture, expression and placement/movement abilities may differ.
+`expr`, `goal_cells`, `goal_mode`); both players must share the objective family (`win_type`), while
+line length, directions, misère, capture, expression, goal cells and placement/movement abilities
+may differ.
 
 Termination is explicit in the program's `termination` module: immediate objectives, full-board
 resolution, repetition/max-turn resolution and no-legal-move outcomes all come from program data.
@@ -130,9 +131,12 @@ the labelled starting setup and the gravity direction, so equivalent description
 Boards can be up to 8×8 (64 cells). A ruleset with `mode="pieces"` uses per-piece movement
 patterns instead of the single-stone movement module:
 
-- `PieceDef(id, moves, royal)`: each `MovePattern` is either leaper `steps` or sliding `rays`
-  (optional `max_range`), with `capture` in `any` / `empty` / `capture`, and `relative=True` to
-  orient offsets from player 0's forward direction (rotated 180° for player 1, e.g. pawns).
+- `PieceDef(id, moves, royal, promotes_to=None, promotion_cells=None)`: each `MovePattern` is
+  either leaper `steps` or sliding `rays` (optional `max_range`), with `capture` in `any` /
+  `empty` / `capture`, and `relative=True` to orient offsets from player 0's forward direction
+  (rotated 180° for player 1, e.g. pawns). A piece with `promotes_to` upgrades when it lands on
+  the player's far rank (top row for X, bottom row for O), or on explicit per-player
+  `promotion_cells`.
 - `initial_pieces` places stone types explicitly for each player; the board keeps per-player,
   per-piece-type bitboards.
 - Captures are by landing on an opponent piece. By default capturing a `royal` piece wins
@@ -290,7 +294,7 @@ AlphaZero-style PUCT MCTS trainer is selectable.
   plane (whether the player to move is X or O), so asymmetric rulesets are learnable by the same
   network architecture. Piece rulesets use `2P + 3` channels (one own/opponent plane per piece
   type, then blocked, empty and seat); the CNN input channel count is stored in the model config.
-- The scalar input is extended with a 16-dimensional **rule-context vector** (mode, objective
+- The scalar input is extended with a 17-dimensional **rule-context vector** (mode, objective
   family one-hot, movement/capture/pie/check/asymmetry flags, complexity, blocked fraction). It is
   projected into the per-cell embedding and concatenated into the value head, so the same network
   can condition its policy/value on the game's rule structure (e.g. line vs royal vs Go vs
@@ -321,9 +325,16 @@ and training-gap matches; the random anchor sits at Elo 0.
    mid-game and value lead changes) with observed lead-change frequency, comeback rate and
    late-swing/early-decision rates from strong games.
 6. **Diversity** (`0.05`) — fraction of legal first moves that are optimal according to the solver
-   when solved, otherwise the fraction of first moves whose Q-value is within 0.1 of the best,
-   blended with observed state-repetition diversity, opening diversity and initial Q-decision
+   when solved, otherwise the fraction of first moves whose action score is within 0.1 of the best,
+   blended with observed state-repetition diversity, opening diversity and initial decision
    margin.
+
+When search-assisted evaluation is enabled (`search_eval_sims > 0`, or `verify --eval-search-sims N`),
+evaluation also runs a small MCTS finalist pass and records
+`descriptors.search_verification` (search skill, search-vs-raw lift, decision-change rate, opening
+entropy and search value tension). A seventh optional **planning** criterion blends search skill
+with search-vs-raw lift and contributes with `search_eval_weight` (default `0.10`) when enabled;
+default proxy/full evaluation remains the fast six-criterion raw-policy pass.
 
 The ruleset score is the weighted sum, multiplied by the rule-utilization penalty described above;
 `interesting` is `score >= 0.58` (the unpenalized weighted sum is stored as
@@ -386,15 +397,25 @@ recalibrated if the learner changes.
 - **Diverse archive**: one incumbent per descriptor bin combining structural family (board-size
   bucket, objective, mode, capture, initial, misère, pie, symmetric/asymmetric) with behavioural
   buckets (strong-play length short/medium/long, draw rate low/mid/high) plus finer observed-play
-  buckets: live/dead rule modules, tension low/mid/high, state-repetition richness and rule
-  complexity. All bin incumbents are eligible as parents, not only the global top list.
+  buckets: live/dead rule modules, tension, state-repetition richness, rule complexity, branching,
+  action mix, capture intensity, comeback swing, search-verification bucket and mechanic events.
+  Evaluation records also carry a compact `descriptors.behavior` profile (length quantiles,
+  branching, action mix, outcome rates, tension, liveness, mechanics and search metrics) used to
+  build continuous behavior vectors for novelty distance. All bin incumbents are eligible as
+  parents, not only the global top list.
 - **Pareto front**: the archive also tracks the non-dominated set over all six criteria so
   different trade-offs (e.g. deep-but-drawn vs shallow-but-tense) remain parent candidates.
+- **Novelty and recombination**: `--novelty-prob` (default 0.10) selects a parent with probability
+  proportional to its mean distance to the k nearest previously observed behavior vectors;
+  `--novelty-weight` adds a novelty bonus to exploit scores; `--crossover-prob` (default 0.05)
+  attempts same-family base-field recombination (`propose_program_recombination`) before falling
+  back to mutation.
 - **Parent selection**: with probability `exploration_prob` (0.3) pick a bin incumbent weighted by
-  novelty (`1/sqrt(1 + existing evaluations in that bin)`); with probability `refine_prob` (0.15)
-  pick from the Pareto front / archive top and apply a **single-operator local refinement**; with
-  probability `pareto_fraction` (0.2) sample uniformly from the Pareto front; otherwise softmax
-  over score with temperature 0.12. Random restarts remain possible (`restart_prob` 0.12).
+  bin novelty (`1/sqrt(1 + existing evaluations in that bin)`); with probability `refine_prob`
+  (0.15) pick from the Pareto front / archive top and apply a **single-operator local refinement**;
+  with probability `pareto_fraction` (0.2) sample uniformly from the Pareto front; otherwise
+  softmax over score (plus optional novelty bonus) with temperature 0.12. Random restarts remain
+  possible (`restart_prob` 0.12).
 - **Adaptive operator weights**: operators behind promoted/full evaluations that reach
   `promote_threshold` get a weight boost (×1.25), operators behind invalid/weak full results decay;
   weights are persisted in run metadata and reused on resume (disable with `adapt_operators=False`).
@@ -411,7 +432,8 @@ recalibrated if the learner changes.
   piece layouts are checked to avoid immediate first-move wins before being proposed. Classic
   (and piece) operators also add/convert `win_type=expr` objective expressions and mutate their
   AST subtrees (primitive swaps, `k`/direction changes, and/or composition, threshold tweaks);
-  a program-level mutator can mutate modules/expressions directly over canonical IR.
+  goal-zone and piece-promotion operators add/change goal cells/modes and promotion links; a
+  program-level mutator can mutate modules/expressions directly over canonical IR.
 - Candidates are canonicalized and deduplicated. Search selects calibrated `piece_config`/
   `go_config` profiles for converted candidates (configurable via `piece_proxy_config`,
   `piece_full_config`, `go_proxy_config`, `go_full_config`; CLI sets calibrated defaults,
@@ -469,16 +491,21 @@ autogamer list-builtins
 autogamer validate <program-or-builtin> [--playouts 16] [--program]
 autogamer eval <program-or-builtin> [--fidelity full|proxy] [--rounds R] [--seeds S] [--games G]
                        [--trainer q|alphazero] [--search-sims N]
+                       [--eval-search-sims N] [--search-eval-games G]
                        [--out DIR] [--json] [--verbose]
 autogamer benchmark [--fidelity full|proxy] [--out DIR] [--include-pieces]
                     [--trainer q|alphazero] [--search-sims N]
+                    [--eval-search-sims N] [--search-eval-games G]
 autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--promote-threshold X] [--max-candidates N] [--builtins a,b]
                 [--workers N] [--cache PATH] [--no-cache]
                 [--trainer q|alphazero] [--search-sims N]
+                [--eval-search-sims N] [--search-eval-games G]
+                [--novelty-prob P] [--novelty-weight W] [--crossover-prob P]
 autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH] [--no-cache]
                 [--rounds R] [--seeds S] [--games G] [--seed 0]
                 [--trainer q|alphazero] [--search-sims N]
+                [--eval-search-sims N] [--search-eval-games G]
 autogamer show <run_dir> [--top 20] [--fidelity full|proxy|verified|any] [--hash HASH] [--all]
 autogamer report <run_dir> [--out FILE] [--top 10] [--open]
 autogamer play <run_dir> <hash> [--out FILE] [--open]
@@ -532,9 +559,13 @@ transitions) and the page UI was exercised with a DOM stub.
   from the program.
 - Human ratings are pooled by ruleset hash with a simple per-browser panel; criterion calibration
   is a linear ridge fit and has no active-learning loop for choosing which rulesets to play next.
-- Piece rulesets use capturable royals only (no check/checkmate legality, no castling, en passant,
-  promotion or move-count draw rules beyond `max_turns`); piece definitions/layouts are now mutated
-  by search, but there is no dedicated search profile tuning beyond the reduced `piece_config`.
+- Piece rulesets support capturable royals, optional check/royal-safety legality, promotion to
+  another piece type and goal-zone objectives; they do not model castling or en passant. Piece
+  definitions, promotion links and layouts are mutated by search, but there is no dedicated
+  search profile tuning beyond the reduced `piece_config`.
+- Goal-zone objectives (`win_type="goal"`) support `all` / `any` / `at_least` control of explicit
+  goal cells for classic and piece programs; they are not currently allowed in Go mode, and
+  promotion does not support mid-move branching or player-specific promotion targets.
 - Go mode supports area/line/group/majority objectives with simple/superko/no ko, optional suicide,
   pass + consecutive pass ending and a move-limit score fallback; it does not model dead-stone
   removal, Japanese territory scoring/seki, handicap placement, or 9×9/19×19 search, and Go pass

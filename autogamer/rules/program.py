@@ -363,6 +363,20 @@ class ProgramRuntime:
             if self.p1 & bit:
                 return 1
             return -1
+        if name == "goal_cells":
+            player = int(args[0])
+            cells = [int(x) for x in (args[1] or [])]
+            mode = str(args[2])
+            k = int(args[3])
+            board = self._board(player)
+            owned = sum(1 for cell in cells if board & (1 << cell))
+            if mode == "all":
+                return bool(cells) and owned == len(cells)
+            if mode == "any":
+                return owned > 0
+            if mode == "at_least":
+                return owned >= max(1, k)
+            return False
         if name == "cell_is_edge":
             return _cell_on_edge(int(args[0]), c.w, c.h, str(args[1]))
         if name == "opponent":
@@ -393,8 +407,19 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
     setup["initial_pieces"] = sorted(
         [[int(i[0]), int(i[1]), str(i[2])] for i in setup.get("initial_pieces", [])]
     )
+    pieces_canon = []
+    for piece in setup.get("pieces", []):
+        pc = dict(piece)
+        if pc.get("promotes_to") is not None:
+            pc["promotes_to"] = str(pc["promotes_to"])
+        if isinstance(pc.get("promotion_cells"), list):
+            pc["promotion_cells"] = [
+                sorted({int(c) for c in (part or [])})
+                for part in pc["promotion_cells"][:2]
+            ]
+        pieces_canon.append(pc)
     setup["pieces"] = sorted(
-        setup.get("pieces", []), key=lambda x: str(x.get("id", ""))
+        pieces_canon, key=lambda x: str(x.get("id", ""))
     )
     p["setup"] = setup
     players = p.get("players") or []
@@ -403,6 +428,9 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
             spec["expr"] = canonical_expr(spec["expr"])
         if isinstance(spec.get("directions"), list):
             spec["directions"] = sorted(set(spec["directions"]))
+        if spec.get("win_type") == "goal" or spec.get("goal_cells") is not None:
+            spec["goal_cells"] = sorted({int(c) for c in (spec.get("goal_cells") or [])})
+            spec["goal_mode"] = str(spec.get("goal_mode", "all"))
     p["players"] = players
     actions = p.get("actions") or []
     for a in actions:
@@ -643,6 +671,16 @@ def _fast_from_expr(expr: dict[str, Any]) -> dict[str, Any] | None:
                 "player": int(pl["value"]),
                 "source": str(src["value"]),
                 "target": str(tgt["value"]),
+            }
+    if op == "goal_cells" and len(args) == 4:
+        pl, cells, mode, k = args
+        if all(a.get("op") == "const" for a in (pl, cells, mode, k)):
+            return {
+                "kind": "goal",
+                "player": int(pl["value"]),
+                "cells": tuple(int(c) for c in (cells.get("value") or [])),
+                "mode": str(mode.get("value", "all")),
+                "k": int(k.get("value", 0)),
             }
     return None
 

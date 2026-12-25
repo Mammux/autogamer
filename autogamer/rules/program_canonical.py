@@ -158,6 +158,10 @@ def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
                     ndx, ndy = vec_fn(dx, dy)
                     dirs.append(_name_vector(ndx, ndy))
                 ns["directions"] = sorted(set(dirs))
+            if ns.get("win_type") == "goal":
+                ns["goal_cells"] = sorted(
+                    map_cell(int(c)) for c in (ns.get("goal_cells") or [])
+                )
             new_players.append(ns)
         cand = {
             "schema": p.get("schema", "autogamer.rule-ir"),

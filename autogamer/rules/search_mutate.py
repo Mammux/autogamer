@@ -9,7 +9,7 @@ import numpy as np
 from .program import canonical_program, program_hash
 from .program_canonical import canonicalize_program as canonicalize_program_for_search
 from .program_modules import program_summary
-from .program_ops import propose_program_base_mutation
+from .program_ops import propose_program_base_mutation, propose_program_crossover
 from .program_validate import structural_program_errors
 
 
@@ -75,6 +75,27 @@ def propose_program_mutation(
     return None
 
 
+def propose_program_recombination(
+    parent_a: dict[str, Any],
+    parent_b: dict[str, Any],
+    rng: np.random.Generator,
+    max_complexity_score: int | None = 12,
+) -> dict[str, Any] | None:
+    a = canonicalize_program_for_search(parent_a)
+    b = canonicalize_program_for_search(parent_b)
+    cand = propose_program_crossover(
+        a, b, rng, max_complexity_score=max_complexity_score
+    )
+    if cand is None:
+        return None
+    cand = canonicalize_program_for_search(cand)
+    if program_hash(cand) in (program_hash(a), program_hash(b)):
+        return None
+    if structural_program_errors(cand):
+        return None
+    return cand
+
+
 __all__ = [
     "canonicalize_program_for_search",
     "program_family",
@@ -82,5 +103,6 @@ __all__ = [
     "program_is_valid",
     "program_summary",
     "propose_program_mutation",
+    "propose_program_recombination",
     "record_program_hash",
 ]

@@ -46,6 +46,7 @@ SUPPORTED_EFFECTS = {
     "royal_capture_wins",
     "forbid_action",
     "declare_mover_win",
+    "promote_moved_piece",
 }
 
 
@@ -68,6 +69,21 @@ def _initial_bits(w: int, h: int, blocked: set[int], initial: str) -> tuple[int,
 
 def _player_values(players: list[dict[str, Any]], i: int) -> dict[str, Any]:
     return players[i] if i < len(players) else {}
+
+
+def _goal_met(spec: dict[str, Any], board: int) -> bool:
+    cells = [int(c) for c in (spec.get("goal_cells") or [])]
+    if not cells:
+        return False
+    owned = sum(1 for c in cells if int(board) & (1 << c))
+    mode = str(spec.get("goal_mode", "all"))
+    if mode == "all":
+        return owned == len(cells)
+    if mode == "any":
+        return owned > 0
+    if mode == "at_least":
+        return owned >= int(spec.get("k", 1))
+    return False
 
 
 def _objective_errors(
@@ -109,6 +125,34 @@ def _objective_errors(
         right = any(y * w + (w - 1) not in blocked for y in range(h))
         if not (top and bottom and left and right):
             errs.append(f"{label}: connect objective needs open cells on all four edges")
+    elif wt == "goal":
+        cells = spec.get("goal_cells")
+        mode = str(spec.get("goal_mode", "all"))
+        if not isinstance(cells, list) or not cells:
+            errs.append(f"{label}: goal objective needs non-empty goal_cells")
+        else:
+            seen_cells: set[int] = set()
+            for c in cells:
+                try:
+                    ci = int(c)
+                except (TypeError, ValueError):
+                    errs.append(f"{label}: goal cell must be an integer")
+                    continue
+                if not (0 <= ci < n):
+                    errs.append(f"{label}: goal cell {ci} out of range")
+                if ci in blocked:
+                    errs.append(f"{label}: goal cell {ci} is blocked")
+                if ci in seen_cells:
+                    errs.append(f"{label}: duplicate goal cell {ci}")
+                seen_cells.add(ci)
+        if mode not in ("all", "any", "at_least"):
+            errs.append(f"{label}: unknown goal_mode {mode!r}")
+        k = int(spec.get("k", 0))
+        if mode == "at_least":
+            if not (1 <= k <= len(cells or [])):
+                errs.append(f"{label}: goal at_least k must be between 1 and len(goal_cells)")
+        elif k != 0:
+            errs.append(f"{label}: goal k is only valid with goal_mode=at_least")
     elif wt == "expr":
         expr = spec.get("expr")
         if expr is None:
@@ -264,7 +308,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append("mode=pieces needs at least one piece definition")
         if mode != "pieces":
             errs.append("piece rulesets require mode=pieces")
-        allowed_piece_wins = ("royal", "line", "group", "majority", "connect", "expr")
+        allowed_piece_wins = ("royal", "line", "group", "majority", "connect", "expr", "goal")
         if s0.get("win_type") not in allowed_piece_wins:
             errs.append(f"unknown piece objective {s0.get('win_type')!r}")
         if setup.get("pie_rule"):
@@ -273,7 +317,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append("piece rulesets only draw by max_turns; repetition_limit must be None")
         if s0.get("expr") is not None and s0.get("win_type") != "expr":
             errs.append("expr field is only valid with win_type=expr")
-        if s0.get("win_type") in ("line", "group", "connect", "expr"):
+        if s0.get("win_type") in ("line", "group", "connect", "expr", "goal"):
             _objective_errors("piece", s0, w, h, blocked, errs)
         ids: list[str] = []
         royal_ids: set[str] = set()
@@ -318,6 +362,34 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         royal_counts = [0, 0]
         init_masks = [0, 0]
         id_to_piece = {str(piece.get("id")): piece for piece in pieces}
+        for piece in pieces:
+            pid = str(piece.get("id", ""))
+            target = piece.get("promotes_to")
+            if target is not None:
+                target_id = str(target)
+                if target_id not in id_to_piece:
+                    errs.append(f"piece {pid!r}: promotes_to unknown piece {target_id!r}")
+                elif target_id == pid:
+                    errs.append(f"piece {pid!r}: cannot promote to itself")
+                elif bool(id_to_piece[target_id].get("royal")):
+                    errs.append(f"piece {pid!r}: cannot promote to royal piece {target_id!r}")
+            if piece.get("promotion_cells") is not None:
+                if target is None:
+                    errs.append(f"piece {pid!r}: promotion_cells requires promotes_to")
+                pc = piece.get("promotion_cells")
+                if not isinstance(pc, list) or len(pc) != 2:
+                    errs.append(f"piece {pid!r}: promotion_cells must have two player lists")
+                else:
+                    for pl in (0, 1):
+                        cells_p = pc[pl] or []
+                        if not cells_p:
+                            errs.append(f"piece {pid!r}: empty promotion_cells for player {pl}")
+                        for c in cells_p:
+                            ci = int(c)
+                            if not (0 <= ci < n):
+                                errs.append(f"piece {pid!r}: promotion cell {ci} out of range")
+                            if ci in blocked:
+                                errs.append(f"piece {pid!r}: promotion cell {ci} is blocked")
         for item in setup.get("initial_pieces") or []:
             pl, cell, pid = int(item[0]), int(item[1]), str(item[2])
             if pl not in (0, 1):
@@ -358,6 +430,9 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             elif s0.get("win_type") == "connect":
                 if has_connection(init_masks[0], w, h, 0) or has_connection(init_masks[1], w, h, 1):
                     errs.append("initial piece layout already connects the edges")
+            elif s0.get("win_type") == "goal":
+                if _goal_met(s0, init_masks[0]) or _goal_met(s1, init_masks[1]):
+                    errs.append("initial piece layout already satisfies the goal objective")
         if not (n <= max_turns <= 4 * n):
             errs.append(f"max_turns {max_turns} should be between {n} and {4 * n}")
         return errs
@@ -370,6 +445,8 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append(f"{label}: unknown win_type {spec.get('win_type')!r}")
         if spec.get("expr") is not None and spec.get("win_type") != "expr":
             errs.append(f"{label}: expr is only valid with win_type=expr")
+        if spec.get("goal_cells") is not None and spec.get("win_type") != "goal":
+            errs.append(f"{label}: goal_cells is only valid with win_type=goal")
         if spec.get("placement") is not None and spec.get("placement") not in PLACEMENTS:
             errs.append(f"{label}: unknown placement {spec.get('placement')!r}")
         if spec.get("movement") is not None and spec.get("movement") not in MOVEMENTS:
@@ -443,6 +520,9 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             elif wt == "connect":
                 if has_connection(board, w, h, idx):
                     errs.append(f"{label}: initial setup already connects the edges")
+            elif wt == "goal":
+                if _goal_met(spec, board):
+                    errs.append(f"{label}: initial setup already satisfies the goal objective")
     if setup.get("pie_rule"):
         if initial != "none":
             errs.append("pie rule requires initial=none")

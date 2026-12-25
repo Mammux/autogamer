@@ -158,6 +158,16 @@ def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
             lines.append(
                 f"program triggers: fired {', '.join(fired) or 'none'} of {', '.join(triggers)}"
             )
+        sv = d.get("search_verification")
+        if isinstance(sv, dict):
+            skill = sv.get("skill") or {}
+            lift = sv.get("lift") or {}
+            lines.append(
+                f"search verification ({sv.get('sims', 0)} sims): "
+                f"skill win={float(skill.get('win_rate', 0.0)):.2f} "
+                f"search-vs-raw={float(lift.get('search_win_rate', 0.0)):.2f} "
+                f"decision_change={float(sv.get('decision_change_rate', 0.0)):.2f}"
+            )
     return "\n".join(lines)
 
 

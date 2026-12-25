@@ -84,6 +84,15 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _apply_search_eval_options(cfg: EvalConfig, args: argparse.Namespace) -> None:
+    sims = getattr(args, "eval_search_sims", None)
+    if sims is not None:
+        cfg.search_eval_sims = int(sims)
+    games = getattr(args, "search_eval_games", None)
+    if games is not None:
+        cfg.search_eval_games = int(games)
+
+
 def _apply_training_options(cfg: EvalConfig, args: argparse.Namespace) -> None:
     trainer = getattr(args, "trainer", None)
     if trainer:
@@ -105,6 +114,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     else:
         cfg = full_config()
     _apply_training_options(cfg, args)
+    _apply_search_eval_options(cfg, args)
     if args.rounds is not None:
         cfg.rounds = args.rounds
     if args.seeds is not None:
@@ -141,6 +151,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 def _cmd_benchmark(args: argparse.Namespace) -> int:
     cfg = proxy_config() if args.fidelity == "proxy" else full_config()
     _apply_training_options(cfg, args)
+    _apply_search_eval_options(cfg, args)
     cfg.seed_base = args.seed
     records: list[dict[str, Any]] = []
     for name, program in BUILTINS.items():
@@ -153,10 +164,12 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         if is_go:
             pcfg = go_config(fidelity=cfg.fidelity, seed_base=args.seed)
             _apply_training_options(pcfg, args)
+            _apply_search_eval_options(pcfg, args)
             rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
         elif is_piece:
             pcfg = piece_config(fidelity=cfg.fidelity, seed_base=args.seed)
             _apply_training_options(pcfg, args)
+            _apply_search_eval_options(pcfg, args)
             rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
         else:
             rec = evaluate_program(program, cfg, save_games=args.fidelity == "full")
@@ -209,6 +222,13 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.piece_full_config,
     ):
         _apply_training_options(profile, args)
+        _apply_search_eval_options(profile, args)
+    if getattr(args, "novelty_prob", None) is not None:
+        cfg.novelty_prob = float(args.novelty_prob)
+    if getattr(args, "novelty_weight", None) is not None:
+        cfg.novelty_weight = float(args.novelty_weight)
+    if getattr(args, "crossover_prob", None) is not None:
+        cfg.crossover_prob = float(args.crossover_prob)
     cfg.workers = max(1, int(args.workers))
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path
@@ -242,6 +262,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 1
     cfg = verify_config()
     _apply_training_options(cfg, args)
+    _apply_search_eval_options(cfg, args)
     if args.rounds is not None:
         cfg.rounds = args.rounds
     if args.seeds is not None:
@@ -528,6 +549,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="self-play trainer (default: profile default; alphazero enables PUCT search)")
     sp.add_argument("--search-sims", type=int, default=None,
                     help="MCTS simulations per move for alphazero training")
+    sp.add_argument("--eval-search-sims", type=int, default=None,
+                    help="MCTS simulations per move for search-assisted evaluation (0 disables)")
+    sp.add_argument("--search-eval-games", type=int, default=None,
+                    help="games per match for search-assisted evaluation")
     sp.add_argument("--out", default=None, help="directory for report JSON and saved final models")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--verbose", action="store_true")
@@ -542,6 +567,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="self-play trainer (default: profile default; alphazero enables PUCT search)")
     sp.add_argument("--search-sims", type=int, default=None,
                     help="MCTS simulations per move for alphazero training")
+    sp.add_argument("--eval-search-sims", type=int, default=None,
+                    help="MCTS simulations per move for search-assisted evaluation (0 disables)")
+    sp.add_argument("--search-eval-games", type=int, default=None,
+                    help="games per match for search-assisted evaluation")
     sp.set_defaults(func=_cmd_benchmark)
 
     sp = sub.add_parser("search", help="run a time-budgeted rule-program evolution search")
@@ -559,6 +588,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="self-play trainer for all profiles (default: profile default)")
     sp.add_argument("--search-sims", type=int, default=None,
                     help="MCTS simulations per move for alphazero training")
+    sp.add_argument("--eval-search-sims", type=int, default=None,
+                    help="MCTS simulations per move for search-assisted evaluation (0 disables)")
+    sp.add_argument("--search-eval-games", type=int, default=None,
+                    help="games per match for search-assisted evaluation")
+    sp.add_argument("--novelty-prob", type=float, default=None,
+                    help="probability of novelty-based parent selection")
+    sp.add_argument("--novelty-weight", type=float, default=None,
+                    help="novelty bonus added to exploit parent scores")
+    sp.add_argument("--crossover-prob", type=float, default=None,
+                    help="probability of recombining two archive parents")
     sp.set_defaults(func=_cmd_search)
 
     sp = sub.add_parser("verify", help="re-evaluate top finalists with more seeds/rounds and a larger model")
@@ -575,6 +614,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="self-play trainer (default: profile default)")
     sp.add_argument("--search-sims", type=int, default=None,
                     help="MCTS simulations per move for alphazero training")
+    sp.add_argument("--eval-search-sims", type=int, default=None,
+                    help="MCTS simulations per move for search-assisted evaluation (0 disables)")
+    sp.add_argument("--search-eval-games", type=int, default=None,
+                    help="games per match for search-assisted evaluation")
     sp.set_defaults(func=_cmd_verify)
 
     sp = sub.add_parser("report", help="generate a standalone HTML leaderboard page for a run")

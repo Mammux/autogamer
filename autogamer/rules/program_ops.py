@@ -37,8 +37,8 @@ from .constants import (
 )
 
 CLASSIC_MODES = ("place", "move", "both", "place_then_move")
-CLASSIC_WINS = ("line", "group", "majority", "connect", "expr")
-PIECE_WINS = ("royal", "line", "group", "majority", "connect", "expr")
+CLASSIC_WINS = ("line", "group", "majority", "connect", "expr", "goal")
+PIECE_WINS = ("royal", "line", "group", "majority", "connect", "expr", "goal")
 GO_WINS = ("area", "line", "group", "majority")
 KOMI_CHOICES = (0.0, 0.5, 1.5, 2.5, 3.5, 5.5, 7.5, 9.5, 12.5)
 PATTERN_CAPTURES = ("any", "empty", "capture")
@@ -96,6 +96,8 @@ def _player_obj(spec: dict[str, Any]) -> ProgramPlayer:
         movement=spec.get("movement"),
         capture=spec.get("capture"),
         expr=spec.get("expr"),
+        goal_cells=tuple(int(c) for c in (spec.get("goal_cells") or ())),
+        goal_mode=str(spec.get("goal_mode", "all")),
     )
 
 
@@ -238,6 +240,54 @@ def _op_mode(base, rng):
     return _finish(base)
 
 
+def _goal_fields(ctx: BoardCtx, rng: np.random.Generator, occupied: set[int] | None = None) -> dict[str, Any] | None:
+    occupied = occupied or set()
+    free = [
+        c for c in range(ctx.n_cells)
+        if c not in occupied and c not in set(ctx.blocked)
+    ]
+    if not free:
+        return None
+    mode = _pick(rng, ("all", "any", "at_least"))
+    max_cells = min(4, len(free))
+    if mode == "at_least":
+        cnt = int(rng.integers(2, max_cells + 1)) if max_cells >= 2 else 1
+    else:
+        cnt = int(rng.integers(1, min(3, max_cells) + 1))
+    cells = sorted(int(c) for c in rng.choice(free, size=cnt, replace=False))
+    k = int(rng.integers(1, cnt + 1)) if mode == "at_least" else 0
+    return {
+        "win_type": "goal",
+        "k": k,
+        "directions": [],
+        "group_diagonal": False,
+        "expr": None,
+        "goal_cells": cells,
+        "goal_mode": mode,
+    }
+
+
+def _initial_occupied(base: dict[str, Any]) -> set[int]:
+    setup = base.get("setup") or {}
+    board = base.get("board") or {}
+    w, h = int(board.get("width", 3)), int(board.get("height", 3))
+    occupied = {int(i[1]) for i in (setup.get("initial_pieces") or [])}
+    initial = setup.get("initial", "none")
+    if initial == "corners":
+        occupied.update({0, w * h - 1})
+    elif initial == "checker":
+        for c in range(w * h):
+            x, y = c % w, c // w
+            if (x + y) % 2 == 0:
+                occupied.add(c)
+    return occupied
+
+
+def _clear_goal(spec: dict[str, Any]) -> None:
+    spec.pop("goal_cells", None)
+    spec.pop("goal_mode", None)
+
+
 def _op_win_type(base, rng):
     setup = base["setup"]
     mode = setup.get("mode", "place")
@@ -280,6 +330,14 @@ def _op_win_type(base, rng):
             spec.update(
                 win_type="expr", k=0, directions=[], group_diagonal=False, misere=False, expr=expr
             )
+            _clear_goal(spec)
+        elif wt == "goal":
+            gf = _goal_fields(ctx, rng, _initial_occupied(base))
+            if gf is None:
+                return None
+            spec.update(gf)
+        if wt != "goal":
+            _clear_goal(spec)
     if wt == "royal":
         _ensure_royals(base, rng)
     return _finish(base)
@@ -423,6 +481,8 @@ def _tweak_player_spec(spec: dict[str, Any], base: dict[str, Any], rng: np.rando
         options += ["k", "group_diagonal"]
     elif wt == "expr":
         options += ["expr", "expr"]
+    elif wt == "goal":
+        options += ["goal", "goal"]
     if wt not in ("majority", "connect", "expr", "royal", "area"):
         options.append("misere")
     options += ["capture", "placement", "movement"]
@@ -462,6 +522,10 @@ def _tweak_player_spec(spec: dict[str, Any], base: dict[str, Any], rng: np.rando
             out["movement"] = _pick(rng, MOVEMENTS)
         else:
             out["movement"] = _pick(rng, [m for m in (None,) + MOVEMENTS if m != spec.get("movement")])
+    elif field == "goal":
+        gf = _goal_fields(ctx, rng, _initial_occupied(base))
+        if gf is not None:
+            out.update(gf)
     elif field == "expr":
         if wt == "expr" and spec.get("expr") is not None:
             out["expr"] = mutate_objective_expr(spec["expr"], ctx, rng)
@@ -517,6 +581,7 @@ def _op_objective_expr(base, rng):
         out.update(
             win_type="expr", k=0, directions=[], group_diagonal=False, misere=False, expr=new_expr
         )
+        _clear_goal(out)
         return out
 
     if symmetric:
@@ -771,6 +836,8 @@ def _op_piece_objective(base, rng):
             )
         elif wt == "royal":
             spec.update(win_type="royal", k=0, directions=[], group_diagonal=False, misere=False, expr=None)
+        if wt != "goal":
+            _clear_goal(spec)
     if wt == "royal":
         _ensure_royals(base, rng)
     return _finish(base)
@@ -803,6 +870,47 @@ def _op_piece_moves(base, rng):
     if not moves:
         moves = [_random_pattern(rng)]
     piece["moves"] = moves
+    return _finish(base)
+
+
+def _op_promotion(base, rng):
+    if _family(base) != "pieces":
+        return None
+    pieces = base["setup"].get("pieces", [])
+    non_royal = [p for p in pieces if not p.get("royal")]
+    if len(non_royal) < 2:
+        return None
+    existing = [p for p in pieces if p.get("promotes_to")]
+    if existing and rng.random() < 0.25:
+        p = _pick(rng, existing)
+        p.pop("promotes_to", None)
+        p.pop("promotion_cells", None)
+        return _finish(base)
+    if existing and rng.random() < 0.65:
+        p = _pick(rng, existing)
+    else:
+        candidates = [p for p in non_royal if not p.get("promotes_to")]
+        if not candidates:
+            return None
+        p = _pick(rng, candidates)
+    targets = [q for q in pieces if q is not p and not q.get("royal") and q.get("id") != p.get("id")]
+    if not targets:
+        return None
+    p["promotes_to"] = str(_pick(rng, targets).get("id"))
+    if rng.random() < 0.2:
+        ctx = _board_ctx(base)
+        occupied = _initial_occupied(base)
+        free = [c for c in range(ctx.n_cells) if c not in occupied and c not in set(ctx.blocked)]
+        if len(free) >= 2:
+            per_player = []
+            for _pl in (0, 1):
+                cells = sorted({int(c) for c in rng.choice(free, size=min(2, len(free)), replace=False)})
+                per_player.append(cells)
+            p["promotion_cells"] = per_player
+        else:
+            p.pop("promotion_cells", None)
+    else:
+        p.pop("promotion_cells", None)
     return _finish(base)
 
 
@@ -915,6 +1023,7 @@ def _op_piece_expr(base, rng):
                 misere=False,
                 expr=random_objective_expr(ctx, rng),
             )
+            _clear_goal(spec)
     return _finish(base)
 
 
@@ -930,7 +1039,7 @@ def _random_classic_base(width, height, blocked, rng):
         wt = _pick(rng, CLASSIC_WINS)
         ctx = BoardCtx(width, height, tuple(blocked))
         init_fields = {} if wt == "expr" else None
-        k = 0 if wt in ("majority", "connect", "expr") else int(rng.integers(3, max(4, max(width, height) + 1)))
+        k = 0 if wt in ("majority", "connect", "expr", "goal") else int(rng.integers(3, max(4, max(width, height) + 1)))
         spec: dict[str, Any] = {
             "win_type": wt,
             "k": k,
@@ -947,6 +1056,11 @@ def _random_classic_base(width, height, blocked, rng):
         }
         if wt == "expr":
             spec["expr"] = random_objective_expr(ctx, rng)
+        elif wt == "goal":
+            gf = _goal_fields(ctx, rng, set())
+            if gf is None:
+                continue
+            spec.update(gf)
         initial = _pick(rng, INITIALS) if mode != "place" and rng.random() < 0.4 else "none"
         pie = bool(rng.random() < 0.15)
         if mode == "place":
@@ -1033,7 +1147,7 @@ def _random_piece_base(width, height, blocked, rng):
     for _ in range(40):
         ids = list(PIECE_ID_POOL)
         pieces = []
-        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority", "connect", "expr"))
+        wt = _pick(rng, ("royal", "royal", "royal", "line", "line", "group", "majority", "connect", "expr", "goal"))
         king_id = ids.pop(0)
         pieces.append(_random_piece_def(rng, king_id, royal=True))
         for _ in range(int(rng.integers(2, 6))):
@@ -1052,6 +1166,11 @@ def _random_piece_base(width, height, blocked, rng):
             fields = {"win_type": "connect", "k": 0, "directions": [], "group_diagonal": False, "misere": False, "expr": None}
         elif wt == "expr":
             fields = {"win_type": "expr", "k": 0, "directions": [], "group_diagonal": False, "misere": False, "expr": random_objective_expr(ctx, rng)}
+        elif wt == "goal":
+            gf = _goal_fields(ctx, rng, set())
+            if gf is None:
+                continue
+            fields = gf
         else:
             fields = {"win_type": "royal", "k": 0, "directions": [], "group_diagonal": False, "misere": False, "expr": None}
         spec = dict(fields)
@@ -1068,6 +1187,17 @@ def _random_piece_base(width, height, blocked, rng):
             initial.append([pl, cell, king_id])
         if len(initial) < 2:
             continue
+        if wt == "goal":
+            gf = _goal_fields(ctx, rng, {int(i[1]) for i in initial})
+            if gf is None:
+                continue
+            fields = gf
+        if len([p for p in pieces if not p.get("royal")]) >= 2 and rng.random() < 0.25:
+            non_royal = [p for p in pieces if not p.get("royal")]
+            src = _pick(rng, non_royal)
+            targets = [q for q in non_royal if q is not src]
+            if targets:
+                src["promotes_to"] = str(_pick(rng, targets).get("id"))
         extra_types = [str(p["id"]) for p in pieces if not p["royal"]]
         for pl in (0, 1):
             count = int(rng.integers(0, min(5, max(1, (n - len(occupied)) // 4)) + 1))
@@ -1221,6 +1351,7 @@ def _operators_for(program):
         base_ops += [
             ("piece_objective", 1.0, _op_piece_objective),
             ("piece_moves", 2.0, _op_piece_moves),
+            ("promotion", 0.8, _op_promotion),
             ("piece_set", 1.2, _op_piece_set),
             ("piece_layout", 1.8, _op_piece_layout),
             ("objective_expr", 0.8, _op_piece_expr),
@@ -1277,6 +1408,63 @@ def random_program(rng: np.random.Generator, max_attempts: int = 40) -> dict[str
     raise RuntimeError("could not sample a valid random program")
 
 
+def propose_program_crossover(
+    parent_a: dict[str, Any],
+    parent_b: dict[str, Any],
+    rng: np.random.Generator,
+    max_attempts: int = 8,
+    max_complexity_score: int | None = 12,
+) -> dict[str, Any] | None:
+    """Recombine compatible base fields from two same-family programs."""
+    a = canonical_program(parent_a)
+    b = canonical_program(parent_b)
+    if _family(a) != _family(b):
+        return None
+    h_a, h_b = program_hash(a), program_hash(b)
+    if h_a == h_b:
+        return None
+    for _ in range(max(1, int(max_attempts))):
+        base = _base_of(a)
+        choice = int(rng.integers(5))
+        if choice == 0:
+            base["players"] = copy.deepcopy(b.get("players") or [])
+        elif choice == 1:
+            bp = b.get("players") or []
+            if len(bp) < 2 or len(base.get("players") or []) < 2:
+                continue
+            base["players"][1] = copy.deepcopy(bp[1])
+        elif choice == 2:
+            base["setup"] = copy.deepcopy(b.get("setup") or {})
+        elif choice == 3:
+            if _family(a) != "pieces":
+                continue
+            bsetup = b.get("setup") or {}
+            base["setup"]["pieces"] = copy.deepcopy(bsetup.get("pieces") or [])
+            base["setup"]["initial_pieces"] = copy.deepcopy(
+                bsetup.get("initial_pieces") or []
+            )
+        else:
+            bw, bh = int((b.get("board") or {}).get("width", 3)), int((b.get("board") or {}).get("height", 3))
+            aw, ah = int((a.get("board") or {}).get("width", 3)), int((a.get("board") or {}).get("height", 3))
+            bblocked = (b.get("board") or {}).get("blocked") or []
+            base["board"]["blocked"] = sorted(
+                int(c) for c in bblocked if 0 <= int(c) < aw * ah
+            )
+        cand = _finish(base)
+        if cand is None:
+            continue
+        h = program_hash(cand)
+        if h in (h_a, h_b):
+            continue
+        if max_complexity_score is not None and max_complexity_score >= 0:
+            if program_complexity(cand)["score"] > max_complexity_score:
+                continue
+        if structural_program_errors(cand):
+            continue
+        return cand
+    return None
+
+
 def propose_program_base_mutation(
     program: dict[str, Any],
     rng: np.random.Generator,
@@ -1331,4 +1519,4 @@ def propose_program_base_mutation(
     return None
 
 
-__all__ = ["propose_program_base_mutation", "random_program"]
+__all__ = ["propose_program_base_mutation", "propose_program_crossover", "random_program"]

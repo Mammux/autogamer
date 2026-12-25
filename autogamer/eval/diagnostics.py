@@ -26,7 +26,7 @@ from autogamer.engine.game import (
 from autogamer.rules.expr import primitive_names
 from autogamer.rules.program import piece_royal_attacked, piece_royal_count
 
-TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie")
+TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie", "promotion", "goal")
 
 
 def declared_mechanisms(compiled: CompiledRules) -> list[str]:
@@ -47,6 +47,10 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
         )
         if can_capture or compiled.win_type == "royal":
             mechs.append("capture")
+        if any(piece.get("promotes_to") for piece in pieces):
+            mechs.append("promotion")
+        if any(spec.win_type == "goal" for spec in compiled.specs):
+            mechs.append("goal")
         return mechs
     specs = compiled.specs
     if any(spec.placement is not None for spec in specs):
@@ -57,6 +61,8 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
         mechs.append("capture")
     if compiled.pie_rule:
         mechs.append("pie")
+    if any(spec.win_type == "goal" for spec in compiled.specs):
+        mechs.append("goal")
     return mechs
 
 
@@ -118,6 +124,9 @@ def analyze_utilization(
     suicide_seen = False
     check_seen = False
     checkmate_seen = False
+    promotion_seen = False
+    goal_touched_count = 0
+    goal_contested_count = 0
     is_check_game = bool(getattr(compiled, "piece_mode", False) and getattr(compiled, "royal_check", False))
     for _ in range(max(0, random_playouts)):
         sequences.append(_play_random_sequence(compiled, rng))
@@ -129,6 +138,8 @@ def analyze_utilization(
         "capture": 0,
         "pie": 0,
         "pass": 0,
+        "promotion": 0,
+        "goal": 0,
     }
     reachable: dict[str, bool] = {m: False for m in TRACKED_MECHANISMS}
     sampled_states: set[tuple[Any, ...]] = set()
@@ -249,6 +260,39 @@ def analyze_utilization(
                         checkmate_seen = True
                 except Exception:
                     pass
+            if getattr(compiled, "piece_mode", False) and kind == "move":
+                src, dst = int(_x), int(_y)
+                before_mover = st.pieces0 if mover == 0 else st.pieces1
+                after_mover = nxt.pieces0 if mover == 0 else nxt.pieces1
+                for ti, bb in enumerate(before_mover):
+                    if bb & (1 << src):
+                        promo = getattr(compiled, "piece_promotions", {}).get(ti)
+                        if promo is not None:
+                            target_ti, masks = promo
+                            if (
+                                int(masks[mover]) & (1 << dst)
+                                and (int(after_mover[target_ti]) & (1 << dst))
+                                and not (int(after_mover[ti]) & (1 << dst))
+                            ):
+                                exercised_counts["promotion"] += 1
+                                promotion_seen = True
+                        break
+            for pl in (0, 1):
+                spec_p = compiled.specs[pl]
+                if spec_p.win_type == "goal" and spec_p.goal_cells:
+                    own_board = nxt.p0 if pl == 0 else nxt.p1
+                    opp_board = nxt.p1 if pl == 0 else nxt.p0
+                    owned = sum(
+                        1 for cell in spec_p.goal_cells if int(own_board) & (1 << int(cell))
+                    )
+                    opp_owned = sum(
+                        1 for cell in spec_p.goal_cells if int(opp_board) & (1 << int(cell))
+                    )
+                    if owned > 0:
+                        exercised_counts["goal"] += 1
+                        goal_touched_count += 1
+                    if owned > 0 and opp_owned > 0:
+                        goal_contested_count += 1
             st = nxt
         if error:
             break
@@ -261,6 +305,10 @@ def analyze_utilization(
         reachable["movement"] = True
     if "swap" in legal_kinds:
         reachable["pie"] = True
+    if "goal" in declared:
+        reachable["goal"] = True
+    if "promotion" in declared:
+        reachable["promotion"] = True
 
     exercised = {
         m: exercised_counts.get(m, 0) > 0 for m in TRACKED_MECHANISMS
@@ -290,6 +338,8 @@ def analyze_utilization(
         elif tid in ("go_capture", "piece_capture") and capture_any:
             fired_ids.add(tid)
         elif tid == "piece_royal_capture" and royal_capture_seen:
+            fired_ids.add(tid)
+        elif tid == "piece_promotion" and promotion_seen:
             fired_ids.add(tid)
         elif tid.startswith("capture_"):
             kind_name = tid[len("capture_"):]
@@ -325,6 +375,10 @@ def analyze_utilization(
         "triggers_fired": sorted(fired_ids),
         "triggers_unfired": sorted(set(trigger_ids) - fired_ids),
         "declared_primitives": sorted(declared_primitives),
+        "goal_events": {
+            "touched": goal_touched_count,
+            "contested": goal_contested_count,
+        },
         "error": error,
     }
 
@@ -429,3 +483,129 @@ def tension_details(
 
 
 CounterType = dict[int, int]
+
+def behavior_profile(
+    compiled: CompiledRules,
+    action_sequences: Iterable[Iterable[int]] = (),
+    game_results: list[int] | None = None,
+    random_stats: dict[str, Any] | None = None,
+    utilization: dict[str, Any] | None = None,
+    trajectory: dict[str, Any] | None = None,
+    tension: dict[str, Any] | None = None,
+    complexity: dict[str, Any] | None = None,
+    search_verification: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compact behavioral fingerprint used by archive bins and novelty search."""
+    sequences = [list(seq) for seq in action_sequences]
+    lengths: list[int] = []
+    kind_counts = {"place": 0, "move": 0, "swap": 0, "pass": 0}
+    total_actions = 0
+    for seq in sequences:
+        lengths.append(len(seq))
+        for a in seq:
+            try:
+                kind, _x, _y = decode_action(compiled, int(a))
+            except Exception:
+                continue
+            if kind in kind_counts:
+                kind_counts[kind] += 1
+                total_actions += 1
+    if lengths:
+        arr = np.asarray(lengths, dtype=float)
+        mean_len = float(arr.mean())
+        median_len = float(np.median(arr))
+        p10_len = float(np.percentile(arr, 10))
+        p90_len = float(np.percentile(arr, 90))
+        length_std = float(arr.std())
+    else:
+        mean_len = median_len = p10_len = p90_len = length_std = 0.0
+    results = list(game_results or [])
+    n_res = len(results)
+    decisive = sum(1 for r in results if r in (0, 1))
+    draws = sum(1 for r in results if r == DRAW)
+    p0_wins = sum(1 for r in results if r == 0)
+    p1_wins = sum(1 for r in results if r == 1)
+    rs = random_stats or {}
+    util = utilization or {}
+    traj = trajectory or {}
+    ten = tension or {}
+    cx = complexity or {}
+    mods_declared = list(util.get("declared") or [])
+    mods_dead = list(util.get("dead") or [])
+    trig_declared = list(util.get("triggers_declared") or [])
+    trig_fired = list(util.get("triggers_fired") or [])
+    action_mix = {
+        k: (float(v) / total_actions if total_actions else 0.0)
+        for k, v in kind_counts.items()
+    }
+    sv = search_verification or {}
+    sv_summary: dict[str, Any] = {}
+    if sv:
+        sv_summary = {
+            "skill_win_rate": (sv.get("skill") or {}).get("win_rate", 0.0),
+            "skill_band": (sv.get("skill") or {}).get("band_score", 0.0),
+            "search_win_rate": (sv.get("lift") or {}).get("search_win_rate", 0.0),
+            "decision_change_rate": sv.get("decision_change_rate", 0.0),
+            "opening_entropy": (sv.get("opening") or {}).get("mcts_entropy", 0.0),
+            "opening_visited_actions": (sv.get("opening") or {}).get("mcts_visited_actions", 0.0),
+            "tension_comeback_rate": (sv.get("tension") or {}).get("comeback_rate", 0.0),
+        }
+    return {
+        "games": len(sequences),
+        "length": {
+            "mean": mean_len,
+            "median": median_len,
+            "p10": p10_len,
+            "p90": p90_len,
+            "std": length_std,
+        },
+        "outcomes": {
+            "games": n_res,
+            "decisive_rate": decisive / max(1, n_res) if n_res else 0.0,
+            "draw_rate": draws / max(1, n_res) if n_res else 0.0,
+            "p0_win_rate": p0_wins / max(1, n_res) if n_res else 0.0,
+            "p1_win_rate": p1_wins / max(1, n_res) if n_res else 0.0,
+        },
+        "branching": {
+            "mean": float(rs.get("mean_branching", 0.0) or 0.0),
+            "initial_legal_actions": int(rs.get("initial_legal_actions", 0) or 0),
+            "hit_limit_rate": float(rs.get("hit_limit_rate", 0.0) or 0.0),
+        },
+        "action_mix": action_mix,
+        "capture_rate": (
+            float((util.get("exercised_counts") or {}).get("capture", 0))
+            / max(1, len(sequences))
+        ),
+        "state": {
+            "unique_state_ratio": float(traj.get("unique_state_ratio", 0.0) or 0.0),
+            "opening_diversity": float(traj.get("opening_diversity", 0.0) or 0.0),
+            "length_std": float(traj.get("length_std", length_std) or 0.0),
+        },
+        "tension": {
+            "lead_changes": float(ten.get("mean_lead_changes", 0.0) or 0.0),
+            "comeback_rate": float(ten.get("comeback_rate", 0.0) or 0.0),
+            "early_decided_rate": float(ten.get("early_decided_rate", 0.0) or 0.0),
+            "late_swing_rate": float(ten.get("late_swing_rate", 0.0) or 0.0),
+        },
+        "mechanic_events": {
+            k: (
+                float((util.get("exercised_counts") or {}).get(k, 0))
+                / max(1, len(sequences))
+            )
+            for k in ("promotion", "goal")
+        },
+        "rules": {
+            "declared_modules": mods_declared,
+            "dead_modules": mods_dead,
+            "live_fraction": (
+                1.0 - len(mods_dead) / len(mods_declared) if mods_declared else 1.0
+            ),
+            "exercised_fraction": float(util.get("exercised_fraction", 0.0) or 0.0),
+            "trigger_fire_rate": (
+                len(trig_fired) / len(trig_declared) if trig_declared else 1.0
+            ),
+            "complexity_score": float(cx.get("score", 0.0) or 0.0),
+            "complexity_label": cx.get("label", "unknown"),
+        },
+        "search": sv_summary,
+    }
