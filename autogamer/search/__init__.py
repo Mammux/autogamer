@@ -1,4 +1,4 @@
-"""Ruleset search: persistent run store, archive, and evolution loop."""
+"""Rule program search: persistent run store, archive, and evolution loop."""
 
 from .archive import Archive, descriptor
 from .loop import SearchConfig, run_search, parse_budget

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Five in a Row — Flip · 6×5</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <h1>Five in a Row <span class="accent">Flip</span></h1>
+        <p class="subtitle">6×5 board · 5 in a row any direction · place anywhere · sandwich flips</p>
+      </div>
+      <div class="ruleset-chip" title="Ruleset from autogamer">6x5 5-in-row[d1/d2/h/v] mode=place place=any capture=flip max_turns=50</div>
+    </header>
+
+    <section class="layout">
+      <div class="board-panel">
+        <div class="status-row">
+          <div class="turn-badge" id="turnBadge" aria-live="polite">
+            <span class="disc small x" id="turnDisc"></span>
+            <span id="turnText">X to move</span>
+          </div>
+          <div class="move-count" id="moveCount">Move 0 / 50</div>
+        </div>
+
+        <div class="board-wrap">
+          <div class="board turn-x" id="board" role="grid" aria-label="6 by 5 game board"></div>
+        </div>
+
+        <div class="controls">
+          <button type="button" class="btn primary" id="newGameBtn">New game</button>
+          <button type="button" class="btn" id="undoBtn" disabled>Undo</button>
+          <label class="mode-select" for="modeSelect">
+            Opponent
+            <select id="modeSelect">
+              <option value="bot">Practice bot</option>
+              <option value="human">Two players</option>
+            </select>
+          </label>
+        </div>
+        <p class="mode-note" id="modeNote">You play X. The bot plays O with a small built-in heuristic — not the trained model. Hover an empty square to preview which stones would flip.</p>
+      </div>
+
+      <aside class="sidebar">
+        <div class="card">
+          <h2>Score</h2>
+          <div class="scores">
+            <div class="score x"><span class="disc tiny x"></span><strong id="scoreX">0</strong><span>X wins</span></div>
+            <div class="score o"><span class="disc tiny o"></span><strong id="scoreO">0</strong><span>O wins</span></div>
+            <div class="score d"><span class="disc tiny draw"></span><strong id="scoreD">0</strong><span>draws</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>How to play</h2>
+          <ul class="rules">
+            <li><strong>Goal:</strong> get five of your stones in a row — horizontal, vertical, or either diagonal.</li>
+            <li><strong>Move:</strong> place a stone on any empty square.</li>
+            <li><strong>Flip:</strong> if your new stone sandwiches a run of opponent stones between two of yours along a row or column, every stone in that run flips to your colour. Several directions can flip at once; diagonals never capture.</li>
+            <li><strong>Win:</strong> a line completed after flipping wins immediately. If all 30 squares fill without a line, the game is a draw.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h2>Moves</h2>
+          <ol class="move-log" id="moveLog"></ol>
+          <p class="empty-log" id="emptyLog">No moves yet.</p>
+        </div>
+      </aside>
+    </section>
+
+    <footer class="footer">
+      Autogamer ruleset · <code>6x5 5-in-row[d1/d2/h/v] mode=place place=any capture=flip max_turns=50</code>
+    </footer>
+  </main>
+  <script src="game.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

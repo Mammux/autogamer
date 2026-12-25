@@ -1,10 +1,11 @@
 import numpy as np
 import torch
 
-from autogamer.engine import compile_rules
+from autogamer.engine import compile_rules, initial_state
 from autogamer.eval.arena import GreedyAgent, NeuralAgent, RandomAgent, play_games
-from autogamer.learn import PolicyValueNet, TrainingConfig, batch_features, train
-from autogamer.rules import BUILTINS, normalize, Ruleset
+from autogamer.learn import PolicyValueNet, TrainingConfig, batch_features, feature_shapes, train
+from autogamer.learn.features import CONTEXT_DIM, rule_context_features
+from autogamer.rules import BUILTINS, build_program, move_pattern, piece_def
 
 
 def test_features_from_current_player_perspective():
@@ -12,21 +13,101 @@ def test_features_from_current_player_perspective():
     c = compile_rules(rs)
     from autogamer.engine import initial_state, step
 
-    st = initial_state(c)
-    st = step(c, st, 4)  # P0 center, now P1 to move
+    st0 = initial_state(c)
+    x0, _ = batch_features(c, [st0])
+    assert x0[0, 4].sum() == 9  # X (player 0) to move -> seat plane is all ones
+    st = step(c, st0, 4)  # P0 center, now P1 to move
     x, s = batch_features(c, [st])
-    assert x.shape == (1, 4, 3, 3)
-    assert s.shape == (1, 3)
+    assert x.shape == (1, 5, 3, 3)
+    assert s.shape == (1, 3 + CONTEXT_DIM)
+    assert feature_shapes(c)[1] == 3 + CONTEXT_DIM
     # own stones channel is empty for P1, opponent has the center
     assert x[0, 0].sum() == 0
     assert x[0, 1, 1, 1] == 1
+    assert x[0, 4].sum() == 0  # O (player 1) to move -> seat plane is all zeros
     assert s[0, 0] == 0 and s[0, 1] == 1 / 9
+    assert s[0, 3 + 7 + 0] == 1.0  # line objective context bit
+
+
+def test_piece_features_and_model_channels():
+
+    c = compile_rules(BUILTINS["simple_chess"])
+    assert c.feature_channels == 15 and len(c.piece_ids) == 6
+    st = initial_state(c)
+    x, s = batch_features(c, [st])
+    assert x.shape == (1, 15, 8, 8)
+    assert s.shape == (1, 3 + CONTEXT_DIM)
+    idx = {pid: i for i, pid in enumerate(c.piece_ids)}
+    # X to move: own planes at 2*t, opponent planes at 2*t+1
+    assert x[0, 2 * idx["P"], :].sum() == 8
+    assert x[0, 2 * idx["P"] + 1, :].sum() == 8
+    assert x[0, 2 * idx["K"], :].sum() == 1
+    assert x[0, 12, :].sum() == 0  # blocked
+    assert x[0, 13, :].sum() == 64 - 32  # empty squares
+    assert x[0, 14, :].sum() == 64  # seat plane (X to move)
+
+    model = PolicyValueNet(8, 8, in_channels=c.feature_channels, channels=8, emb=8, hidden=16, qk_dim=4)
+    q, v = model(torch.zeros(2, 15, 8, 8), torch.zeros(2, 3))
+    assert q.shape == (2, c.action_space) and v.shape == (2,)
+
+
+def test_rule_context_features_condition_the_network():
+    ttt = compile_rules(BUILTINS["tic_tac_toe"])
+    chess = compile_rules(BUILTINS["simple_chess"])
+    c1 = rule_context_features(ttt)
+    c2 = rule_context_features(chess)
+    assert c1.shape == (CONTEXT_DIM,)
+    assert c1[0] == 0.0 and c2[0] == 1.0
+    assert c1[7 + 0] == 1.0  # line
+    assert c2[7 + 3] == 1.0  # royal
+    assert not np.array_equal(c1, c2)
+
+    model = PolicyValueNet(3, 3, scalar_dim=3 + CONTEXT_DIM, channels=8, emb=8, hidden=16, qk_dim=4)
+    x = torch.zeros(2, 5, 3, 3)
+    s1 = torch.zeros(2, 3 + CONTEXT_DIM)
+    s2 = torch.cat([torch.zeros(2, 3), torch.ones(2, CONTEXT_DIM)], dim=1)
+    q1, v1 = model(x, s1)
+    q2, v2 = model(x, s2)
+    assert not torch.allclose(q1, q2)
+    assert not torch.allclose(v1, v2)
+
+
+def test_training_smoke_on_piece_ruleset():
+
+    rs = build_program(
+        width=4,
+        height=4,
+        mode="pieces",
+        win_type="royal",
+        placement=None,
+        movement=None,
+        capture=None,
+        repetition_limit=None,
+        pieces=(
+            piece_def("K", (move_pattern(steps=((1, 0), (-1, 0), (0, 1), (0, -1))),), royal=True),
+            piece_def("P", (move_pattern(steps=((0, -1),), capture="empty", relative=True),), royal=False),
+        ),
+        initial_pieces=((0, 0, "K"), (0, 4, "P"), (1, 15, "K"), (1, 11, "P")),
+        max_turns=16,
+    )
+    c = compile_rules(rs)
+    cfg = TrainingConfig(
+        rounds=2, games_per_round=8, updates_per_round=2, seed=0,
+        channels=8, emb=8, hidden=16, qk_dim=4,
+    )
+    res = train(c, cfg)
+    assert len(res.checkpoints) == 2
+    assert res.model_config["in_channels"] == 2 * len(rs["setup"]["pieces"]) + 3
+    m = res.final_model()
+    a, b = RandomAgent(), NeuralAgent(m)
+    r = play_games(c, a, b, 4, seed=0)
+    assert r["games"] == 4 and r["a_wins"] + r["b_wins"] + r["draws"] == 4
 
 
 def test_model_scores_all_action_types():
     torch.manual_seed(0)
     model = PolicyValueNet(3, 3)
-    x = torch.zeros(2, 4, 3, 3)
+    x = torch.zeros(2, 5, 3, 3)
     s = torch.zeros(2, 3)
     q, v = model(x, s)
     assert q.shape == (2, 9 + 81 + 1)
@@ -92,7 +173,7 @@ def test_arena_balanced_seats_and_deterministic():
 
 
 def test_pie_rule_in_arena():
-    rs = normalize(Ruleset(width=3, height=3, k=3, mode="place", pie_rule=True, max_turns=18))
+    rs = build_program(width=3, height=3, k=3, mode="place", pie_rule=True, max_turns=18)
     c = compile_rules(rs)
     res = play_games(c, RandomAgent(), GreedyAgent(), 20, seed=0, collect_games=True)
     assert len(res["records"]) == 20

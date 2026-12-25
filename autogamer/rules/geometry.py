@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .schema import Ruleset
+from types import SimpleNamespace
+from typing import Any
 
 DIR_VECTORS = {"h": (1, 0), "v": (0, 1), "d1": (1, 1), "d2": (1, -1)}
 
@@ -49,14 +50,17 @@ def ray_cells(cell: int, w: int, h: int, directions: list[tuple[int, int]]) -> l
     return rays
 
 
-def line_window_masks(rs: Ruleset) -> tuple[int, ...]:
-    """All unblocked k-cell straight windows in the ruleset's directions."""
-    if rs.win_type != "line":
-        return ()
-    blocked = set(rs.blocked)
-    w, h, k = rs.width, rs.height, rs.k
+def line_window_masks_wh(
+    w: int,
+    h: int,
+    blocked_cells,
+    k: int,
+    directions,
+) -> tuple[int, ...]:
+    """All unblocked k-cell straight windows for given board geometry."""
+    blocked = set(int(c) for c in blocked_cells)
     masks: list[int] = []
-    for d in rs.directions:
+    for d in directions:
         dx, dy = DIR_VECTORS[d]
         for y in range(h):
             for x in range(w):
@@ -80,13 +84,70 @@ def line_window_masks(rs: Ruleset) -> tuple[int, ...]:
     return tuple(sorted(set(masks)))
 
 
-def group_components(rs: Ruleset) -> list[list[int]]:
+def _board_parts(rs: Any) -> tuple[int, int, tuple[int, ...]]:
+    """Accept either a canonical program dict or a legacy Ruleset-like object."""
+    if isinstance(rs, dict):
+        board = rs.get("board") or {}
+        return (
+            int(board.get("width", 3)),
+            int(board.get("height", 3)),
+            tuple(int(c) for c in board.get("blocked") or ()),
+        )
+    return int(rs.width), int(rs.height), tuple(int(c) for c in rs.blocked)
+
+
+def _spec_attr(spec: Any, name: str, default: Any = None) -> Any:
+    if isinstance(spec, dict):
+        return spec.get(name, default)
+    return getattr(spec, name, default)
+
+
+def _player_spec(rs: Any, spec: Any, player: int = 0) -> Any:
+    if spec is not None:
+        return spec
+    if isinstance(rs, dict):
+        players = rs.get("players") or []
+        if not players:
+            return {}
+        return players[min(player, len(players) - 1)]
+    nested = getattr(rs, f"p{player}_rules", None)
+    if nested is not None:
+        return nested
+    return SimpleNamespace(
+        win_type=getattr(rs, "win_type", "line"),
+        k=getattr(rs, "k", 3),
+        directions=getattr(rs, "directions", ("h", "v", "d1", "d2")),
+        group_diagonal=getattr(rs, "group_diagonal", False),
+    )
+
+
+def line_window_masks(rs: Any, spec: Any = None) -> tuple[int, ...]:
+    """All unblocked k-cell straight windows for a player's line objective."""
+    w, h, blocked = _board_parts(rs)
+    spec = _player_spec(rs, spec, 0)
+    if _spec_attr(spec, "win_type", "line") != "line":
+        return ()
+    return line_window_masks_wh(
+        w,
+        h,
+        blocked,
+        int(_spec_attr(spec, "k", 3)),
+        tuple(_spec_attr(spec, "directions", ()) or ()),
+    )
+
+
+def group_components_wh(
+    w: int, h: int, blocked_cells, group_diagonal: bool
+) -> list[list[int]]:
     """Connected components of unblocked cells (4- or 8-connected)."""
-    w, h = rs.width, rs.height
-    blocked = set(rs.blocked)
+    blocked = set(int(c) for c in blocked_cells)
     seen: set[int] = set()
     comps: list[list[int]] = []
-    nbr = (lambda c: king_neighbors(c, w, h)) if rs.group_diagonal else (lambda c: ortho_neighbors(c, w, h))
+    nbr = (
+        (lambda c: king_neighbors(c, w, h))
+        if group_diagonal
+        else (lambda c: ortho_neighbors(c, w, h))
+    )
     for c in range(w * h):
         if c in blocked or c in seen:
             continue
@@ -104,7 +165,15 @@ def group_components(rs: Ruleset) -> list[list[int]]:
     return comps
 
 
-def initial_bitboards(rs: Ruleset) -> tuple[int, int]:
+def group_components(rs: Any, spec: Any = None) -> list[list[int]]:
+    """Connected components of unblocked cells (4- or 8-connected)."""
+    w, h, blocked = _board_parts(rs)
+    spec = _player_spec(rs, spec, 0)
+    diag = bool(_spec_attr(spec, "group_diagonal", False))
+    return group_components_wh(w, h, blocked, diag)
+
+
+def initial_bitboards(rs) -> tuple[int, int]:
     p0 = p1 = 0
     if rs.initial == "corners":
         p0 |= 1 << 0
@@ -127,6 +196,85 @@ def has_line(board: int, masks: tuple[int, ...]) -> bool:
         if board & m == m:
             return True
     return False
+
+
+def has_connection(board: int, w: int, h: int, player: int) -> bool:
+    """Hex/Y-style edge connection: X connects top-bottom, O left-right.
+
+    Connection uses orthogonal adjacency.  On a square grid opposite-colour
+    orthogonal paths cannot cross without sharing a cell, so the two goals are
+    mutually exclusive while still allowing rich blocking play.
+    """
+    if board == 0 or w < 2 or h < 2:
+        return False
+    if player == 0:
+        starts = [x for x in range(w) if board & (1 << x)]
+        target_row = h - 1
+
+        def is_target(cell: int) -> bool:
+            return cell // w == target_row
+    else:
+        starts = [y * w for y in range(h) if board & (1 << (y * w))]
+        target_col = w - 1
+
+        def is_target(cell: int) -> bool:
+            return cell % w == target_col
+    seen = 0
+    stack = list(starts)
+    while stack:
+        cell = stack.pop()
+        bit = 1 << cell
+        if seen & bit:
+            continue
+        seen |= bit
+        if is_target(cell):
+            return True
+        for nb in ortho_neighbors(cell, w, h):
+            nbit = 1 << nb
+            if (board & nbit) and not (seen & nbit):
+                stack.append(nb)
+    return False
+
+
+def connection_path(board: int, w: int, h: int, player: int) -> int | None:
+    """Return a bitmask of one winning connection path, or None."""
+    if board == 0 or w < 2 or h < 2:
+        return None
+    if player == 0:
+        starts = [x for x in range(w) if board & (1 << x)]
+        target_row = h - 1
+
+        def is_target(cell: int) -> bool:
+            return cell // w == target_row
+    else:
+        starts = [y * w for y in range(h) if board & (1 << (y * w))]
+        target_col = w - 1
+
+        def is_target(cell: int) -> bool:
+            return cell % w == target_col
+    prev: dict[int, int] = {}
+    stack = []
+    seen = 0
+    for c in starts:
+        prev[c] = -1
+        seen |= 1 << c
+        stack.append(c)
+    while stack:
+        cell = stack.pop()
+        if is_target(cell):
+            mask = 0
+            cur = cell
+            while cur != -1:
+                mask |= 1 << cur
+                cur = prev[cur]
+            return mask
+        for nb in ortho_neighbors(cell, w, h):
+            nbit = 1 << nb
+            if (board & nbit) and not (seen & nbit):
+                seen |= nbit
+                prev[nb] = cell
+                stack.append(nb)
+    return None
 
 
 def has_group(board: int, k: int, w: int, h: int, diagonal: bool) -> bool:

@@ -1,0 +1,190 @@
+import os
+
+import torch
+
+from autogamer.cli import main
+from autogamer.eval.evaluate import EvalConfig
+from autogamer.html_report import generate_report
+from autogamer.search import RunStore, SearchConfig, run_search
+from autogamer.search.verify import verify_run
+
+
+def _tiny(fidelity):
+    return EvalConfig(
+        fidelity=fidelity,
+        rounds=2,
+        seeds=1,
+        games_anchor=4,
+        games_ladder=4,
+        games_gap=4,
+        games_strong=4,
+        use_solver=False,
+        playouts=4,
+        train_overrides={"games_per_round": 16, "updates_per_round": 2},
+    )
+
+
+def _tiny_search(**kw):
+    base = dict(
+        budget_seconds=60.0,
+        seed=1,
+        builtins=["tic_tac_toe"],
+        seed_full_top=1,
+        max_candidates=1,
+        promote_threshold=0.0,
+        promote_batch=1,
+        min_full_seconds=0.0,
+        initial_full_estimate=0.2,
+        proxy_config=_tiny("proxy"),
+        full_config=_tiny("full"),
+    )
+    base.update(kw)
+    return SearchConfig(**base)
+
+
+def _tiny_verify_cfg():
+    return EvalConfig(
+        fidelity="verified",
+        rounds=2,
+        seeds=1,
+        games_anchor=4,
+        games_ladder=4,
+        games_gap=4,
+        games_strong=4,
+        use_solver=False,
+        playouts=4,
+        train_overrides={
+            "games_per_round": 16,
+            "updates_per_round": 2,
+            "channels": 48,
+            "emb": 48,
+            "hidden": 96,
+            "qk_dim": 24,
+        },
+    )
+
+
+def test_shared_cache_and_parallel_workers(tmp_path):
+    cache_path = str(tmp_path / "cache" / "evals.sqlite")
+    d1 = str(tmp_path / "run1")
+    d2 = str(tmp_path / "run2")
+    cfg = _tiny_search(cache_path=cache_path, max_candidates=2)
+    r1 = run_search(d1, cfg)
+    assert r1["new_evaluations"]["cache_hits"] == 0
+    assert r1["total_full"] >= 1
+
+    r2 = run_search(d2, cfg)
+    assert r2["new_evaluations"]["cache_hits"] >= 2
+    assert r2["total_full"] == r1["total_full"]
+    assert r2["new_evaluations"]["proxy"] == r1["new_evaluations"]["proxy"]
+    # full models were restored from the shared cache into the new run
+    d2_models = os.path.join(d2, "models")
+    assert os.path.isdir(d2_models)
+    assert any(name.endswith(".pt") for name in os.listdir(d2_models))
+
+    # one run with a real process pool exercises the parallel path
+    d3 = str(tmp_path / "run-par")
+    cfg_par = _tiny_search(
+        seed=2,
+        max_candidates=2,
+        seed_full_top=1,
+        workers=2,
+    )
+    res = run_search(d3, cfg_par)
+    assert res["total_proxy"] >= 3
+    assert res["total_full"] >= 1
+    store = RunStore(d3)
+    assert store.count("full") >= 1
+    assert all(r["valid"] for r in store.records(fidelity="proxy", valid_only=True))
+    store.close()
+
+
+def test_verify_run_updates_show_and_report(tmp_path, capsys):
+    run_dir = str(tmp_path / "run")
+    run_search(run_dir, _tiny_search(max_candidates=1))
+    store = RunStore(run_dir)
+    full = store.records(fidelity="full", valid_only=True)
+    assert len(full) >= 1
+    n_top = min(2, len(full))
+    store.close()
+
+    result = verify_run(
+        run_dir,
+        top=n_top,
+        cfg=_tiny_verify_cfg(),
+        workers=1,
+        cache_path=str(tmp_path / "cache.sqlite"),
+    )
+    assert len(result["records"]) == n_top
+    meta = result["meta"]
+    assert meta["ranking_holds"] in (True, False)
+    assert meta["top_holds"] in (True, False)
+    assert sorted(meta["full_order"]) == sorted(meta["verified_order"])
+    for rec in result["records"]:
+        assert rec["fidelity"] == "verified"
+        v = rec["verification"]
+        assert v["full_score"] == 0.0 or v["full_score"] > 0
+        assert v["verified_rank"] is not None
+        assert isinstance(v["delta"], float)
+
+    store = RunStore(run_dir)
+    assert store.count("verified") == n_top
+    assert store.get_meta("verification")["ranking_holds"] == meta["ranking_holds"]
+    store.close()
+
+    rc = main(["show", run_dir])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Verified finalists" in out
+    assert "✓" in out
+    assert "verification ranking holds:" in out
+
+    rc = main(["show", run_dir, "--fidelity", "verified"])
+    out_v = capsys.readouterr().out
+    assert rc == 0
+    assert "verified" in out_v
+
+    report_path = generate_report(run_dir)
+    text = open(report_path, encoding="utf-8").read()
+    assert "Finalist verification" in text
+    assert "Ranking holds:" in text
+    assert "✓ Verified" in text
+    assert "Deeper check" in text
+
+
+def test_verify_cli_small_and_missing_run(tmp_path, capsys):
+    run_dir = str(tmp_path / "run")
+    run_search(run_dir, _tiny_search(max_candidates=0, seed_full_top=1))
+    rc = main(
+        [
+            "verify",
+            run_dir,
+            "--top",
+            "1",
+            "--rounds",
+            "2",
+            "--seeds",
+            "1",
+            "--games",
+            "4",
+            "--workers",
+            "1",
+            "--no-cache",
+        ]
+    )
+    out = capsys.readouterr()
+    assert rc == 0
+    assert "verified" in out.out.lower() or "ranking holds" in out.out.lower()
+    store = RunStore(run_dir)
+    assert store.count("verified") >= 1
+    store.close()
+
+    rc = main(["verify", str(tmp_path / "missing")])
+    assert rc == 1
+    assert "not found" in capsys.readouterr().err
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    rc = main(["verify", str(empty_dir), "--no-cache"])
+    assert rc == 1
+    assert "no full evaluations" in capsys.readouterr().err

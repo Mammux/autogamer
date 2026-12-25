@@ -16,6 +16,7 @@ from autogamer.engine.game import (
     step,
 )
 from autogamer.learn.features import batch_features
+from autogamer.learn.mcts import root_policy, run_mcts
 from autogamer.learn.model import PolicyValueNet
 
 
@@ -83,6 +84,98 @@ class NeuralAgent:
         vals_np = values.numpy().astype(np.float32)
         logits_np = masked.numpy() if return_logits else None
         return acts_np, vals_np, logits_np
+
+
+class MCTSAgent:
+    """Batched PUCT policy/value agent used for search-assisted evaluation."""
+
+    def __init__(
+        self,
+        model: PolicyValueNet,
+        sims: int = 16,
+        c_puct: float = 1.5,
+        name: str = "mcts",
+        track_policy_diff: bool = False,
+    ):
+        if int(sims) < 1:
+            raise ValueError("MCTSAgent requires sims >= 1")
+        self.model = model
+        self.model.eval()
+        self.sims = int(sims)
+        self.c_puct = float(c_puct)
+        self.name = name
+        self.track_policy_diff = bool(track_policy_diff)
+        self.decisions = 0
+        self.decision_changes = 0
+
+    def choose(
+        self,
+        compiled: CompiledRules,
+        states,
+        rng: np.random.Generator,
+        greedy: bool = True,
+        return_logits: bool = False,
+    ):
+        states = list(states)
+        roots = run_mcts(
+            compiled,
+            self.model,
+            states,
+            sims=self.sims,
+            rng=rng,
+            c_puct=self.c_puct,
+        )
+        raw_actions = None
+        if self.track_policy_diff:
+            x_np, s_np = batch_features(compiled, states)
+            mask_np = np.zeros((len(states), compiled.action_space), dtype=bool)
+            for i, st in enumerate(states):
+                mask_np[i, legal_actions(compiled, st)] = True
+            with torch.no_grad():
+                logits, _ = self.model(
+                    torch.from_numpy(x_np), torch.from_numpy(s_np)
+                )
+                masked = logits.masked_fill(~torch.from_numpy(mask_np), -1e9)
+            raw_actions = masked.argmax(dim=1).numpy()
+        acts: list[int] = []
+        vals: list[float] = []
+        policies = np.zeros((len(states), compiled.action_space), dtype=np.float32)
+        for i, root in enumerate(roots):
+            legal, probs = root_policy(root)
+            if legal.size == 0:
+                legal_list = legal_actions(compiled, root.state)
+                if not legal_list:
+                    raise ValueError("MCTSAgent received a state with no legal actions")
+                action = int(legal_list[int(rng.integers(len(legal_list)))])
+                val = 0.0
+            else:
+                if greedy:
+                    action = int(legal[int(np.argmax(probs))])
+                else:
+                    weights = np.power(probs.astype(np.float64), 1.0)
+                    total = float(weights.sum())
+                    if not np.isfinite(total) or total <= 0.0:
+                        action = int(legal[int(rng.integers(len(legal)))])
+                    else:
+                        weights /= total
+                        action = int(rng.choice(legal, p=weights))
+                policies[i, legal] = probs
+                val = (
+                    float(root.value_sum / root.visits)
+                    if root.visits > 0
+                    else 0.0
+                )
+                if raw_actions is not None:
+                    self.decisions += 1
+                    if int(raw_actions[i]) != action:
+                        self.decision_changes += 1
+            acts.append(action)
+            vals.append(val)
+        return (
+            np.asarray(acts, dtype=np.int64),
+            np.asarray(vals, dtype=np.float32),
+            policies if return_logits else None,
+        )
 
 
 def _is_neural(agent) -> bool:
