@@ -109,6 +109,9 @@ def _base_only(program: dict[str, Any]) -> dict[str, Any]:
 
 def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
     p = canonical_program(program)
+    board = p.get("board") or {}
+    if str(board.get("topology", "square") or "square") != "square":
+        return [p]
     setup = p.get("setup") or {}
     players = p.get("players") or []
     mode = setup.get("mode", "place")

@@ -13,7 +13,7 @@ Last updated: 2026-12-25 (Phase 5 + AlphaZero + search verification + QD/islands
 .venv/bin/pytest -q
 ```
 
-Current suite: **140 passed**.
+Current suite: **163 tests** (includes audit, topology/play-model, device, quick-viability/push-filter and auto-verification coverage). Note: on the Windows dev machine one pre-existing stochastic threshold test (`tests/test_learn.py::test_learner_improves_against_random`, expects >=60 wins, gets 57 under torch 2.16 CPU) fails independently of these changes; the remaining 162 pass when Node is on PATH.
 
 `runs/` is gitignored. An untracked local `play/` directory may exist on the original machine; it is not part of this PR.
 
@@ -31,7 +31,7 @@ Everything is CLI-first with saved artifacts. Keep work on branch `feat/autogame
 - `autogamer/rules/program_modules.py` — `sync_program_modules()` derives actions/triggers/objectives/legality/scoring/termination from base fields; summaries.
 - `autogamer/rules/program_validate.py` — structural + random-playout validation.
 - `autogamer/rules/expr.py` — bounded expression AST, primitives, bytecode compiler/VM.
-- `autogamer/rules/geometry.py`, `complexity.py`, `constants.py`, `builders.py`, `builtin.py` — shared helpers, all 15 builtins as program-native dicts.
+- `autogamer/rules/geometry.py`, `complexity.py`, `constants.py`, `builders.py`, `builtin.py` — shared helpers, all 15 builtins as program-native dicts. `BoardTopology` compiles square/hex(odd-r)/graph(edges) neighbours, rays, line windows, edge/terminal sets; `has_group_adj`, `has_connection_cells`, `connection_path_cells` are topology-aware. Builders accept `topology`, `edges`, `connect_from`/`connect_to`; square omits topology/edges from canonical JSON (hashes/golden unchanged).
 - `autogamer/rules/program_ops.py` — program-native mutation operators, macro operators, base and module crossover.
 - `autogamer/rules/program_mutate.py` — expression/module mutation (`mutate_program`).
 - `autogamer/rules/search_mutate.py` — search-facing mutation/recombination wrappers; wires module mutation into the live path.
@@ -39,7 +39,7 @@ Everything is CLI-first with saved artifacts. Keep work on branch `feat/autogame
 
 Supported rule features:
 
-- Classic: line/group/majority/connect/expr/goal/territory objectives, placement/movement/capture (replacement/custodian/flip), initial corners/checker, pie rule, asymmetry per player, blocked cells, action points, phased objectives, complexity budget.
+- Classic: line/group/majority/connect/expr/goal/territory objectives, placement/movement/capture (replacement/custodian/flip), initial corners/checker, pie rule, asymmetry per player, blocked cells, action points, phased objectives, complexity budget. Non-square topologies: `hex` (odd-r, six neighbours, axes `h`/`d1`/`d2`, line/group/connect/goal/territory/classic movement+replacement/custodian+flip/Go supported; gravity, pieces, initial setups, group_diagonal disallowed) and `graph` (explicit connected undirected `edges`, explicit `connect_from`/`connect_to` for connect; line/slide/queen/custodian/flip/gravity/pieces/initial deferred). Engine, expression runtime, validator, JS engine/play page, features (two trailing topology scalars only for non-square; square feature shapes unchanged), canonicalization (square D4 only; non-square no symmetry reduction), complexity/coverage (`topology:hex`/`graph`), archive bins and descriptors include topology.
 - Piece mode: up to 8×8, per-piece move patterns (leapers/rays/range/capture modes/relative orientation), royal capture, optional royal_check, promotion (`promotes_to`, `promotion_cells`), displacement (`push`/`swap`), cooldowns, max uses, goal/territory objectives, phased objectives, action points.
 - Go mode: area/line/group/majority/territory objectives, komi, ko simple/superko/none, suicide, pass/consecutive passes, move-limit scoring.
 - Expressions: line/group/connect/ring/stone_count/piece_count/area_score/royal_count/royal_attacked/has_legal_move/cell_owner/cell_is_edge/goal_cells/region_score/opponent, quantifiers/comparisons/arithmetic.
@@ -54,13 +54,14 @@ Supported rule features:
 
 - `autogamer/learn/model.py` — shared per-cell CNN encoder + place/move/swap policy logits + value head.
 - `autogamer/learn/features.py` — board planes, piece channels, 17-dim rule-context vector, optional action-point/phase scalar features, extra piece-resource channels only when resources exist.
-- `autogamer/learn/train.py` — default no-search Q learner (`algorithm="q"`); optional AlphaZero-style PUCT self-play (`algorithm="alphazero"`).
+- `autogamer/learn/device.py` — device resolution (`auto`, `cpu`, `cuda[:N]` incl. ROCm, `mps`, `xpu`, `dml[:N]` via optional `torch-directml`), `$AUTOGAMER_DEVICE`, labels/keys, `autogamer devices` probing. `auto` order: CUDA/ROCm → MPS → XPU → DirectML → CPU.
+- `autogamer/learn/train.py` — default no-search Q learner (`algorithm="q"`); optional AlphaZero-style PUCT self-play (`algorithm="alphazero"`). `TrainingConfig.device` (default `auto`) places model/optimizer/target/past models on the resolved device; inference helper inputs/results cross device boundaries (`.to(dev)`, `.cpu().numpy()`); checkpoints remain CPU tensors. `TrainingResult.device` records the resolved label.
 - `autogamer/learn/mcts.py` — batched PUCT MCTS (`run_mcts`, `search`, `root_policy`, `select_root_action`).
 - AlphaZero is selectable but not default for search profiles: local full benchmark was slower/lower on most builtins; default remains fast no-search Q.
 
 ### Evaluation
 
-- `autogamer/eval/evaluate.py` — validation, training seeds/rounds, arena matches, solver, utilization diagnostics, criteria scoring, optional search-verification finalist pass.
+- `autogamer/eval/evaluate.py` — validation, training seeds/rounds, arena matches, solver, utilization diagnostics, criteria scoring, optional search-verification finalist pass. `EvalConfig.device` (default `auto`) is propagated to training and loads arena models on the same device; records store `training.device` resolved label and `config.device`; worker processes resolve their own device.
 - Criteria: depth, skill, balance, decisiveness, tension, diversity; optional `planning` when `search_eval_sims > 0` (`search_eval_weight`).
 - `autogamer/eval/arena.py` — Random/Greedy/Neural agents and batched `MCTSAgent`.
 - `autogamer/eval/diagnostics.py` — rule utilization, behavior profile, tension/trajectory metrics.
@@ -69,21 +70,23 @@ Supported rule features:
 
 ### Search and storage
 
-- `autogamer/search/loop.py` — budgeted proxy/full search, workers, shared cache, island populations, migration, novelty/coverage-aware parent selection, adaptive operator weights, crossover.
+- `autogamer/search/loop.py` — budgeted proxy/full search, workers, shared cache, island populations, migration, novelty/coverage-aware parent selection, adaptive operator weights (cap 3.0/floor 0.35/weak threshold 0.15 + `uniform_explore_prob` 0.10 uniform sampling), `max_special_share` 0.30 cap on piece/Go evaluated-candidate share, quick viability prefilter, post-search special-finalist auto-verification (`verify_special_top` 0/threshold 0.75/config), crossover.
 - `autogamer/search/archive.py` — structural/behavior bins, Pareto front, continuous behavior vectors, novelty distance.
 - `autogamer/search/coverage.py` — feature taxonomy, `record_features`, `coverage_summary`, rarity scoring.
 - `autogamer/search/store.py` — program-native SQLite schema v2 (`programs`, `evaluations.program_hash`, `lineage`, `ratings.program_hash`, `meta`); legacy DB raises migration hint.
-- `autogamer/search/cache.py` — shared cache keyed by config fingerprint + program hash, schema version **9**.
-- `autogamer/search/verify.py`, `worker.py` — finalist verification and process workers.
+- `autogamer/search/cache.py` — shared cache keyed by config fingerprint + program hash, schema version **11** (device is part of `EvalConfig.to_dict()`; bumped for topology features/metadata).
+- `autogamer/search/verify.py`, `worker.py` — finalist verification (supports `hashes`/`families`/`min_score` candidate filters) and process workers; `run_search` auto-verifies top high-scoring special-family finalists when `verify_special_top > 0`.
 - SearchConfig supports: `islands`, `migration_*`, `island_selection`, novelty/coverage/crossover/module mutation probabilities, adaptive operator weights, complexity budget.
 
 ### Play page, reports, CLI
 
-- `autogamer/play_page.py` — self-contained HTML + generic JS engine/app, heuristic bot, rule bullets, rating panel, replay/undo, goal/region highlights, promotion/push/swap/action-points/resources/phases support. **Heuristic bot only; trained checkpoint export to browser is not implemented yet.**
+- `autogamer/play_page.py` — self-contained HTML + generic JS engine/app, heuristic bot, **embedded trained-model opponent** (`PLAY_MODEL_JS` runs exported weights in JS; default opponent when a checkpoint is available), rule bullets, rating panel, replay/undo, goal/region highlights, promotion/push/swap/action-points/resources/phases support.
+- `autogamer/learn/export.py` — `export_play_model()` loads a saved checkpoint, validates its program/feature dimensions, rounds weights to 8 significant digits and adds static feature metadata (rule-context vector, channel/scalar layout). `play` auto-detects `models/verified/` then `models/<hash>_s*.pt`; flags `--model CKPT`, `--seed N`, `--no-model`. Browser inference mirrors `PolicyValueNet` and `features.py`; parity tests are in `tests/test_play_model.py` (feature tensors, logits, value, greedy action across classic/Go/piece/resource/action-point/phase programs).
+- `autogamer/audit.py`, `report.py`, `html_report.py` — `autogamer audit <run_dir> [--json] [--out]` post-hoc run audit (funnel/invalid reasons, quality/criteria means/top, proxy/full correlation, coverage/features/families/archive bins, lineage/islands/migrations, lineage-derived operator attempts/valid/full yield/scores, operator weight stats and attempt entropy); `run_search` persists `last_result` metadata. Pilot matrix in `docs/audit-pilot.md`; 2-hour before/after audit and implemented search improvements in `docs/audit-long.md` (before: 1044 proxy/546 full, 95.0% valid, pieces 59, top .786; after: 1534/759, 99.5% valid, pieces 475, top .977, archive bins 538 vs 407, interesting 403 vs 316 but rate 53.1% vs 57.9%).
 - `autogamer/report.py`, `html_report.py` — terminal and HTML leaderboard reports.
 - `autogamer/human_ratings.py` — rating normalization/summaries and ridge calibration.
 - `autogamer/cli.py` — program-only commands plus explicit legacy migration tools. Key commands: `list-builtins`, `validate`, `eval`, `benchmark`, `search`, `verify`, `report`, `show`, `play`, `replay`, `rate`, `calibrate`, `import-ruleset`, `migrate-run`.
-- Useful recent CLI flags: `--trainer q|alphazero`, `--search-sims`, `--eval-search-sims`, `--search-eval-games`, `--novelty-prob`, `--novelty-weight`, `--coverage-prob`, `--crossover-prob`, `--module-mutation-prob`, `--module-crossover-prob`, `--islands`, `--migration-*`, `--island-selection`.
+- Useful recent CLI flags: `--trainer q|alphazero`, `--search-sims`, `--eval-search-sims`, `--search-eval-games`, `--novelty-prob`, `--novelty-weight`, `--coverage-prob`, `--crossover-prob`, `--module-mutation-prob`, `--module-crossover-prob`, `--islands`, `--migration-*`, `--island-selection`, `--device auto|cpu|cuda[:N]|mps|xpu|dml[:N]`, `--channels C`, `--emb E`, `--hidden H`, `--qk-dim Q`, `--max-special-share F`, `--verify-special N`, `--verify-special-threshold X` (search), plus `autogamer devices [DEVICE]` and `autogamer audit <run_dir> [--json] [--out FILE]`. Topology mutation operators: `topology` (square↔hex↔graph preserving compatible rules), `graph_edges`, `graph_terminals`; graph-line and piece movement deferred.
 
 ### Legacy boundary
 
@@ -109,11 +112,16 @@ Supported rule features:
 - `tests/test_backlog.py` — territory, push/swap, action points, cooldown/uses, phased objectives + JS parity.
 - `tests/test_alphazero.py` — MCTS/AZ trainer/search verification/planning.
 - `tests/test_search.py`, `tests/test_mutation_coverage.py` — islands, novelty/coverage/archive, module mutation/crossover, macro operators.
-- `tests/test_play_page.py`, `tests/test_engine.py`, `tests/test_go.py`, `tests/test_piece_eval.py` — player/engine/family coverage.
+- `tests/test_play_page.py`, `tests/test_play_model.py`, `tests/test_engine.py`, `tests/test_go.py`, `tests/test_piece_eval.py` - player/model-export/engine/family coverage.
+- `tests/test_device.py` - device auto-selection order, DirectML stub resolution/names, CPU training device/checkpoint portability, eval device metadata, cache fingerprint device sensitivity, `devices`/`--device` CLI validation, and `--channels/--emb/--hidden/--qk-dim` parsing/override propagation into saved checkpoints.
+- `tests/test_audit.py` - `audit` report/CLI smoke on a tiny search run (plus audit-v2 metrics exercised on long runs).
+- Long runs retained locally (gitignored): `runs/audit-long/before` and `runs/audit-long/after`, with audit outputs `audit.txt`/`audit.json`; `docs/audit-long.md` has the comparison table and trade-off notes. The after top game `5d4188a854294470` (full 0.977, reduced piece profile) verified at **0.523** (delta −0.454, not interesting): depth .217 vs 1.0, balance .376 vs 1.0 (X 18.5% / O 79.8% strong-play), skill band 0 (61.9% win rate); verified record + cache retained. `main()` now sets stream `errors="replace"` to avoid cp1252 `UnicodeEncodeError` in verify/report output.
+- `tests/test_topology.py` - hex/graph engine rules, Python↔JS parity (line, custodian, Go, graph connect/group/Go), validation restrictions, topology scalars, topology/graph mutation operators, play-page rendering; `test_play_model.py` also checks JS model feature/logit parity for hex and graph.
 
 ## Known limitations / good next steps
 
-1. **Trained-model play page**: export saved checkpoint (`models/*.pt`) and reimplement network inference in browser (or local server), including rule context/feature parity. Currently play page bot is heuristic.
+9. **GPU / DirectML validation**: validated on a real AMD Radeon RX 5700 XT (Windows 11) using a separate Python 3.12 env `.venv-dml` with `torch==2.4.1`, `torch-directml==0.2.5.dev240914`, `numpy<2` (torch-directml has no Python 3.13/3.14 wheels, so the main `.venv` stays Python 3.14 CPU). `autogamer devices`, `eval --device dml`, `eval` with auto→dml, 2-worker search (workers each resolve DML), checkpoints and play-page export all worked. DirectML train uses `_DirectMLAdam` in `train.py` to avoid PyTorch Adam's unsupported `lerp_` CPU fallback. **Benchmark:** pure training steps (8×8, batch 256, 1 CPU thread) are 2.9×–45.8× faster on DML for 32–256 channels (39→13.6 ms at 32ch; 861→18.8 ms at 256ch). End-to-end Q training is capped by CPU rollouts: `tic_tac_toe` 8 rounds×128 games×24 updates is 4.55s CPU vs 5.03s DML at 48ch, 7.30 vs 5.23 at 96ch, 10.34 vs 5.13 at 128ch, 18.69 vs 5.33 at 192ch; `simple_chess` (4×8×12) 7.44 vs 4.44 at 64ch and 13.85 vs 4.51 at 128ch. Crossover ≈90+ channels on small boards (~64 on chess); current default 32/48ch profiles stay CPU-optimal, so DML is best for larger custom networks. On Linux AMD use ROCm (shows up as `cuda`).
+1. **Trained-model play page follow-ups**: checkpoint export, auto-detection and JS inference are implemented (greedy raw policy, matching the arena). Possible next steps: optional MCTS/search-strength play in browser, sampling/temperature UI, showing value estimates or policy confidence, or an explicit `export-model` command; the static `web/index.html` showcase page is still heuristic-only.
 2. **AlphaZero / search evaluation tuning**: AZ is optional and slower/not default; `search_eval_sims` pass exists but benchmark/calibrate `planning` weight and verified defaults; consider MCTS arena agents for finalists only.
 3. **Human feedback loop**: ratings are manual/post-hoc ridge calibration; no active playtest queue or pairwise preference model integrated into search.
 4. **Grammar extensions still open**: hex/graph/arbitrary topologies, chance/hidden information, arbitrary general trigger scripting, per-turn place-then-move tempo distinct from phase-based mode, richer scoring/territory, more complex resource/ability mechanics.
@@ -121,6 +129,7 @@ Supported rule features:
 6. **Mutation/search coverage**: recent work added goal/phase/macro operators, module mutation/crossover, rarity coverage selection and `coverage` reporting. Still fixed vocabulary; next useful steps are coverage-driven operator weights, richer module recombination, family conversion preserving mechanics, and longer empirical coverage audits.
 7. **Islands**: single-machine subpopulations only; no distributed search; migration topology/tuning is basic.
 8. **Criteria**: weights/threshold calibrated heuristically on builtins; human-rating datasets are sparse and linear calibration is simple.
+10. **Topology deferred work**: hex canonical symmetry reduction (D6) and graph canonical labeling are disabled; graph `line` objectives, graph sliding moves/custodian/flip, piece mode on hex/graph, gravity on hex, and initial checker/corners on non-square are deferred. Graph uses the grid-embedded layout + scalar topology bits (no GNN). `_op_resize` does not yet preserve graph edges (validation rejects; resize returns None on graph).
 
 ## Starting the next OpenCode session elsewhere
 

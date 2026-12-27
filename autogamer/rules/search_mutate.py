@@ -37,6 +37,37 @@ def program_is_valid(program: dict[str, Any]) -> bool:
         return False
 
 
+def program_quick_viable(program: dict[str, Any]) -> bool:
+    """Cheap pre-evaluation filter matching the deterministic validation gates.
+
+    Rejects programs whose initial position is already terminal, has no legal
+    actions, or lets the first player win immediately, without sampling random
+    playouts.  Full validation still runs in the evaluation worker.
+    """
+    try:
+        from autogamer.engine.game import (
+            ONGOING,
+            compile_rules,
+            initial_state,
+            legal_actions,
+            step,
+        )
+
+        compiled = compile_rules(program)
+        st = initial_state(compiled)
+        if st.result != ONGOING:
+            return False
+        actions = legal_actions(compiled, st)
+        if not actions:
+            return False
+        for a in actions:
+            if step(compiled, st, a).result == 0:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def program_from_record(record: dict[str, Any]) -> dict[str, Any]:
     """Extract canonical program from an evaluation record."""
     if record.get("program") is None:
@@ -73,6 +104,8 @@ def propose_program_mutation(
                     continue
             if structural_program_errors(cand):
                 continue
+            if not program_quick_viable(cand):
+                continue
             return cand, ["module"]
         res = propose_program_base_mutation(
             p0,
@@ -88,6 +121,8 @@ def propose_program_mutation(
         if program_hash(cand) == h0:
             continue
         if structural_program_errors(cand):
+            continue
+        if not program_quick_viable(cand):
             continue
         return cand, list(ops)
     return None
@@ -111,6 +146,8 @@ def propose_program_recombination(
         return None
     if structural_program_errors(cand):
         return None
+    if not program_quick_viable(cand):
+        return None
     return cand
 
 
@@ -132,6 +169,8 @@ def propose_program_module_recombination(
         return None
     if structural_program_errors(cand):
         return None
+    if not program_quick_viable(cand):
+        return None
     return cand
 
 
@@ -140,6 +179,7 @@ __all__ = [
     "program_family",
     "program_from_record",
     "program_is_valid",
+    "program_quick_viable",
     "program_summary",
     "propose_program_mutation",
     "propose_program_module_recombination",

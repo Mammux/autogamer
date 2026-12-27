@@ -91,6 +91,8 @@ def player_spec(
     expr: dict[str, Any] | None = None,
     goal_cells: tuple[int, ...] | list[int] = (),
     goal_mode: str = "all",
+    connect_from: tuple[int, ...] | list[int] | None = None,
+    connect_to: tuple[int, ...] | list[int] | None = None,
 ) -> dict[str, Any]:
     dirs = list(directions)
     if win_type == "line":
@@ -127,6 +129,10 @@ def player_spec(
     if win_type == "goal":
         out["goal_cells"] = sorted({int(c) for c in goal_cells})
         out["goal_mode"] = str(goal_mode)
+    if connect_from is not None:
+        out["connect_from"] = sorted({int(c) for c in connect_from})
+    if connect_to is not None:
+        out["connect_to"] = sorted({int(c) for c in connect_to})
     return out
 
 
@@ -135,6 +141,10 @@ def build_program(
     width: int = 3,
     height: int = 3,
     blocked: tuple[int, ...] | list[int] = (),
+    topology: str = "square",
+    edges: tuple[Any, ...] | list[Any] = (),
+    connect_from: tuple[int, ...] | list[int] | None = None,
+    connect_to: tuple[int, ...] | list[int] | None = None,
     win_type: str = "line",
     k: int = 3,
     directions: tuple[str, ...] | list[str] = DIRECTIONS,
@@ -177,6 +187,8 @@ def build_program(
         expr=expr,
         goal_cells=goal_cells,
         goal_mode=goal_mode,
+        connect_from=connect_from,
+        connect_to=connect_to,
     )
     specs = [dict(shared), dict(shared)]
     if p0_rules is not None:
@@ -246,14 +258,21 @@ def build_program(
     if phase_objectives is not None:
         for spec in specs:
             spec["phase_objectives"] = deepcopy(phase_objectives)
+    board: dict[str, Any] = {
+        "width": int(width),
+        "height": int(height),
+        "blocked": sorted(int(c) for c in blocked),
+    }
+    if str(topology) != "square":
+        board["topology"] = str(topology)
+    if edges:
+        board["edges"] = sorted(
+            [[min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1]))] for e in edges]
+        )
     base = {
         "schema": "autogamer.rule-ir",
         "version": 2,
-        "board": {
-            "width": int(width),
-            "height": int(height),
-            "blocked": sorted(int(c) for c in blocked),
-        },
+        "board": board,
         "setup": setup,
         "players": specs,
     }

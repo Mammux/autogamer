@@ -19,8 +19,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from autogamer.rules.geometry import (
+    BoardTopology,
     has_connection,
+    has_connection_cells,
     has_group,
+    has_group_adj,
     has_line,
     line_window_masks_wh,
     ortho_neighbors,
@@ -100,6 +103,9 @@ class CompiledRules:
         "max_turns",
         "repetition_limit",
         "has_movement",
+        "topology",
+        "topology_obj",
+        "connect_custom",
         "ortho_nbrs",
         "king_nbrs",
         "king_nbr_masks",
@@ -161,6 +167,21 @@ class CompiledRules:
             self.blocked_mask |= 1 << c
         self.unblocked_mask = ((1 << n) - 1) & ~self.blocked_mask
         self.cell_bits = tuple(1 << c for c in range(n))
+        self.topology_obj = BoardTopology(
+            w,
+            h,
+            self.blocked_cells,
+            str(board.get("topology", "square") or "square"),
+            board.get("edges") or (),
+        )
+        self.topology = self.topology_obj.topology
+        raw_players = program.get("players") or []
+        self.connect_custom = tuple(
+            self.topology_obj.connection_sets(
+                pl, raw_players[pl] if pl < len(raw_players) else None
+            )
+            for pl in (0, 1)
+        )
         region_masks = []
         for region in setup.get("regions") or []:
             mask = 0
@@ -174,10 +195,10 @@ class CompiledRules:
         spec0, spec1 = program_players(program)
         self.specs = (spec0, spec1)
         self.line_masks = (
-            line_window_masks_wh(w, h, self.blocked_cells, spec0.k, spec0.directions)
+            self.topology_obj.line_window_masks(spec0.k, spec0.directions)
             if spec0.win_type == "line"
             else (),
-            line_window_masks_wh(w, h, self.blocked_cells, spec1.k, spec1.directions)
+            self.topology_obj.line_window_masks(spec1.k, spec1.directions)
             if spec1.win_type == "line"
             else (),
         )
@@ -308,20 +329,8 @@ class CompiledRules:
             spec.movement is not None for spec in self.specs
         )
 
-        self.ortho_nbrs = tuple(tuple(ortho_neighbors(c, w, h)) for c in range(n))
-        king_nbrs = []
-        for c in range(n):
-            x, y = c % w, c // w
-            nb = []
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    if dx == 0 and dy == 0:
-                        continue
-                    nx, ny = x + dx, y + dy
-                    if 0 <= nx < w and 0 <= ny < h:
-                        nb.append(ny * w + nx)
-            king_nbrs.append(tuple(nb))
-        self.king_nbrs = tuple(king_nbrs)
+        self.ortho_nbrs = self.topology_obj.neighbors
+        self.king_nbrs = self.topology_obj.king_neighbors
         kms = []
         for c in range(n):
             m = 0
@@ -339,14 +348,15 @@ class CompiledRules:
                 nbrs = self.ortho_nbrs if mv == "step" else self.king_nbrs
                 self.move_tables[mv] = ("nbrs", nbrs)
             elif mv in ("slide", "queen"):
-                dirs = _ORTHO_DIRS if mv == "slide" else _KING_DIRS
-                rays = tuple(tuple(ray_cells(c, w, h, list(dirs))) for c in range(n))
+                rays = (
+                    self.topology_obj.axis_rays
+                    if mv == "slide"
+                    else self.topology_obj.king_rays
+                )
                 self.move_tables[mv] = ("rays", rays)
             elif mv == "any":
                 self.move_tables[mv] = ("any", None)
-        self.capture_rays = tuple(
-            tuple(ray_cells(c, w, h, list(_ORTHO_DIRS))) for c in range(n)
-        )
+        self.capture_rays = self.topology_obj.axis_rays
         self.swap_action = n + n * n
         # Go reuses the spare swap slot as its pass action.
         self.pass_action = self.swap_action if self.go_mode else -1
@@ -761,6 +771,23 @@ def _piece_legal_actions(compiled: CompiledRules, state: State) -> list[int]:
                         if a not in seen:
                             seen.add(a)
                             acts.append(a)
+    effects_p = compiled.piece_move_effects[player] if compiled.piece_move_effects else {}
+    if effects_p:
+        filtered_acts: list[int] = []
+        for a in acts:
+            src = (a - n) // n
+            t_here = -1
+            for ti, bb in enumerate(own_pieces):
+                if bb & (1 << src):
+                    t_here = ti
+                    break
+            eff = effects_p.get(t_here * compiled.action_space + a)
+            if eff is not None and eff[0] == "push":
+                pc = eff[1]
+                if pc is None or pc == src or (occupied & (1 << pc)):
+                    continue
+            filtered_acts.append(a)
+        acts = filtered_acts
     legality_other = [
         l
         for l in getattr(compiled, "legality_plan", [])
@@ -1204,25 +1231,32 @@ def _has_win(
     if len(entries) == 1 and fast is not None and int(fast.get("player", player)) == player:
         kind = fast.get("kind")
         if kind == "line":
-            masks = line_window_masks_wh(
-                compiled.w,
-                compiled.h,
-                compiled.blocked_cells,
+            masks = compiled.topology_obj.line_window_masks(
                 int(fast.get("k", 3)),
                 tuple(fast.get("directions") or ()),
             )
             return has_line(board, masks)
         if kind == "group":
-            return has_group(
-                board, int(fast.get("k", 3)), compiled.w, compiled.h, bool(fast.get("diagonal"))
-            )
+            diag = bool(fast.get("diagonal")) and compiled.topology == "square"
+            nbrs = compiled.king_nbrs if diag else compiled.ortho_nbrs
+            return has_group_adj(board, int(fast.get("k", 3)), nbrs)
         if kind == "connect":
-            w = compiled.w
-            # generic edge connection primitive via runtime to honour arbitrary edges
-            if fast.get("source") == "top" and fast.get("target") == "bottom" and player == 0:
-                return has_connection(board, compiled.w, compiled.h, player)
-            if fast.get("source") == "left" and fast.get("target") == "right" and player == 1:
-                return has_connection(board, compiled.w, compiled.h, player)
+            src = str(fast.get("source") or "")
+            tgt = str(fast.get("target") or "")
+            default_pair = ("top", "bottom") if player == 0 else ("left", "right")
+            raw_spec = None
+            if player < len(compiled.program.get("players") or []):
+                raw_spec = compiled.program["players"][player]
+            has_custom = bool(
+                raw_spec
+                and (raw_spec.get("connect_from") is not None or raw_spec.get("connect_to") is not None)
+            )
+            if has_custom and (src, tgt) == default_pair:
+                starts, targets = compiled.connect_custom[player]
+            else:
+                starts = compiled.topology_obj.edge_cells(src)
+                targets = compiled.topology_obj.edge_cells(tgt)
+            return has_connection_cells(board, starts, targets, compiled.ortho_nbrs)
         if kind == "goal":
             cells = tuple(int(c) for c in (fast.get("cells") or ()))
             if not cells:

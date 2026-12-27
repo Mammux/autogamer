@@ -15,6 +15,7 @@ import numpy as np
 
 from .complexity import program_complexity
 from .expr import call, canonical_expr, const, validate_expr, var
+from .geometry import HEX_AXES
 from .program import canonical_program, compile_program, program_hash
 from .program_modules import ProgramPlayer, program_players, sync_program_modules
 from .program_mutate import (
@@ -119,6 +120,176 @@ def _family(program: dict[str, Any]) -> str:
     if mode == "pieces" or setup.get("pieces"):
         return "pieces"
     return "classic"
+
+
+def _board_topology(board: dict[str, Any]) -> str:
+    return str(board.get("topology", "square") or "square")
+
+
+def _boundary_terminals(board: dict[str, Any], player: int) -> tuple[list[int], list[int]]:
+    w, h = int(board["width"]), int(board["height"])
+    blocked = {int(c) for c in board.get("blocked", [])}
+    if player == 0:
+        src = [x for x in range(w) if x not in blocked]
+        tgt = [(h - 1) * w + x for x in range(w) if (h - 1) * w + x not in blocked]
+    else:
+        src = [y * w for y in range(h) if y * w not in blocked]
+        tgt = [y * w + (w - 1) for y in range(h) if y * w + (w - 1) not in blocked]
+    return src, tgt
+
+
+def _grid_graph_edges(w: int, h: int, blocked: set[int], rng: np.random.Generator):
+    edges: set[tuple[int, int]] = set()
+    open_cells = [c for c in range(w * h) if c not in blocked]
+    if len(open_cells) < 4:
+        return None
+    for c in open_cells:
+        x, y = c % w, c // w
+        if x + 1 < w and c + 1 not in blocked:
+            edges.add((c, c + 1))
+        if y + 1 < h and c + w not in blocked:
+            edges.add((c, c + w))
+    # occasionally add chords to enrich graph adjacency
+    if rng.random() < 0.5:
+        for _ in range(int(rng.integers(1, 3))):
+            a, b = int(_pick(rng, open_cells)), int(_pick(rng, open_cells))
+            if a != b:
+                edges.add((min(a, b), max(a, b)))
+    return sorted(edges)
+
+
+def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator):
+    board = base["board"]
+    setup = base["setup"]
+    specs = base["players"]
+    family = _family(base)
+    if target == "square":
+        board.pop("topology", None)
+        board.pop("edges", None)
+        return _finish(base)
+    if family == "pieces":
+        return None
+    if setup.get("initial", "none") != "none":
+        return None
+    board["topology"] = target
+    if target != "graph":
+        board.pop("edges", None)
+    n = int(board["width"]) * int(board["height"])
+    unblocked = n - len(set(int(c) for c in board.get("blocked", [])))
+    for pl_idx, spec in enumerate(specs):
+        if spec.get("placement") == "gravity":
+            spec["placement"] = "any"
+        spec["group_diagonal"] = False
+        wt = spec.get("win_type")
+        if target == "hex":
+            if wt == "line":
+                dirs = [d for d in (spec.get("directions") or []) if d in HEX_AXES]
+                spec["directions"] = sorted(set(dirs)) if dirs else [str(_pick(rng, list(HEX_AXES)))]
+        elif target == "graph":
+            if wt == "line":
+                if unblocked < 3:
+                    return None
+                spec["win_type"] = "group"
+                spec["k"] = max(3, min(int(spec.get("k", 3)), unblocked))
+                spec["directions"] = []
+            if spec.get("movement") in ("slide", "queen"):
+                spec["movement"] = "step"
+            if spec.get("capture") in ("custodian", "flip"):
+                spec["capture"] = None
+            if wt == "connect" and (
+                spec.get("connect_from") is None or spec.get("connect_to") is None
+            ):
+                src, tgt = _boundary_terminals(board, pl_idx)
+                if not src or not tgt:
+                    return None
+                spec["connect_from"] = src
+                spec["connect_to"] = tgt
+        for po in spec.get("phase_objectives") or []:
+            if not isinstance(po, dict):
+                continue
+            pwt = po.get("win_type")
+            if target == "hex" and pwt == "line":
+                dirs = [d for d in (po.get("directions") or []) if d in HEX_AXES]
+                po["directions"] = sorted(set(dirs)) if dirs else ["h"]
+            elif target == "graph" and pwt == "line":
+                return None
+            elif target == "graph" and pwt == "connect" and not po.get("connect_from"):
+                src, tgt = _boundary_terminals(board, pl_idx)
+                if not src or not tgt:
+                    return None
+                po["connect_from"] = src
+                po["connect_to"] = tgt
+    if target == "graph":
+        w, h = int(board["width"]), int(board["height"])
+        blocked = set(int(c) for c in board.get("blocked", []))
+        edges = _grid_graph_edges(w, h, blocked, rng)
+        if not edges:
+            return None
+        board["edges"] = [[a, b] for a, b in edges]
+    return _finish(base)
+
+
+def _op_topology(base, rng):
+    board = base.get("board") or {}
+    if _family(base) == "pieces":
+        return None
+    current = _board_topology(board)
+    choices = [t for t in ("square", "hex", "graph", "hex", "graph") if t != current]
+    target = _pick(rng, choices)
+    return _topology_adjust(base, target, rng)
+
+
+def _op_graph_edges(base, rng):
+    board = base["board"]
+    if _board_topology(board) != "graph":
+        return None
+    w, h = int(board["width"]), int(board["height"])
+    blocked = {int(c) for c in board.get("blocked", [])}
+    open_cells = [c for c in range(w * h) if c not in blocked]
+    edges = {tuple(sorted((int(a), int(b)))) for a, b in (board.get("edges") or [])}
+    for _ in range(12):
+        cand = set(edges)
+        op = int(rng.integers(3))
+        if op == 0 and cand:
+            e = _pick(rng, sorted(cand))
+            cand.remove(e)
+        else:
+            non_edges = [
+                (a, b)
+                for i, a in enumerate(open_cells)
+                for b in open_cells[i + 1 :]
+                if (a, b) not in cand
+            ]
+            if not non_edges:
+                continue
+            cand.add(_pick(rng, non_edges))
+        if len(cand) < 1:
+            continue
+        board["edges"] = [[a, b] for a, b in sorted(cand)]
+        finished = _finish(base)
+        if finished is not None:
+            return finished
+    return None
+
+
+def _op_graph_terminals(base, rng):
+    board = base["board"]
+    if _board_topology(board) != "graph":
+        return None
+    specs = base["players"]
+    if not any(s.get("win_type") == "connect" for s in specs):
+        return None
+    n = int(board["width"]) * int(board["height"])
+    open_cells = [c for c in range(n) if c not in set(int(x) for x in board.get("blocked", []))]
+    if len(open_cells) < 4:
+        return None
+    for spec in specs:
+        if spec.get("win_type") != "connect":
+            continue
+        for key in ("connect_from", "connect_to"):
+            k = int(rng.integers(1, min(3, len(open_cells) // 2) + 1))
+            spec[key] = sorted(int(c) for c in rng.choice(open_cells, size=k, replace=False))
+    return _finish(base)
 
 
 def _piece_sane(program: dict[str, Any]) -> bool:
@@ -408,7 +579,10 @@ def _op_directions(base, rng):
     specs = base["players"]
     if specs[0].get("win_type") != "line":
         return _op_win_type(base, rng)
-    d = _pick(rng, DIRECTIONS)
+    topology = _board_topology(base.get("board") or {})
+    if topology == "graph":
+        return None
+    d = _pick(rng, list(HEX_AXES) if topology == "hex" else DIRECTIONS)
     for spec in specs:
         dirs = set(spec.get("directions", []))
         if d in dirs:
@@ -421,6 +595,8 @@ def _op_directions(base, rng):
 
 
 def _op_group_diagonal(base, rng):
+    if _board_topology(base.get("board") or {}) != "square":
+        return None
     specs = base["players"]
     if specs[0].get("win_type") != "group":
         return _op_win_type(base, rng)
@@ -448,7 +624,10 @@ def _op_placement(base, rng):
     if all(s.get("placement") is None for s in specs):
         return _op_mode(base, rng)
     current = specs[0].get("placement")
-    choices = [p for p in PLACEMENTS if p != current]
+    non_square = _board_topology(base.get("board") or {}) != "square"
+    choices = [p for p in PLACEMENTS if p != current and not (non_square and p == "gravity")]
+    if not choices:
+        return None
     p = _pick(rng, choices)
     for spec in specs:
         if spec.get("placement") is not None:
@@ -463,7 +642,13 @@ def _op_movement(base, rng):
     if all(s.get("movement") is None for s in specs):
         return _op_mode(base, rng)
     current = specs[0].get("movement")
-    choices = [m for m in MOVEMENTS if m != current]
+    topology = _board_topology(base.get("board") or {})
+    choices = [
+        m for m in MOVEMENTS
+        if m != current and not (topology == "graph" and m in ("slide", "queen"))
+    ]
+    if not choices:
+        return None
     m = _pick(rng, choices)
     for spec in specs:
         if spec.get("movement") is not None:
@@ -476,7 +661,13 @@ def _op_capture(base, rng):
         return None
     specs = base["players"]
     current = specs[0].get("capture")
-    choices = [c for c in (None,) + CAPTURES if c != current]
+    topology = _board_topology(base.get("board") or {})
+    choices = [
+        c for c in (None,) + CAPTURES
+        if c != current and not (topology == "graph" and c in ("custodian", "flip"))
+    ]
+    if not choices:
+        return None
     c = _pick(rng, choices)
     for spec in specs:
         spec["capture"] = c
@@ -484,6 +675,8 @@ def _op_capture(base, rng):
 
 
 def _op_initial(base, rng):
+    if _board_topology(base.get("board") or {}) != "square":
+        return None
     setup = base["setup"]
     if setup.get("mode") == "place":
         return _op_mode(base, rng)
@@ -1717,6 +1910,8 @@ def _op_convert_family(base, rng):
         return _random_classic_base(w, h, blocked, rng)
     if target == "go":
         return _random_go_base(w, h, blocked, rng)
+    if _board_topology(base.get("board") or {}) != "square":
+        return None
     return _random_piece_base(w, h, blocked, rng)
 
 
@@ -1863,34 +2058,41 @@ def _operators_for(program):
         ("resize", 0.8, _op_resize),
         ("blocked", 0.5, _op_blocked),
         ("max_turns", 0.5, _op_max_turns),
-        ("convert_family", 2.5, _op_convert_family),
+        ("convert_family", 2.0, _op_convert_family),
         ("scoring", 0.5, _op_scoring),
-        ("regions", 0.5, _op_regions),
+        ("regions", 0.8, _op_regions),
         ("action_points", 0.4, _op_action_points),
         ("phases", 0.5, _op_phases),
         ("goal", 0.6, _op_goal),
         ("capture_trigger", 0.4, _op_capture_trigger),
     ]
+    if family != "pieces":
+        base_ops.append(("topology", 0.9, _op_topology))
+    if _board_topology(program.get("board") or {}) == "graph":
+        base_ops += [
+            ("graph_edges", 2.0, _op_graph_edges),
+            ("graph_terminals", 0.8, _op_graph_terminals),
+        ]
     if family == "go":
         base_ops += [
-            ("go_objective", 1.2, _op_go_objective),
-            ("go_komi", 1.0, _op_go_komi),
-            ("go_ko", 0.9, _op_go_ko),
-            ("go_suicide", 0.5, _op_go_suicide),
-            ("go_passes", 0.7, _op_go_passes),
+            ("go_objective", 1.5, _op_go_objective),
+            ("go_komi", 1.2, _op_go_komi),
+            ("go_ko", 1.2, _op_go_ko),
+            ("go_suicide", 0.8, _op_go_suicide),
+            ("go_passes", 0.9, _op_go_passes),
         ]
     elif family == "pieces":
         base_ops += [
-            ("piece_objective", 1.0, _op_piece_objective),
+            ("piece_objective", 1.2, _op_piece_objective),
             ("piece_moves", 2.0, _op_piece_moves),
-            ("promotion", 0.8, _op_promotion),
-            ("displacement", 0.7, _op_displacement),
-            ("resources", 0.6, _op_piece_resources),
-            ("piece_set", 1.2, _op_piece_set),
-            ("piece_layout", 1.8, _op_piece_layout),
+            ("promotion", 1.0, _op_promotion),
+            ("displacement", 1.0, _op_displacement),
+            ("resources", 0.9, _op_piece_resources),
+            ("piece_set", 1.4, _op_piece_set),
+            ("piece_layout", 2.0, _op_piece_layout),
             ("objective_expr", 0.8, _op_piece_expr),
             ("asymmetric", 0.6, _op_asymmetric),
-            ("check_toggle", 0.5, _op_check_toggle),
+            ("check_toggle", 0.8, _op_check_toggle),
             ("macro_pieces", 0.35, _op_macro_pieces),
         ]
     else:

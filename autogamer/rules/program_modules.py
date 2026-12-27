@@ -27,6 +27,8 @@ class ProgramPlayer:
     expr: dict[str, Any] | None = None
     goal_cells: tuple[int, ...] = ()
     goal_mode: str = "all"
+    connect_from: tuple[int, ...] | None = None
+    connect_to: tuple[int, ...] | None = None
 
 
 def program_players(program: dict[str, Any]) -> tuple[ProgramPlayer, ProgramPlayer]:
@@ -46,6 +48,16 @@ def program_players(program: dict[str, Any]) -> tuple[ProgramPlayer, ProgramPlay
                 expr=spec.get("expr"),
                 goal_cells=tuple(int(c) for c in (spec.get("goal_cells") or ())),
                 goal_mode=str(spec.get("goal_mode", "all")),
+                connect_from=(
+                    tuple(int(c) for c in spec["connect_from"])
+                    if spec.get("connect_from") is not None
+                    else None
+                ),
+                connect_to=(
+                    tuple(int(c) for c in spec["connect_to"])
+                    if spec.get("connect_to") is not None
+                    else None
+                ),
             )
         )
     while len(out) < 2:
@@ -162,8 +174,13 @@ def program_summary(program: dict[str, Any]) -> str:
 
     if mode == "go":
         obj_bits = "" if win_type == "area" else f" objective={win_type}"
+        topo_bit = (
+            f" topology={str(board.get('topology', 'square'))}"
+            if str(board.get("topology", "square")) != "square"
+            else ""
+        )
         return (
-            f"{w}x{h} area-score-Go komi={float(setup.get('komi', 0.0)):g} ko={setup.get('ko_rule', 'simple')} "
+            f"{w}x{h}{topo_bit} area-score-Go komi={float(setup.get('komi', 0.0)):g} ko={setup.get('ko_rule', 'simple')} "
             f"suicide={'allowed' if setup.get('allow_suicide') else 'forbidden'} "
             f"passes={setup.get('passes_to_end', 2)}{obj_bits} max_turns={setup.get('max_turns', 2 * w * h)}"
         )
@@ -196,6 +213,11 @@ def program_summary(program: dict[str, Any]) -> str:
             f"start={len(setup.get('initial_pieces') or [])} mode=pieces{check}{promo_text}{res_text}{ap_text} max_turns={setup.get('max_turns', 2 * w * h)}"
         )
     bits = [f"{w}x{h}"]
+    topology = str(board.get("topology", "square") or "square")
+    if topology != "square":
+        bits.append(f"topology={topology}")
+        if topology == "graph":
+            bits.append(f"edges={len(board.get('edges') or [])}")
     if blocked:
         bits.append(f"{len(blocked)} blocked")
     if win_type == "line":
@@ -203,7 +225,11 @@ def program_summary(program: dict[str, Any]) -> str:
     elif win_type == "group":
         bits.append(f"group>={s0.get('k', 3)}{'(8)' if s0.get('group_diagonal') else '(4)'}")
     elif win_type == "connect":
-        bits.append("connect(X top-bottom, O left-right)")
+        custom = any(
+            spec.get("connect_from") is not None or spec.get("connect_to") is not None
+            for spec in (s0, s1)
+        )
+        bits.append("connect(custom terminals)" if custom else "connect(X top-bottom, O left-right)")
     elif win_type == "expr":
         bits.append(f"expr-goal[{describe_expr(s0.get('expr')) if s0.get('expr') else 'missing'}]")
     elif win_type == "goal":

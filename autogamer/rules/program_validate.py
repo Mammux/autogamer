@@ -9,9 +9,13 @@ import numpy as np
 
 from .expr import canonical_expr, call, const, not_, validate_expr, var
 from .geometry import (
+    BoardTopology,
+    HEX_AXES,
     group_components_wh,
     has_connection,
+    has_connection_cells,
     has_group,
+    has_group_adj,
     has_line,
     line_window_masks_wh,
 )
@@ -94,20 +98,35 @@ def _objective_errors(
     h: int,
     blocked: set[int],
     errs: list[str],
+    topo: Any = None,
+    player: int = 0,
 ) -> None:
     wt = spec.get("win_type")
     n = w * h
     unblocked = n - len(blocked)
+    topo_name = getattr(topo, "topology", "square") if topo is not None else "square"
     if wt == "line":
+        if topo_name == "graph":
+            errs.append(f"{label}: line objective is not supported on graph boards")
+            return
         k = int(spec.get("k", 3))
         dirs = tuple(spec.get("directions") or ())
+        allowed = set(HEX_AXES) if topo_name == "hex" else set(DIRECTIONS)
         if not dirs:
             errs.append(f"{label}: line objective needs at least one direction")
+        bad_dirs = [d for d in dirs if d not in allowed]
+        if bad_dirs:
+            errs.append(f"{label}: invalid directions {bad_dirs!r} for {topo_name} topology")
         if k < 3:
             errs.append(f"{label}: line k must be >= 3")
         if k > max(w, h):
             errs.append(f"{label}: line k larger than the board")
-        if not errs and not line_window_masks_wh(w, h, blocked, k, dirs):
+        masks = (
+            topo.line_window_masks(k, dirs)
+            if topo is not None and not bad_dirs
+            else line_window_masks_wh(w, h, blocked, k, dirs) if topo_name == "square" else ()
+        )
+        if not bad_dirs and not masks:
             errs.append(f"{label}: no unblocked line window exists")
     elif wt == "group":
         k = int(spec.get("k", 3))
@@ -117,15 +136,57 @@ def _objective_errors(
             errs.append(f"{label}: group k larger than available cells")
         if k <= unblocked:
             diag = bool(spec.get("group_diagonal", False))
-            if not any(len(c) >= k for c in group_components_wh(w, h, blocked, diag)):
+            if topo is not None:
+                nbrs = topo.king_neighbors if diag and topo_name == "square" else topo.neighbors
+                seen: set[int] = set()
+                largest = 0
+                for c in range(n):
+                    if c in blocked or c in seen:
+                        continue
+                    stack = [c]
+                    seen.add(c)
+                    size = 0
+                    while stack:
+                        cur = stack.pop()
+                        size += 1
+                        for nb in nbrs[cur]:
+                            if nb not in blocked and nb not in seen:
+                                seen.add(nb)
+                                stack.append(nb)
+                    largest = max(largest, size)
+                if largest < k:
+                    errs.append(f"{label}: no connected group of size k can exist")
+            elif not any(len(c) >= k for c in group_components_wh(w, h, blocked, diag)):
                 errs.append(f"{label}: no connected group of size k can exist")
     elif wt == "connect":
-        top = any(c not in blocked for c in range(w))
-        bottom = any((h - 1) * w + x not in blocked for x in range(w))
-        left = any(y * w not in blocked for y in range(h))
-        right = any(y * w + (w - 1) not in blocked for y in range(h))
-        if not (top and bottom and left and right):
-            errs.append(f"{label}: connect objective needs open cells on all four edges")
+        has_custom = spec.get("connect_from") is not None or spec.get("connect_to") is not None
+        if has_custom:
+            for key in ("connect_from", "connect_to"):
+                cells_c = spec.get(key)
+                if cells_c is None:
+                    continue
+                if not isinstance(cells_c, (list, tuple)) or not cells_c:
+                    errs.append(f"{label}: {key} must be a non-empty cell list")
+                    continue
+                if len(set(int(c) for c in cells_c)) != len(cells_c):
+                    errs.append(f"{label}: duplicate cells in {key}")
+                for c in cells_c:
+                    ci = int(c)
+                    if not (0 <= ci < n):
+                        errs.append(f"{label}: {key} cell {ci} out of range")
+                    elif ci in blocked:
+                        errs.append(f"{label}: {key} cell {ci} is blocked")
+        elif topo_name == "graph":
+            errs.append(
+                f"{label}: graph connect objective needs explicit connect_from and connect_to cells"
+            )
+        else:
+            top = any(c not in blocked for c in range(w))
+            bottom = any((h - 1) * w + x not in blocked for x in range(w))
+            left = any(y * w not in blocked for y in range(h))
+            right = any(y * w + (w - 1) not in blocked for y in range(h))
+            if not (top and bottom and left and right):
+                errs.append(f"{label}: connect objective needs open cells on all four edges")
     elif wt == "goal":
         cells = spec.get("goal_cells")
         mode = str(spec.get("goal_mode", "all"))
@@ -234,6 +295,62 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         errs.append("duplicate blocked cells")
     if len(blocked) > n - 4:
         errs.append("too many blocked cells")
+    topology = str(board.get("topology", "square") or "square").lower()
+    if topology not in ("square", "hex", "graph"):
+        errs.append(f"unknown topology {topology!r}")
+        topology = "square"
+    raw_edges = board.get("edges") or []
+    edges: list[tuple[int, int]] = []
+    if topology == "graph":
+        if not isinstance(raw_edges, list) or len(raw_edges) < 1:
+            errs.append("graph topology needs a non-empty list of edges")
+        else:
+            seen_edges: set[tuple[int, int]] = set()
+            deg = [0] * n
+            for edge in raw_edges:
+                if not isinstance(edge, (list, tuple)) or len(edge) != 2:
+                    errs.append("graph edges must be [a, b] cell pairs")
+                    continue
+                try:
+                    a, b = int(edge[0]), int(edge[1])
+                except (TypeError, ValueError):
+                    errs.append("graph edge cells must be integers")
+                    continue
+                if not (0 <= a < n and 0 <= b < n):
+                    errs.append("graph edge cell out of range")
+                    continue
+                if a == b:
+                    errs.append("graph edge cannot be a self-loop")
+                    continue
+                if a in blocked or b in blocked:
+                    errs.append("graph edge touches a blocked cell")
+                    continue
+                key_e = (min(a, b), max(a, b))
+                if key_e in seen_edges:
+                    errs.append(f"duplicate graph edge {list(key_e)}")
+                    continue
+                seen_edges.add(key_e)
+                edges.append(key_e)
+                deg[a] += 1
+                deg[b] += 1
+            open_cells = [c for c in range(n) if c not in blocked]
+            for c in open_cells:
+                if deg[c] == 0:
+                    errs.append(f"graph cell {c} is isolated (no edges)")
+            if open_cells and not errs:
+                topo_check = BoardTopology(w, h, blocked, "graph", edges)
+                reach = {open_cells[0]}
+                stack = [open_cells[0]]
+                while stack:
+                    cur = stack.pop()
+                    for nb in topo_check.neighbors[cur]:
+                        if nb not in reach and nb not in blocked:
+                            reach.add(nb)
+                            stack.append(nb)
+                if len(reach) != len(open_cells):
+                    errs.append("graph topology must be connected")
+    elif raw_edges:
+        errs.append("edges are only valid with topology=graph")
     mode = str(setup.get("mode", "place"))
     initial = str(setup.get("initial", "none"))
     if mode not in MODES:
@@ -245,6 +362,12 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
     errs.extend(_regions_errors(setup, w, h, blocked))
     if errs:
         return errs
+    topo = BoardTopology(w, h, blocked, topology, edges)
+    if topology != "square":
+        if mode == "pieces" or setup.get("pieces"):
+            errs.append("piece mode is only supported on square boards")
+        if initial != "none":
+            errs.append("initial setups are only supported on square boards")
     s0 = _player_values(players, 0)
     s1 = _player_values(players, 1)
     if any(spec.get("win_type") == "territory" for spec in (s0, s1)) and not setup.get("regions"):
@@ -320,7 +443,10 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                     if pwt not in ("line", "group", "connect", "expr", "goal", "royal"):
                         errs.append(f"{label}: phase_objectives[{pi}] unsupported win_type {pwt!r}")
                     elif pwt != "royal":
-                        _objective_errors(f"{label}.phase[{pi}]", pspec, w, h, blocked, errs)
+                        _objective_errors(
+                            f"{label}.phase[{pi}]", pspec, w, h, blocked, errs,
+                            topo=topo, player=0 if label == "X" else 1,
+                        )
     if phases and not any_phase_objs:
         errs.append("setup.phases requires phase_objectives for both players")
 
@@ -432,7 +558,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         if s0.get("win_type") not in ("area", "line", "group", "majority", "territory"):
             errs.append(f"unknown Go objective {s0.get('win_type')!r}")
         elif s0.get("win_type") in ("line", "group"):
-            _objective_errors("Go", s0, w, h, blocked, errs)
+            _objective_errors("Go", s0, w, h, blocked, errs, topo=topo, player=0)
         return errs
 
     if mode == "pieces" or setup.get("pieces"):
@@ -450,7 +576,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         if s0.get("expr") is not None and s0.get("win_type") != "expr":
             errs.append("expr field is only valid with win_type=expr")
         if s0.get("win_type") in ("line", "group", "connect", "expr", "goal", "territory"):
-            _objective_errors("piece", s0, w, h, blocked, errs)
+            _objective_errors("piece", s0, w, h, blocked, errs, topo=topo, player=0)
         ids: list[str] = []
         royal_ids: set[str] = set()
         pieces = setup.get("pieces") or []
@@ -612,9 +738,20 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append(f"{label}: unknown movement {spec.get('movement')!r}")
         if spec.get("capture") is not None and spec.get("capture") not in CAPTURES:
             errs.append(f"{label}: unknown capture {spec.get('capture')!r}")
+        allowed_dirs = set(HEX_AXES) if topology == "hex" else set(DIRECTIONS)
         for d in spec.get("directions") or []:
-            if d not in DIRECTIONS:
-                errs.append(f"{label}: unknown direction in {spec.get('directions')!r}")
+            if d not in allowed_dirs:
+                errs.append(f"{label}: unknown direction {d!r} for {topology} topology")
+        if topology != "square":
+            if spec.get("placement") == "gravity":
+                errs.append(f"{label}: gravity placement is only supported on square boards")
+            if spec.get("group_diagonal"):
+                errs.append(f"{label}: group_diagonal is only supported on square boards")
+        if topology == "graph":
+            if spec.get("movement") in ("slide", "queen"):
+                errs.append(f"{label}: movement rule {spec.get('movement')!r} is not supported on graph boards")
+            if spec.get("capture") in ("custodian", "flip"):
+                errs.append(f"{label}: capture {spec.get('capture')!r} is not supported on graph boards")
     if errs:
         return errs
     if s0.get("win_type") in ("royal", "area") or s1.get("win_type") in ("royal", "area"):
@@ -649,8 +786,8 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         errs.append("mode=move needs initial stones")
     if errs:
         return errs
-    for label, spec in (("X", s0), ("O", s1)):
-        _objective_errors(label, spec, w, h, blocked, errs)
+    for idx, (label, spec) in enumerate((("X", s0), ("O", s1))):
+        _objective_errors(label, spec, w, h, blocked, errs, topo=topo, player=idx)
     if errs:
         return errs
     if initial == "corners":

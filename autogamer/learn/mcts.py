@@ -23,6 +23,7 @@ from autogamer.engine.game import (
     legal_actions,
     step,
 )
+from .device import model_device
 from .features import batch_features
 
 
@@ -142,9 +143,12 @@ def run_mcts(
         return roots
 
     model.eval()
+    dev = model_device(model)
     x, s = batch_features(compiled, [roots[i].state for i in active_roots])
     with torch.no_grad():
-        logits, _values = model(torch.from_numpy(x), torch.from_numpy(s))
+        logits, _values = model(
+            torch.from_numpy(x).to(dev), torch.from_numpy(s).to(dev)
+        )
     logits_np = logits.cpu().numpy()
     for k, i in enumerate(active_roots):
         _expand(
@@ -186,7 +190,7 @@ def run_mcts(
             px, ps = batch_features(compiled, leaf_states)
             with torch.no_grad():
                 plogits, pvalues = model(
-                    torch.from_numpy(px), torch.from_numpy(ps)
+                    torch.from_numpy(px).to(dev), torch.from_numpy(ps).to(dev)
                 )
             plogits_np = plogits.cpu().numpy()
             pvalues_np = pvalues.cpu().numpy()

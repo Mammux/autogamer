@@ -14,6 +14,17 @@ from autogamer.search.store import RunStore
 from autogamer.search.worker import error_record, evaluate_worker
 
 
+def _record_family(rec: dict[str, Any]) -> str:
+    prog = rec.get("program") or {}
+    setup = prog.get("setup") or {}
+    mode = setup.get("mode", "place")
+    if mode == "go":
+        return "go"
+    if mode == "pieces" or setup.get("pieces"):
+        return "pieces"
+    return "classic"
+
+
 def verify_run(
     run_dir: str,
     top: int = 5,
@@ -21,11 +32,17 @@ def verify_run(
     workers: int = 1,
     cache_path: str | None = None,
     progress: Callable[[str], None] | None = None,
+    *,
+    hashes: list[str] | None = None,
+    families: tuple[str, ...] | None = None,
+    min_score: float | None = None,
 ) -> dict[str, Any]:
     """Re-evaluate the run's top full results with ``cfg`` (default ``verify_config``).
 
     Verified records are stored with fidelity ``verified`` alongside the original
     full records, annotated with the original score/rank and the verified rank.
+    Optional ``hashes`` or ``families``/``min_score`` narrow the candidates (used by
+    search-time auto-verification of high-scoring special-family finalists).
     """
     cfg = cfg or verify_config()
     workers = max(1, int(workers))
@@ -35,7 +52,19 @@ def verify_run(
         key=lambda r: (float(r.get("score", 0.0)), str(r.get("program_hash", ""))),
         reverse=True,
     )
-    candidates = full_valid[: max(0, top)]
+    if hashes is not None:
+        wanted = set(str(h) for h in hashes)
+        candidates = [r for r in full_valid if str(r.get("program_hash")) in wanted]
+    elif families is not None:
+        fam_set = set(str(f) for f in families)
+        candidates = [
+            r
+            for r in full_valid
+            if _record_family(r) in fam_set
+            and (min_score is None or float(r.get("score", 0.0)) >= float(min_score))
+        ][: max(0, top)]
+    else:
+        candidates = full_valid[: max(0, top)]
     if not candidates:
         store.close()
         return {

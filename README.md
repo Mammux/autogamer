@@ -62,7 +62,13 @@ fills at 30 placements, so a full board without five in a row is a draw.
 ### Play any evaluated ruleset
 
 `autogamer play <run_dir> <hash>` generates a standalone HTML page for any valid result in a run,
-using the same design and a generic JavaScript implementation of the full ruleset grammar. It
+using the same design and a generic JavaScript implementation of the full ruleset grammar. When a
+saved checkpoint exists for that program (`models/verified/` preferred over `models/`), the page
+embeds it and offers **Trained model** as the default opponent, alongside the built-in heuristic
+bot and two-player mode. The browser runs the policy network directly from exported weights with
+the same board/rule-context features as training; no server or network access is required. Use
+`--model CKPT` to embed a specific `.pt` checkpoint, `--seed N` to choose among saved seeds, or
+`--no-model` for the heuristic-only page. The page
 supports placement, movement (click a stone, then a highlighted destination), replacement /
 custodian / flip capture, line/group/majority/connect/royal/area objectives and misère, pie-rule
 swaps, blocked cells, starting stones and per-player asymmetric rules, plus piece rulesets
@@ -93,6 +99,8 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 |---|---|---|
 | `width`, `height` | 3..8, at most 64 cells | rectangular board; cells indexed row-major |
 | `blocked` | tuple of cell indices | permanently blocked cells |
+| `topology` | `square` (default, omitted), `hex`, `graph` | board geometry; square keeps the original rule-program hash schema |
+| `edges` | list of `[a, b]` cell pairs | required undirected adjacency for `topology="graph"` (no self-loops, no isolated unblocked cells, connected) |
 | `win_type` | `line`, `group`, `majority`, `connect`, `expr`, `goal` | k-in-a-row, connected component of size k, most stones, (Hex/Y-style) connect X top-bottom / O left-right orthogonally, bounded objective expression, or control of designated goal cells (`goal_cells`, `goal_mode=all|any|at_least`, `k`) |
 | `k` | >= 3 for line/group; goal threshold for `goal_mode=at_least` | line/group size (0 for majority/connect/expr, or when goal mode is all/any) |
 | `directions` | `h`, `v`, `d1`, `d2` | line directions |
@@ -115,6 +123,26 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 | `komi`, `ko_rule`, `allow_suicide`, `passes_to_end` | Go-mode options | area-scoring komi (added to O), `simple`/`superko`/`none` ko, suicide policy, consecutive passes that end the game |
 | `royal_check` | bool (piece mode only) | optional check/royal-safety mode: moves leaving your royal attacked are illegal, checkmate wins and stalemate is a draw |
 | `expr` | bounded expression AST | custom objective expression (`win_type="expr"`), either shared or per-player in `p0_rules`/`p1_rules` |
+
+### Hex and graph topologies
+
+- **Hex** (`topology="hex"`): odd-r offset hex grid on the existing `width × height` layout, with
+  six-neighbour adjacency. Line objectives use the three hex axes `h`, `d1`, `d2` (not `v`);
+  placement, movement (`step`/`king` = neighbours, `slide`/`queen` = hex rays), custodian/flip
+  capture, Go liberties/area, connection, goal/territory and group objectives all use the hex
+  geometry. Piece mode, gravity, diagonal-group flag and custom initial layouts are square-only.
+- **Graph** (`topology="graph"` with explicit `edges`): grid-indexed nodes with arbitrary undirected
+  adjacency. Supports classic placement (`any`/`adjacent_own`/`adjacent_stones`), `step`/`king`/`any`
+  movement, replacement capture (or none), group/goal/majority/territory/expr objectives, Go mode,
+  and connection with explicit per-player `connect_from` / `connect_to` terminal cell sets.
+  `line` objectives, sliding movement, custodian/flip capture, gravity, pieces and initial setups
+  are intentionally deferred on graphs.
+- Both non-square topologies add two topology scalar features to the learner (after the existing
+  rule-context and optional action-point/phase scalars); square feature shapes are unchanged.
+  Programs are stored canonically without square symmetry reduction for non-square boards.
+- Play pages render offset hex cells and graph nodes/edges with the same topology-aware JS engine,
+  and the trained-model export works for hex/graph checkpoints. Topology is searchable via
+  `topology` (square↔hex↔graph), `graph_edges` and `graph_terminals` mutation operators.
 
 By default both players share the same player spec. A program can give X and O separate specs
 (`win_type`, `k`, `directions`, `group_diagonal`, `misere`, `placement`, `movement`, `capture`,
@@ -297,6 +325,78 @@ AlphaZero-style PUCT MCTS trainer is selectable.
   MSE, keeping the same checkpoint format. Configure with `TrainingConfig(algorithm="alphazero",
   search_sims=..., c_puct=..., dirichlet_alpha=..., dirichlet_eps=..., temperature_moves=...)` or
   the CLI `--trainer alphazero --search-sims N` flags on `eval`/`benchmark`/`search`/`verify`.
+### Training devices (GPU / DirectML)
+
+Training and evaluation use `auto` device selection by default: CUDA (including ROCm PyTorch
+builds), MPS, XPU, then DirectML, falling back to CPU. Override it per command with `--device
+auto|cpu|cuda[:N]|mps|xpu|dml[:N]` on `eval`, `benchmark`, `search` and `verify`, set a default
+with the `AUTOGAMER_DEVICE` environment variable, or inspect availability with
+`autogamer devices`. Evaluation records include `training.device` (the resolved backend/device)
+and the selected device spec in `config.device`; cache fingerprints include the device setting.
+
+For an AMD Radeon GPU on Windows, `torch-directml` is the PyTorch path. Its published wheels
+currently support CPython 3.8–3.12 and pin `torch==2.4.1`, so installing it into a Python 3.13/3.14
+environment fails with “No matching distribution found for torch-directml”. Use a separate
+Python 3.12 virtual environment for DirectML:
+
+```powershell
+py -3.12 -m venv .venv-dml
+.\.venv-dml\Scripts\python.exe -m pip install -e ".[dev]" "torch==2.4.1" "torch-directml" "numpy<2"
+.\.venv-dml\Scripts\autogamer.exe devices
+.\.venv-dml\Scripts\autogamer.exe eval tic_tac_toe --device dml
+.\.venv-dml\Scripts\autogamer.exe search --budget 10m --device dml --workers 1
+```
+
+On Unix replace the paths with `.venv-dml/bin/python` and `.venv-dml/bin/autogamer`. Once
+`torch-directml` detects a device, `auto` selects it as `dml:0` (and DirectML runs use an
+Adam update written with DML-native ops instead of PyTorch's CPU-fallback `lerp` path). On Linux,
+ROCm PyTorch builds are detected through CUDA (`--device cuda`).
+
+Measured on an AMD Radeon RX 5700 XT (Dec 2026, Windows 11, torch 2.4.1 + torch-directml
+0.2.5.dev240914): DirectML works end-to-end (training, evaluation, parallel workers, checkpoint
+export to the play page). For the default tiny profiles (32–48 channels) CPU is as fast or
+faster, but with larger networks DirectML wins. Pure training-step timings (8×8 board, 15 input
+channels, batch 256, one CPU thread; forward + backward + Adam):
+
+| channels | params | CPU step | DML step | speed-up |
+|---:|---:|---:|---:|---:|
+| 32 | 19.9k | 39.1 ms | 13.6 ms | 2.9× |
+| 64 | 66.4k | 94.6 ms | 12.9 ms | 7.3× |
+| 96 | 139.6k | 170.3 ms | 12.2 ms | 14.0× |
+| 128 | 239.4k | 269.0 ms | 13.2 ms | 20.4× |
+| 192 | 518.8k | 507.2 ms | 13.4 ms | 37.8× |
+| 256 | 904.7k | 860.9 ms | 18.8 ms | 45.8× |
+
+End-to-end Q training includes CPU rollout/data generation, which puts a floor under the DML time:
+
+| workload | params | CPU | DML | speed-up |
+|---|---:|---:|---:|---:|
+| `tic_tac_toe`, 8 rounds × 128 games × 24 updates, 48 ch | 35.5k | 4.55 s | 5.03 s | 0.90× |
+| same, 96 ch | 131k | 7.30 s | 5.23 s | 1.40× |
+| same, 128 ch | 228k | 10.34 s | 5.13 s | 2.02× |
+| same, 192 ch | 502k | 18.69 s | 5.33 s | 3.51× |
+| `simple_chess`, 4 rounds × 8 games × 12 updates, 64 ch | 66.4k | 7.44 s | 4.44 s | 1.68× |
+| same, 128 ch | 239k | 13.85 s | 4.51 s | 3.07× |
+
+So the crossover is roughly 90+ channels on small boards (~64 on 8×8 chess), and the maximum
+end-to-end gain is bounded by the CPU game rollouts. Torch 2.4.1 CPU timings were measured with
+`torch.set_num_threads(1)` like the evaluation workers. CPU remains the recommended default for
+everyday search with the current 32/48-channel profiles; use `--device dml` with larger custom
+networks, and one worker (`--workers 1`) to avoid several processes contending for one GPU. Saved
+checkpoints always store CPU tensors, so they remain portable across devices and usable by the
+play page export.
+
+Model capacity can be overridden on `eval`, `benchmark`, `search` and `verify` with
+`--channels`, `--emb`, `--hidden` and `--qk-dim` (each defaults to the profile value: 32/32/64/16
+for proxy/full, 48/48/96/24 for `verify`). Overrides are recorded in the evaluation config and
+saved checkpoints, and are part of the cache key. For example, a larger network that benefits
+from DirectML:
+
+```powershell
+.\.venv-dml\Scripts\autogamer.exe eval tic_tac_toe --channels 128 --emb 128 --hidden 256 --qk-dim 64 --device dml
+.\.venv-dml\Scripts\autogamer.exe search --budget 10m --channels 128 --emb 128 --hidden 256 --qk-dim 64 --device dml --workers 1
+```
+
 - **Trainer benchmark**: all search profiles still default to the fast no-search Q learner. In a
   seed-0 full comparison on five representative builtins (same profiles as `benchmark --fidelity
   full --include-pieces`), `alphazero` with 16 simulations was slower on every tested builtin and
@@ -444,8 +544,19 @@ recalibrated if the learner changes.
   elite/novel programs to a neighboring island (ring or random) without duplicating evaluations.
   Island assignments and migrations are persisted in lineage/meta and restored on resume.
 - **Adaptive operator weights**: operators behind promoted/full evaluations that reach
-  `promote_threshold` get a weight boost (×1.25), operators behind invalid/weak full results decay;
-  weights are persisted in run metadata and reused on resume (disable with `adapt_operators=False`).
+  `promote_threshold` get a weight boost (×1.25), operators behind invalid or very weak
+  (`< operator_weak_threshold`, default 0.15) full results decay; weights are capped at
+  `operator_weight_cap` (3.0) and floored at `operator_weight_floor` (0.35), and a fraction
+  `uniform_explore_prob` (0.10) of proposals samples operators with uniform base weights so
+  family-specific operators are not starved. Weights are persisted in run metadata and reused
+  on resume (disable with `adapt_operators=False`). Candidates rejected by a cheap viability
+  pre-check (already terminal, no legal actions, or immediate first-player win) are skipped
+  before proxy evaluation (`rules/search_mutate.py:program_quick_viable`). The share of
+  evaluated candidates from the reduced-profile `pieces`/`go` families is capped by
+  `max_special_share` (default 0.30; CLI `--max-special-share`, negative disables) so classic
+  search is not crowded out. After a CLI search, `--verify-special N` (default 1) auto-verifies
+  the top N piece/Go full results scoring at least `--verify-special-threshold` (default 0.75)
+  with `verify_config`, storing verified records and reporting full→verified deltas.
 - **Complexity budget**: candidates whose rule-complexity score exceeds `max_complexity_score`
   (default 12) are skipped during proposal, keeping evolved expression objectives compact.
 - **Mutations cover every family and family conversion**: common operators resize (classic up to
@@ -474,6 +585,16 @@ recalibrated if the learner changes.
   five candidates since the last full evaluation; time remaining is checked against measured full
   evaluation time before promoting.
 - Full evaluations save up to four strong-play sample games and the final model of each seed.
+
+### Search audit
+
+`autogamer audit <run_dir> [--json] [--out FILE]` summarises a run from its store and lineage:
+evaluation funnel and invalid reasons, full/proxy score statistics and proxy/full correlation,
+criteria means, top games, feature coverage and missing core features, family/archive diversity,
+lineage depth/islands/migrations, per-operator attempts, validity, full yield and scores plus
+operator weight saturation and attempt entropy, and auto-verified special-family finalists. The 5-minute pilot matrix is in
+[`docs/audit-pilot.md`](docs/audit-pilot.md); the 2-hour before/after audit and the improvements
+it motivated are in [`docs/audit-long.md`](docs/audit-long.md).
 
 ### Human playtest feedback
 
@@ -518,12 +639,18 @@ verification info; `play` writes a standalone playable page for any evaluated ru
 
 ```
 autogamer list-builtins
+autogamer devices [DEVICE]
+autogamer audit <run_dir> [--json] [--out FILE]
 autogamer validate <program-or-builtin> [--playouts 16] [--program]
 autogamer eval <program-or-builtin> [--fidelity full|proxy] [--rounds R] [--seeds S] [--games G]
                        [--trainer q|alphazero] [--search-sims N]
                        [--eval-search-sims N] [--search-eval-games G]
+                       [--device auto|cpu|cuda[:N]|mps|xpu|dml[:N]]
+                       [--channels C] [--emb E] [--hidden H] [--qk-dim Q]
                        [--out DIR] [--json] [--verbose]
 autogamer benchmark [--fidelity full|proxy] [--out DIR] [--include-pieces]
+                    [--device auto|cpu|cuda[:N]|mps|xpu|dml[:N]]
+                    [--channels C] [--emb E] [--hidden H] [--qk-dim Q]
                     [--trainer q|alphazero] [--search-sims N]
                     [--eval-search-sims N] [--search-eval-games G]
 autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
@@ -536,13 +663,18 @@ autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--islands N] [--migration-interval S] [--migration-every K]
                 [--migration-count N] [--migration-mode ring|random]
                 [--island-selection least_recent|uniform]
+                [--device auto|cpu|cuda[:N]|mps|xpu|dml[:N]]
+                [--channels C] [--emb E] [--hidden H] [--qk-dim Q]
+                [--max-special-share F] [--verify-special N] [--verify-special-threshold X]
 autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH] [--no-cache]
                 [--rounds R] [--seeds S] [--games G] [--seed 0]
                 [--trainer q|alphazero] [--search-sims N]
                 [--eval-search-sims N] [--search-eval-games G]
+                [--device auto|cpu|cuda[:N]|mps|xpu|dml[:N]]
+                [--channels C] [--emb E] [--hidden H] [--qk-dim Q]
 autogamer show <run_dir> [--top 20] [--fidelity full|proxy|verified|any] [--hash HASH] [--all]
 autogamer report <run_dir> [--out FILE] [--top 10] [--open]
-autogamer play <run_dir> <hash> [--out FILE] [--open]
+autogamer play <run_dir> <hash> [--out FILE] [--model CKPT] [--seed N] [--no-model] [--open]
 autogamer replay <run_dir> <hash> [--index 0] [--moves-only]
 autogamer rate <run_dir> [<hash>] [--enjoyment 1..5] [--would-play-again]
                 [--fairness balanced|first|second] [--verdict ...] [--comment TEXT]
@@ -577,7 +709,12 @@ cooldown/phase mechanics with JS parity, fine-grained goal/phase/macro mutation,
 and module crossover, rule-space coverage reports, island populations and migration,
 search-assisted verification and rule-context learner features. The embedded JS engine is
 cross-checked against Python on random games for piece, Go and combined-objective rulesets,
-expression objectives, check mode and mutated program modules. The embedded JavaScript engine
+expression objectives, check mode and mutated program modules. Play-page trained-model tests check
+checkpoint export, run-model auto-detection/CLI flags, and Python↔JavaScript parity of features,
+policy logits, values and greedy action choices across classic, Go, piece, resource, action-point
+and phased programs. Device-selection tests cover backend ordering, DirectML resolution/names
+(with a stub backend), CPU training checkpoints, device metadata in evaluation records, cache
+fingerprints, CLI validation, and model-capacity CLI overrides reaching saved checkpoints. The embedded JavaScript engine
 was also cross-checked against the Python engine on random games across 26 rulesets (4,193 state
 transitions) and the page UI was exercised with a DOM stub.
 
@@ -609,11 +746,11 @@ transitions) and the page UI was exercised with a DOM stub.
   timing is not yet conditioned on board state beyond the shared network features.
 - Search parallelises across candidate evaluations on one machine; island populations are
   process-shared on one machine, with no distributed search across hosts yet.
-- The generic play page supports classic, piece and Go rulesets with a small heuristic bot;
-  playing against the actual trained checkpoint would need a local inference server or an exported
-  model.
+- The generic play page supports classic, piece and Go rulesets with a small heuristic bot and an
+  embedded trained policy (exported from a saved checkpoint and run in pure JavaScript with PyTorch
+  feature parity); the trained opponent plays greedy raw policy logits like the evaluation arena,
+  without MCTS search.
 - The default search profiles still use the no-search Q learner. The optional AlphaZero-style
   PUCT trainer is selectable via `--trainer alphazero`, but in local benchmarks it was slower and
-  not yet better across most builtins; evaluation arenas still play greedy raw policy logits
-  rather than a search agent, and the play page still uses its heuristic bot rather than a saved
-  checkpoint.
+  not yet better across most builtins; evaluation arenas and the play page’s trained opponent play
+  greedy raw policy logits rather than using a search agent.

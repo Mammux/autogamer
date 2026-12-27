@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from autogamer import __version__
+from autogamer.audit import audit_run, format_audit
 from autogamer.engine import compile_rules
 from autogamer.eval.evaluate import (
     EvalConfig,
@@ -25,6 +26,7 @@ from autogamer.eval.evaluate import (
 )
 from autogamer.html_report import generate_report
 from autogamer.human_ratings import calibrate_weights
+from autogamer.learn.device import describe_device, device_rows, resolve_device
 from autogamer.play_page import generate_play_page
 from autogamer.report import (
     format_game,
@@ -84,6 +86,19 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return parsed
+
+
+_MODEL_CAPACITY_ARGS = ("channels", "emb", "hidden", "qk_dim")
+
+
 def _apply_search_eval_options(cfg: EvalConfig, args: argparse.Namespace) -> None:
     sims = getattr(args, "eval_search_sims", None)
     if sims is not None:
@@ -102,6 +117,46 @@ def _apply_training_options(cfg: EvalConfig, args: argparse.Namespace) -> None:
         cfg.train_overrides["search_sims"] = int(sims)
 
 
+def _apply_model_options(cfg: EvalConfig, args: argparse.Namespace) -> None:
+    for name in _MODEL_CAPACITY_ARGS:
+        value = getattr(args, name, None)
+        if value is not None:
+            cfg.train_overrides[name] = int(value)
+
+
+def _apply_device_option(cfg: EvalConfig, args: argparse.Namespace) -> None:
+    device = getattr(args, "device", None)
+    if device:
+        cfg.device = str(device)
+
+
+def _device_error(cfg: EvalConfig) -> str | None:
+    # "auto" never fails at validation time; each worker resolves it locally
+    # (and avoids initialising CUDA in the parent before process forking).
+    if str(cfg.device).strip().lower() in ("", "auto"):
+        return None
+    try:
+        resolve_device(cfg.device)
+    except (RuntimeError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def _cmd_devices(args: argparse.Namespace) -> int:
+    requested = getattr(args, "device", None)
+    for name, ok, detail in device_rows():
+        status = "available" if ok else "unavailable"
+        print(f"{name:5s} {status:11s} {detail}")
+    try:
+        selected = resolve_device(requested or "auto")
+    except (RuntimeError, ValueError) as exc:
+        print(f"device error: {exc}", file=sys.stderr)
+        return 1
+    label = "requested" if requested else "auto"
+    print(f"{label} -> {describe_device(selected)}")
+    return 0
+
+
 def _cmd_eval(args: argparse.Namespace) -> int:
     program = _load_program(args.program)
     mode = (program.get("setup") or {}).get("mode", "place")
@@ -114,7 +169,9 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     else:
         cfg = full_config()
     _apply_training_options(cfg, args)
+    _apply_model_options(cfg, args)
     _apply_search_eval_options(cfg, args)
+    _apply_device_option(cfg, args)
     if args.rounds is not None:
         cfg.rounds = args.rounds
     if args.seeds is not None:
@@ -127,6 +184,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     if args.no_solver:
         cfg.use_solver = False
     cfg.seed_base = args.seed
+    err = _device_error(cfg)
+    if err:
+        print(f"device error: {err}", file=sys.stderr)
+        return 1
     model_dir = os.path.join(args.out, "models") if args.out else None
     t0 = time.time()
     progress = (lambda msg: print(msg, file=sys.stderr)) if args.verbose else None
@@ -151,8 +212,14 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 def _cmd_benchmark(args: argparse.Namespace) -> int:
     cfg = proxy_config() if args.fidelity == "proxy" else full_config()
     _apply_training_options(cfg, args)
+    _apply_model_options(cfg, args)
     _apply_search_eval_options(cfg, args)
+    _apply_device_option(cfg, args)
     cfg.seed_base = args.seed
+    err = _device_error(cfg)
+    if err:
+        print(f"device error: {err}", file=sys.stderr)
+        return 1
     records: list[dict[str, Any]] = []
     for name, program in BUILTINS.items():
         setup = program.get("setup") or {}
@@ -164,12 +231,16 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         if is_go:
             pcfg = go_config(fidelity=cfg.fidelity, seed_base=args.seed)
             _apply_training_options(pcfg, args)
+            _apply_model_options(pcfg, args)
             _apply_search_eval_options(pcfg, args)
+            _apply_device_option(pcfg, args)
             rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
         elif is_piece:
             pcfg = piece_config(fidelity=cfg.fidelity, seed_base=args.seed)
             _apply_training_options(pcfg, args)
+            _apply_model_options(pcfg, args)
             _apply_search_eval_options(pcfg, args)
+            _apply_device_option(pcfg, args)
             rec = evaluate_program(program, pcfg, save_games=args.fidelity == "full")
         else:
             rec = evaluate_program(program, cfg, save_games=args.fidelity == "full")
@@ -188,6 +259,28 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         with open(path, "w") as f:
             json.dump(records, f)
         print(f"saved benchmark: {path}", file=sys.stderr)
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    try:
+        report = audit_run(args.run_dir)
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    text = format_audit(report)
+    if args.out:
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(text)
+        if args.out:
+            print(f"\nsaved audit report: {args.out}", file=sys.stderr)
     return 0
 
 
@@ -222,7 +315,13 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.piece_full_config,
     ):
         _apply_training_options(profile, args)
+        _apply_model_options(profile, args)
         _apply_search_eval_options(profile, args)
+        _apply_device_option(profile, args)
+    err = _device_error(cfg.proxy_config)
+    if err:
+        print(f"device error: {err}", file=sys.stderr)
+        return 1
     if getattr(args, "novelty_prob", None) is not None:
         cfg.novelty_prob = float(args.novelty_prob)
     if getattr(args, "novelty_weight", None) is not None:
@@ -248,6 +347,12 @@ def _cmd_search(args: argparse.Namespace) -> int:
     if getattr(args, "island_selection", None) is not None:
         cfg.island_selection = str(args.island_selection)
     cfg.workers = max(1, int(args.workers))
+    if getattr(args, "max_special_share", None) is not None:
+        cfg.max_special_share = float(args.max_special_share)
+    if getattr(args, "verify_special", None) is not None:
+        cfg.verify_special_top = max(0, int(args.verify_special))
+    if getattr(args, "verify_special_threshold", None) is not None:
+        cfg.verify_special_threshold = float(args.verify_special_threshold)
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path
     if args.promote_threshold is not None:
@@ -271,6 +376,17 @@ def _cmd_search(args: argparse.Namespace) -> int:
     top = store.top(args.top, fidelity="full")
     print(format_show_table(top))
     store.close()
+    auto_verified = result.get("auto_verified") or []
+    if auto_verified:
+        print("\nAuto-verified special-family finalists:")
+        for item in auto_verified:
+            full_s = float(item.get("full_score") or 0.0)
+            ver_s = float(item.get("verified_score") or 0.0)
+            delta = float(item.get("delta") or 0.0)
+            print(
+                f"  {item.get('hash')} full={full_s:.3f} verified={ver_s:.3f} "
+                f"delta={delta:+.3f}  {item.get('summary', '')}"
+            )
     return 0
 
 
@@ -280,7 +396,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 1
     cfg = verify_config()
     _apply_training_options(cfg, args)
+    _apply_model_options(cfg, args)
     _apply_search_eval_options(cfg, args)
+    _apply_device_option(cfg, args)
     if args.rounds is not None:
         cfg.rounds = args.rounds
     if args.seeds is not None:
@@ -291,6 +409,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         cfg.games_gap = args.games
         cfg.games_strong = args.games
     cfg.seed_base = args.seed
+    err = _device_error(cfg)
+    if err:
+        print(f"device error: {err}", file=sys.stderr)
+        return 1
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     result = verify_run(
         args.run_dir,
@@ -463,7 +585,14 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
 
 def _cmd_play(args: argparse.Namespace) -> int:
     try:
-        path = generate_play_page(args.run_dir, args.hash, out_path=args.out)
+        path = generate_play_page(
+            args.run_dir,
+            args.hash,
+            out_path=args.out,
+            model_path=args.model,
+            seed=args.seed,
+            include_model=not args.no_model,
+        )
     except FileNotFoundError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -540,6 +669,17 @@ def _cmd_migrate_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_model_options(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--channels", type=_positive_int, default=None,
+                    help="network conv/embedding capacity override (default: 32, verify 48)")
+    sp.add_argument("--emb", type=_positive_int, default=None,
+                    help="network cell/context embedding size override (default: 32, verify 48)")
+    sp.add_argument("--hidden", type=_positive_int, default=None,
+                    help="value-head hidden layer size override (default: 64, verify 96)")
+    sp.add_argument("--qk-dim", dest="qk_dim", type=_positive_int, default=None,
+                    help="move attention projection size override (default: 16, verify 24)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="autogamer", description="Explore board-game rule programs with small self-play models.")
     p.add_argument("--version", action="version", version=__version__)
@@ -547,6 +687,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("list-builtins", help="list the hand-written seed rule programs")
     sp.set_defaults(func=_cmd_list_builtins)
+
+    sp = sub.add_parser("devices", help="show available training devices and the selected auto device")
+    sp.add_argument(
+        "device",
+        nargs="?",
+        default=None,
+        help="optional device spec to test, e.g. dml, cuda:0, cpu",
+    )
+    sp.set_defaults(func=_cmd_devices)
 
     sp = sub.add_parser("validate", help="validate a rule program and print random-playout stats")
     sp.add_argument("program", help="builtin name or path to a rule-program JSON file")
@@ -571,6 +720,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="MCTS simulations per move for search-assisted evaluation (0 disables)")
     sp.add_argument("--search-eval-games", type=int, default=None,
                     help="games per match for search-assisted evaluation")
+    sp.add_argument("--device", default=None,
+                    help="training/inference device: auto, cpu, cuda[:N], mps, xpu, dml[:N] (default: auto or $AUTOGAMER_DEVICE)")
+    _add_model_options(sp)
     sp.add_argument("--out", default=None, help="directory for report JSON and saved final models")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--verbose", action="store_true")
@@ -589,6 +741,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="MCTS simulations per move for search-assisted evaluation (0 disables)")
     sp.add_argument("--search-eval-games", type=int, default=None,
                     help="games per match for search-assisted evaluation")
+    sp.add_argument("--device", default=None,
+                    help="training/inference device: auto, cpu, cuda[:N], mps, xpu, dml[:N] (default: auto or $AUTOGAMER_DEVICE)")
+    _add_model_options(sp)
     sp.set_defaults(func=_cmd_benchmark)
 
     sp = sub.add_parser("search", help="run a time-budgeted rule-program evolution search")
@@ -610,6 +765,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="MCTS simulations per move for search-assisted evaluation (0 disables)")
     sp.add_argument("--search-eval-games", type=int, default=None,
                     help="games per match for search-assisted evaluation")
+    sp.add_argument("--device", default=None,
+                    help="training/inference device: auto, cpu, cuda[:N], mps, xpu, dml[:N] (default: auto or $AUTOGAMER_DEVICE)")
+    _add_model_options(sp)
     sp.add_argument("--novelty-prob", type=float, default=None,
                     help="probability of novelty-based parent selection")
     sp.add_argument("--novelty-weight", type=float, default=None,
@@ -632,6 +790,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="elites migrated per island per event")
     sp.add_argument("--migration-mode", choices=["ring", "random"], default=None)
     sp.add_argument("--island-selection", choices=["least_recent", "uniform"], default=None)
+    sp.add_argument(
+        "--max-special-share", type=float, default=0.30,
+        help="cap the share of evaluated candidates from reduced-profile piece/Go families (default 0.30; <0 disables)",
+    )
+    sp.add_argument(
+        "--verify-special", type=int, default=1,
+        help="auto-verify this many top high-scoring piece/Go full results after search (default 1; 0 disables)",
+    )
+    sp.add_argument(
+        "--verify-special-threshold", type=float, default=0.75,
+        help="minimum full score for auto-verification of special-family finalists (default 0.75)",
+    )
     sp.set_defaults(func=_cmd_search)
 
     sp = sub.add_parser("verify", help="re-evaluate top finalists with more seeds/rounds and a larger model")
@@ -652,7 +822,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="MCTS simulations per move for search-assisted evaluation (0 disables)")
     sp.add_argument("--search-eval-games", type=int, default=None,
                     help="games per match for search-assisted evaluation")
+    sp.add_argument("--device", default=None,
+                    help="training/inference device: auto, cpu, cuda[:N], mps, xpu, dml[:N] (default: auto or $AUTOGAMER_DEVICE)")
+    _add_model_options(sp)
     sp.set_defaults(func=_cmd_verify)
+
+    sp = sub.add_parser("audit", help="audit a search run: funnel, quality, coverage, operators, lineage")
+    sp.add_argument("run_dir")
+    sp.add_argument("--json", action="store_true", help="print the full audit report as JSON")
+    sp.add_argument("--out", default=None, help="also write the text audit report to this file")
+    sp.set_defaults(func=_cmd_audit)
 
     sp = sub.add_parser("report", help="generate a standalone HTML leaderboard page for a run")
     sp.add_argument("run_dir")
@@ -673,6 +852,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("run_dir")
     sp.add_argument("hash", help="program hash from show")
     sp.add_argument("--out", default=None, help="output HTML path (default: <run_dir>/play-<hash>.html)")
+    sp.add_argument(
+        "--model",
+        default=None,
+        metavar="CKPT",
+        help="embed this saved checkpoint (.pt) instead of auto-detecting one in the run",
+    )
+    sp.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="which saved seed checkpoint to embed when auto-detecting",
+    )
+    sp.add_argument(
+        "--no-model",
+        action="store_true",
+        help="do not embed a trained model; keep the heuristic-only page",
+    )
     sp.add_argument("--open", action="store_true", help="open the generated page in the browser")
     sp.set_defaults(func=_cmd_play)
 
@@ -714,6 +910,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows consoles may default to cp1252, which cannot encode arrows/checks
+    # used by report/verify output; replace unencodable characters instead of crashing.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except Exception:
+                pass
     torch.set_num_threads(1)
     parser = build_parser()
     args = parser.parse_args(argv)
