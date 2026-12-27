@@ -1,0 +1,486 @@
+"""Post-hoc audit of a search run: funnel, quality, coverage, operators, lineage."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import statistics
+from collections import Counter, defaultdict
+from typing import Any
+
+from autogamer.search.archive import archive_key
+from autogamer.search.coverage import coverage_summary, record_features
+from autogamer.search.store import RunStore
+
+_FIDELITIES = ("proxy", "full", "verified")
+_CRITERIA = ("depth", "skill", "balance", "decisiveness", "tension", "diversity", "planning")
+
+
+def _score_stats(values: list[float]) -> dict[str, float | int | None]:
+    if not values:
+        return {"count": 0, "mean": None, "median": None, "min": None, "max": None}
+    return {
+        "count": len(values),
+        "mean": round(float(statistics.mean(values)), 4),
+        "median": round(float(statistics.median(values)), 4),
+        "min": round(float(min(values)), 4),
+        "max": round(float(max(values)), 4),
+    }
+
+
+def _op_names_from_mutation(mut: dict[str, Any]) -> list[str]:
+    ops = mut.get("ops")
+    if isinstance(ops, list) and ops:
+        return [str(op) for op in ops]
+    if mut.get("operator"):
+        return [str(mut["operator"])]
+    return [str(mut.get("type", "unknown"))]
+
+
+def _lineage_depth(h: str, parents: dict[str, str | None], cache: dict[str, int]) -> int:
+    if h in cache:
+        return cache[h]
+    p = parents.get(h)
+    if not p or p not in parents or p == h:
+        cache[h] = 0
+        return 0
+    if p in cache:
+        cache[h] = cache[p] + 1
+        return cache[h]
+    # guard against cycles while walking
+    seen: set[str] = {h}
+    chain = 0
+    cur = p
+    while cur and cur in parents and cur not in seen:
+        seen.add(cur)
+        chain += 1
+        cur = parents.get(cur)
+    cache[h] = chain
+    return chain
+
+
+def audit_run(run_dir: str) -> dict[str, Any]:
+    if not os.path.isdir(run_dir):
+        raise FileNotFoundError(f"run directory not found: {run_dir}")
+    store = RunStore(run_dir)
+    try:
+        records = store.records()
+        search_config = store.get_meta("search_config") or {}
+        last_result = store.get_meta("last_result") or {}
+        operator_weights = store.get_meta("operator_weights") or {}
+        migrations = store.get_meta("island_migrations") or []
+        started = store.get_meta("last_started_at")
+        finished = store.get_meta("last_finished_at")
+        lineage_rows = store.conn.execute(
+            "SELECT child_hash, parent_hash, mutation FROM lineage"
+        ).fetchall()
+        eval_span = store.conn.execute(
+            "SELECT MIN(created_at), MAX(created_at) FROM evaluations"
+        ).fetchone()
+        total_rows = int(
+            store.conn.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0]
+        )
+    finally:
+        store.close()
+
+    # ---- funnel / validity ------------------------------------------------
+    by_fidelity: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_hash: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        fid = str(rec.get("fidelity", "full"))
+        by_fidelity[fid].append(rec)
+        by_hash[str(rec.get("program_hash") or "")].append(rec)
+
+    funnel: dict[str, Any] = {}
+    invalid_reasons: Counter[str] = Counter()
+    for fid in _FIDELITIES:
+        recs = by_fidelity.get(fid, [])
+        valid = [r for r in recs if r.get("valid")]
+        invalid = [r for r in recs if not r.get("valid")]
+        funnel[fid] = {
+            "total": len(recs),
+            "valid": len(valid),
+            "invalid": len(invalid),
+            "valid_rate": round(len(valid) / len(recs), 4) if recs else None,
+        }
+        for r in invalid:
+            for err in (r.get("errors") or ["invalid"])[:2]:
+                msg = str(err)
+                if msg.startswith("evaluation error:"):
+                    msg = msg[:120]
+                invalid_reasons[msg] += 1
+    funnel["evaluation_rows"] = total_rows
+
+    # ---- quality ----------------------------------------------------------
+    valid_hashes = {h for h, recs in by_hash.items() if any(r.get("valid") for r in recs)}
+    full_valid = [r for r in by_fidelity.get("full", []) if r.get("valid")]
+    proxy_valid = [r for r in by_fidelity.get("proxy", []) if r.get("valid")]
+    full_unique = {}
+    for r in full_valid:
+        full_unique[str(r.get("program_hash"))] = r
+    full_valid = list(full_unique.values())
+    full_scores = [float(r.get("score", 0.0)) for r in full_valid]
+    interesting = [r for r in full_valid if r.get("interesting") or float(r.get("score", 0.0)) >= 0.58]
+    criteria_means: dict[str, float | None] = {}
+    for name in _CRITERIA:
+        vals: list[float] = []
+        for r in full_valid:
+            entry = (r.get("criteria") or {}).get(name)
+            if isinstance(entry, dict) and entry.get("score") is not None:
+                vals.append(float(entry["score"]))
+        criteria_means[name] = round(statistics.mean(vals), 4) if vals else None
+    multipliers = [
+        float(r.get("utilization_multiplier", 1.0))
+        for r in full_valid
+        if r.get("utilization_multiplier") is not None
+    ]
+    top = sorted(full_valid, key=lambda r: float(r.get("score", 0.0)), reverse=True)[:5]
+    proxy_full_pairs: list[tuple[float, float]] = []
+    for recs in by_hash.values():
+        pr = [r for r in recs if r.get("fidelity") == "proxy" and r.get("valid")]
+        fr = [r for r in recs if r.get("fidelity") == "full" and r.get("valid")]
+        if pr and fr:
+            proxy_full_pairs.append(
+                (float(pr[-1].get("score", 0.0)), float(fr[-1].get("score", 0.0)))
+            )
+    proxy_full_corr: float | None = None
+    if len(proxy_full_pairs) >= 3:
+        xs = [p[0] for p in proxy_full_pairs]
+        ys = [p[1] for p in proxy_full_pairs]
+        mx, my = statistics.mean(xs), statistics.mean(ys)
+        vx = sum((x - mx) ** 2 for x in xs)
+        vy = sum((y - my) ** 2 for y in ys)
+        if vx > 1e-12 and vy > 1e-12:
+            proxy_full_corr = round(
+                sum((x - mx) * (y - my) for x, y in proxy_full_pairs)
+                / math.sqrt(vx * vy),
+                4,
+            )
+    quality = {
+        "proxy_full_correlation": proxy_full_corr,
+        "proxy_full_pairs": len(proxy_full_pairs),
+        "pipeline_valid_programs": len(valid_hashes),
+        "full_valid": len(full_valid),
+        "proxy_valid": len(proxy_valid),
+        "full_scores": _score_stats(full_scores),
+        "proxy_scores": _score_stats([float(r.get("score", 0.0)) for r in proxy_valid]),
+        "interesting_count": len(interesting),
+        "interesting_rate": round(len(interesting) / len(full_valid), 4) if full_valid else None,
+        "criteria_means": criteria_means,
+        "utilization_multiplier_mean": (
+            round(statistics.mean(multipliers), 4) if multipliers else None
+        ),
+        "penalized_full_count": sum(1 for m in multipliers if m < 0.999),
+        "solver_solved_count": sum(
+            1 for r in full_valid if ((r.get("descriptors") or {}).get("solver") or {}).get("solved")
+        ),
+        "search_verified_count": sum(
+            1 for r in full_valid if (r.get("descriptors") or {}).get("search_verification")
+        ),
+        "top": [
+            {
+                "hash": r.get("program_hash"),
+                "score": round(float(r.get("score", 0.0)), 4),
+                "summary": r.get("summary", ""),
+            }
+            for r in top
+        ],
+    }
+
+    # ---- coverage / diversity --------------------------------------------
+    coverage = coverage_summary(records)
+    family_counts: Counter[str] = Counter()
+    feature_programs: dict[str, int] = defaultdict(int)
+    seen_hashes: set[str] = set()
+    for rec in records:
+        if not rec.get("valid"):
+            continue
+        h = str(rec.get("program_hash") or "")
+        if h in seen_hashes:
+            continue
+        seen_hashes.add(h)
+        for feat in record_features(rec):
+            feature_programs[feat] += 1
+            if feat.startswith("family:"):
+                family_counts[feat.split(":", 1)[1]] += 1
+    bin_count = 0
+    try:
+        bin_count = len(
+            {
+                archive_key(r)
+                for r in (full_valid or proxy_valid)
+            }
+        )
+    except Exception:
+        bin_count = 0
+    diversity = {
+        "unique_valid_programs": len(valid_hashes),
+        "families": dict(sorted(family_counts.items())),
+        "distinct_features": coverage["distinct_features"],
+        "archive_bins_observed": bin_count,
+        "feature_program_counts": dict(sorted(feature_programs.items())),
+    }
+
+    # ---- lineage / operators ---------------------------------------------
+    parents: dict[str, str | None] = {}
+    mutations: dict[str, dict[str, Any]] = {}
+    island_records: Counter[str] = Counter()
+    for row in lineage_rows:
+        child = str(row["child_hash"])
+        parents[child] = row["parent_hash"]
+        try:
+            mut = json.loads(row["mutation"]) if row["mutation"] else {}
+        except Exception:
+            mut = {}
+        mutations[child] = mut
+        island_val = mut.get("island")
+        if island_val is not None:
+            island_records[str(island_val)] += 1
+    depth_cache: dict[str, int] = {}
+    depths = {h: _lineage_depth(h, parents, depth_cache) for h in valid_hashes if h in parents}
+    lineage_summary = {
+        "lineage_rows": len(lineage_rows),
+        "programs_with_parent": sum(1 for h in valid_hashes if parents.get(h)),
+        "mean_depth": round(statistics.mean(depths.values()), 3) if depths else 0.0,
+        "max_depth": max(depths.values()) if depths else 0,
+        "island_record_counts": dict(sorted(island_records.items())),
+        "migrations_events": len(migrations),
+        "migrations_moved": sum(int(m.get("moved", 0)) for m in migrations if isinstance(m, dict)),
+    }
+
+    op_stats: dict[str, dict[str, Any]] = {}
+
+    def ensure_op(name: str) -> dict[str, Any]:
+        return op_stats.setdefault(
+            name,
+            {
+                "attempts": 0,
+                "valid": 0,
+                "proxy": 0,
+                "full": 0,
+                "full_valid": 0,
+                "full_scores": [],
+            },
+        )
+
+    for child, mut in mutations.items():
+        recs = by_hash.get(child, [])
+        names = _op_names_from_mutation(mut)
+        for op in names:
+            st = ensure_op(op)
+            st["attempts"] += 1
+            st["valid"] += 1 if any(r.get("valid") for r in recs) else 0
+            fid_set = {r.get("fidelity") for r in recs}
+            st["proxy"] += 1 if "proxy" in fid_set else 0
+            st["full"] += 1 if "full" in fid_set else 0
+            if "full" in fid_set:
+                full_recs = [r for r in recs if r.get("fidelity") == "full" and r.get("valid")]
+                if full_recs:
+                    st["full_valid"] += 1
+                    st["full_scores"].append(max(float(r.get("score", 0.0)) for r in full_recs))
+    operators: dict[str, Any] = {}
+    for op, st in sorted(op_stats.items(), key=lambda kv: (-kv[1]["attempts"], kv[0])):
+        scores = st.pop("full_scores")
+        st["full_score_mean"] = round(statistics.mean(scores), 4) if scores else None
+        st["full_score_max"] = round(max(scores), 4) if scores else None
+        st["valid_rate"] = round(st["valid"] / st["attempts"], 4) if st["attempts"] else None
+        st["full_yield"] = round(st["full_valid"] / st["attempts"], 4) if st["attempts"] else None
+        operators[op] = st
+    attempt_counts = [st["attempts"] for st in operators.values() if st["attempts"] > 0]
+    op_entropy: float | None = None
+    if len(attempt_counts) > 1:
+        total_attempts = sum(attempt_counts)
+        ent = -sum(
+            (n / total_attempts) * math.log(n / total_attempts) for n in attempt_counts
+        )
+        op_entropy = round(ent / math.log(len(attempt_counts)), 4)
+    weight_values = [float(v) for v in (operator_weights or {}).values()]
+    cap = float(search_config.get("operator_weight_cap", 5.0))
+    floor = float(search_config.get("operator_weight_floor", 0.1))
+    weight_stats = None
+    if weight_values:
+        weight_stats = {
+            "count": len(weight_values),
+            "mean": round(statistics.mean(weight_values), 3),
+            "min": round(min(weight_values), 3),
+            "max": round(max(weight_values), 3),
+            "at_cap": sum(1 for v in weight_values if v >= cap - 1e-6),
+            "at_floor": sum(1 for v in weight_values if v <= floor + 1e-6),
+            "cap": cap,
+            "floor": floor,
+        }
+
+    wall = None
+    if started and finished and finished >= started:
+        wall = round(float(finished) - float(started), 2)
+    elif eval_span and eval_span[0] is not None and eval_span[1] is not None:
+        wall = round(float(eval_span[1]) - float(eval_span[0]), 2)
+    result_info = {
+        "run_dir": run_dir,
+        "config": search_config,
+        "search_elapsed_seconds": last_result.get("elapsed_seconds"),
+        "wall_seconds_last_session": wall,
+        "new_evaluations": last_result.get("new_evaluations", {}),
+        "archive_bins_reported": last_result.get("archive_bins"),
+        "pareto_front_reported": last_result.get("pareto_front"),
+        "coverage_reported": last_result.get("coverage"),
+        "auto_verified": last_result.get("auto_verified", []),
+        "operator_weights": operator_weights,
+        "operator_weight_stats": weight_stats,
+        "operator_attempt_entropy": op_entropy,
+    }
+    return {
+        "run_dir": run_dir,
+        "run": result_info,
+        "funnel": funnel,
+        "quality": quality,
+        "coverage": coverage,
+        "diversity": diversity,
+        "lineage": lineage_summary,
+        "operators": operators,
+        "invalid_reasons": dict(invalid_reasons.most_common(15)),
+    }
+
+
+def format_audit(report: dict[str, Any]) -> str:
+    run = report["run"]
+    cfg = run.get("config") or {}
+    lines: list[str] = []
+    lines.append(f"Audit: {report['run_dir']}")
+    if cfg:
+        keep = (
+            "budget_seconds", "seed", "workers", "islands", "novelty_prob",
+            "novelty_weight", "coverage_prob", "crossover_prob",
+            "module_mutation_prob", "module_crossover_prob", "adapt_operators",
+            "uniform_explore_prob", "operator_weight_cap", "operator_weight_floor",
+            "max_special_share", "verify_special_top", "max_candidates", "builtins",
+        )
+        bits = [f"{k}={cfg.get(k)}" for k in keep if cfg.get(k) is not None]
+        lines.append("Config: " + " ".join(bits))
+    elapsed = run.get("search_elapsed_seconds")
+    if elapsed is None:
+        elapsed = run.get("wall_seconds_last_session")
+    if elapsed is not None:
+        lines.append(f"Elapsed: {float(elapsed):.1f}s")
+    new_ev = run.get("new_evaluations") or {}
+    if new_ev:
+        lines.append(
+            "Last session: " + " ".join(f"{k}={v}" for k, v in sorted(new_ev.items()))
+        )
+
+    funnel = report["funnel"]
+    bits = []
+    for fid in _FIDELITIES:
+        f = funnel.get(fid) or {}
+        bits.append(
+            f"{fid}={f.get('total', 0)} (valid {f.get('valid', 0)}, invalid {f.get('invalid', 0)})"
+        )
+    lines.append("Funnel: " + "; ".join(bits))
+
+    q = report["quality"]
+    fs = q["full_scores"]
+    if fs["count"]:
+        lines.append(
+            f"Full quality: n={fs['count']} mean={fs['mean']:.3f} median={fs['median']:.3f} "
+            f"max={fs['max']:.3f}; interesting={q['interesting_count']} "
+            f"({(q['interesting_rate'] or 0) * 100:.1f}%)"
+        )
+    else:
+        lines.append("Full quality: no valid full evaluations")
+    ps = q["proxy_scores"]
+    if ps["count"]:
+        lines.append(
+            f"Proxy quality: n={ps['count']} mean={ps['mean']:.3f} max={ps['max']:.3f}"
+        )
+    if q.get("proxy_full_correlation") is not None:
+        lines.append(
+            f"Proxy/full score correlation: {q['proxy_full_correlation']:.3f} "
+            f"(n={q.get('proxy_full_pairs', 0)} pairs)"
+        )
+    cm = q.get("criteria_means") or {}
+    crit_bits = [f"{k}={v:.2f}" for k, v in cm.items() if v is not None]
+    if crit_bits:
+        lines.append("Criteria means: " + " ".join(crit_bits))
+    if q.get("top"):
+        lines.append("Top full:")
+        for row in q["top"]:
+            lines.append(f"  {row['score']:.3f}  {row['summary']}  [{row['hash']}]")
+
+    cov = report["coverage"]
+    lines.append(
+        f"Coverage: core={len(cov.get('core_found', []))}/{len(cov.get('core_found', [])) + len(cov.get('core_missing', []))} "
+        f"({cov.get('core_coverage', 0.0) * 100:.1f}%) "
+        f"programs={cov.get('programs', 0)} distinct_features={cov.get('distinct_features', 0)}"
+    )
+    if cov.get("core_missing"):
+        lines.append("Missing core: " + ", ".join(cov["core_missing"]))
+    div = report["diversity"]
+    lines.append(
+        f"Diversity: unique_programs={div['unique_valid_programs']} "
+        f"archive_bins={div['archive_bins_observed']} families="
+        + ", ".join(f"{k}:{v}" for k, v in div["families"].items())
+    )
+    lin = report["lineage"]
+    lines.append(
+        f"Lineage: with_parent={lin['programs_with_parent']} mean_depth={lin['mean_depth']} "
+        f"max_depth={lin['max_depth']} migrations={lin['migrations_events']} "
+        f"moved={lin['migrations_moved']}"
+    )
+    if lin.get("island_record_counts"):
+        lines.append(
+            "Island records: "
+            + " ".join(f"{k}:{v}" for k, v in lin["island_record_counts"].items())
+        )
+
+    ops = report.get("operators") or {}
+    if ops:
+        lines.append("Operators (from lineage):")
+        for op, st in ops.items():
+            fm = st.get("full_score_mean")
+            fx = st.get("full_score_max")
+            extra = (
+                f" full_score_mean={fm:.3f} max={fx:.3f}"
+                if fm is not None
+                else ""
+            )
+            lines.append(
+                f"  {op:28s} attempts={st['attempts']:4d} valid={st['valid']:4d} "
+                f"proxy={st['proxy']:4d} full={st['full']:4d} full_valid={st['full_valid']:4d}"
+                + extra
+            )
+    weights = run.get("operator_weights") or {}
+    if weights:
+        lines.append(
+            "Operator weights: "
+            + " ".join(f"{k}={v:.2f}" for k, v in sorted(weights.items()))
+        )
+    ws = run.get("operator_weight_stats") or {}
+    if ws:
+        lines.append(
+            f"Operator weight stats: n={ws['count']} mean={ws['mean']:.2f} "
+            f"min={ws['min']:.2f} max={ws['max']:.2f} at_cap={ws['at_cap']} "
+            f"at_floor={ws['at_floor']} (cap={ws['cap']:.2f}, floor={ws['floor']:.2f})"
+        )
+    if run.get("operator_attempt_entropy") is not None:
+        lines.append(
+            f"Operator attempt entropy (normalized): {run['operator_attempt_entropy']:.3f}"
+        )
+    auto_verified = run.get("auto_verified") or []
+    if auto_verified:
+        lines.append("Auto-verified special finalists:")
+        for item in auto_verified:
+            lines.append(
+                f"  {item.get('hash')} full={float(item.get('full_score') or 0):.3f} "
+                f"verified={float(item.get('verified_score') or 0):.3f} "
+                f"delta={float(item.get('delta') or 0):+.3f}  {item.get('summary', '')}"
+            )
+    reasons = report.get("invalid_reasons") or {}
+    if reasons:
+        lines.append("Invalid reasons:")
+        for msg, n in reasons.items():
+            lines.append(f"  {n:4d}  {msg}")
+    return "\n".join(lines)
+
+
+__all__ = ["audit_run", "format_audit"]

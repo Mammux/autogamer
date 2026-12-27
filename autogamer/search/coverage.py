@@ -47,6 +47,8 @@ EXPECTED_FEATURES = {
     "blocked",
     "scoring",
     "trigger_effects",
+    "topology:hex",
+    "topology:graph",
 }
 
 
@@ -70,6 +72,13 @@ def record_features(record: dict[str, Any]) -> set[str]:
         family = "classic"
     feats.add(f"family:{family}")
     feats.add(f"mode:{mode}")
+    topology = str(board.get("topology", "square") or "square")
+    if topology != "square":
+        feats.add(f"topology:{topology}")
+    if topology == "graph" and any(
+        pl.get("win_type") == "connect" for pl in (s0, s1)
+    ):
+        feats.add("connect:custom_terminals")
     for pl in (s0, s1):
         wt = pl.get("win_type")
         if wt:
@@ -90,6 +99,8 @@ def record_features(record: dict[str, Any]) -> set[str]:
         feats.add("pie_rule")
     if setup.get("initial", "none") != "none":
         feats.add(f"initial:{setup.get('initial')}")
+    if setup.get("initial_pieces"):
+        feats.add("initial:pieces")
     if board.get("blocked"):
         feats.add("blocked")
     if setup.get("regions"):

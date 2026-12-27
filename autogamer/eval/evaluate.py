@@ -18,6 +18,7 @@ from autogamer.engine.game import (
     initial_state,
     legal_actions,
 )
+from autogamer.learn.device import describe_device, device_key, model_device, resolve_device
 from autogamer.learn.features import batch_features
 from autogamer.learn.mcts import root_policy, run_mcts
 from autogamer.learn.model import PolicyValueNet
@@ -72,6 +73,7 @@ class EvalConfig:
     search_eval_weight: float = 0.10
     interesting_threshold: float = 0.58
     seed_base: int = 0
+    device: str = "auto"  # auto, cpu, cuda[:N], mps, xpu, dml[:N] (or $AUTOGAMER_DEVICE)
     save_games_max: int = 4
     weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
     train_overrides: dict[str, Any] = field(
@@ -275,9 +277,10 @@ def _initial_q_viability(
     if not legal:
         return 0.0, 0, 0, 0.0
     x, s = batch_features(compiled, [st0])
+    dev = model_device(model)
     with torch.no_grad():
-        q, _ = model(torch.from_numpy(x), torch.from_numpy(s))
-    q_np = q[0].numpy()
+        q, _ = model(torch.from_numpy(x).to(dev), torch.from_numpy(s).to(dev))
+    q_np = q[0].cpu().numpy()
     q_legal = np.round(np.array([q_np[a] for a in legal], dtype=float), 6)
     best = float(q_legal.max())
     viable = int((q_legal >= best - margin).sum())
@@ -309,9 +312,10 @@ def _raw_opening_stats(
     if not legal:
         return 0.0, 0
     x, s = batch_features(compiled, [state])
+    dev = model_device(model)
     with torch.no_grad():
-        logits, _ = model(torch.from_numpy(x), torch.from_numpy(s))
-    vals = logits[0].numpy()[legal].astype(np.float64)
+        logits, _ = model(torch.from_numpy(x).to(dev), torch.from_numpy(s).to(dev))
+    vals = logits[0].cpu().numpy()[legal].astype(np.float64)
     vals = vals - vals.max()
     probs = np.exp(vals)
     probs /= max(1e-12, float(probs.sum()))
@@ -545,6 +549,8 @@ def evaluate_program(
         return _invalid_record(prog, cfg, errors, stats)
     compiled = compile_rules(prog)
     r_hash = p_hash
+    device = resolve_device(cfg.device)
+    device_label = describe_device(device)
     if progress:
         progress(f"[{r_hash}] {program_summary(prog)}")
 
@@ -562,14 +568,17 @@ def evaluate_program(
     trained: list[TrainingResult] = []
     models_by_seed: list[list[PolicyValueNet]] = []
     for si in range(cfg.seeds):
+        overrides = dict(cfg.train_overrides)
+        overrides.pop("device", None)
         tc = TrainingConfig(
             rounds=cfg.rounds,
             seed=cfg.seed_base + si,
-            **cfg.train_overrides,
+            device=device_key(device),
+            **overrides,
         )
         res = train(compiled, tc)
         trained.append(res)
-        models = [res.load_checkpoint(r) for r in range(cfg.rounds)]
+        models = [res.load_checkpoint(r, device=device) for r in range(cfg.rounds)]
         models_by_seed.append(models)
         if model_dir:
             os.makedirs(model_dir, exist_ok=True)
@@ -955,6 +964,7 @@ def evaluate_program(
         },
         "descriptors": {
             "board": f"{board['width']}x{board['height']}",
+            "topology": str(board.get("topology", "square") or "square"),
             "win_type": p0_spec.get("win_type", "line"),
             "k": p0_spec.get("k", 0),
             "mode": setup["mode"],
@@ -1003,6 +1013,7 @@ def evaluate_program(
         "training": {
             "rounds": cfg.rounds,
             "seeds": cfg.seeds,
+            "device": device_label,
             "train_overrides": cfg.train_overrides,
             "final_selfplay": last_train_stats,
         },

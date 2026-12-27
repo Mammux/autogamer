@@ -3,8 +3,9 @@
 The page embeds a small generic JavaScript implementation of the rule-program
 language (placement, movement, replacement/custodian/flip capture, piece
 movement/promotion, Go, line/group/majority/goal-zone objectives, misere, pie
-rule, initial setups, blocked cells and per-player rules).  It can be played hot-seat or against a
-small heuristic bot.
+rule, initial setups, blocked cells and per-player rules).  It can be played hot-seat, against a
+small heuristic bot, or against the trained policy exported from a saved run checkpoint (pure JS
+inference over rounded weights with the same features used in training).
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ class _SpecView:
         self.expr = spec.get("expr")
         self.goal_cells = tuple(int(c) for c in (spec.get("goal_cells") or ()))
         self.goal_mode = str(spec.get("goal_mode", "all"))
+        self.connect_from = tuple(int(c) for c in (spec.get("connect_from") or ()))
+        self.connect_to = tuple(int(c) for c in (spec.get("connect_to") or ()))
         self.phase_objectives = tuple(spec.get("phase_objectives") or ())
 
 
@@ -70,6 +73,8 @@ class _ProgramView:
         setup = p["setup"]
         self.width = int(board["width"])
         self.height = int(board["height"])
+        self.topology = str(board.get("topology", "square") or "square")
+        self.edges = tuple(tuple(int(c) for c in e) for e in (board.get("edges") or ()))
         self.blocked = tuple(int(c) for c in board.get("blocked", ()))
         self.mode = str(setup.get("mode", "place"))
         self.initial = str(setup.get("initial", "none"))
@@ -103,6 +108,8 @@ class _ProgramView:
         self.expr = spec0.expr
         self.goal_cells = spec0.goal_cells
         self.goal_mode = spec0.goal_mode
+        self.connect_from = spec0.connect_from
+        self.connect_to = spec0.connect_to
         self.phases = tuple(setup.get("phases") or ())
         self.phase_objectives = spec0.phase_objectives
         self.p0_rules = None if spec0.__dict__ == spec1.__dict__ else spec0
@@ -130,10 +137,18 @@ def _goal_text(spec: Any) -> str:
     elif spec.win_type == "area":
         text = "control more area than your opponent when the game ends"
     elif spec.win_type == "connect":
-        text = (
-            "connect your stones from one edge to the opposite edge "
-            "(X links top to bottom; O links left to right)"
-        )
+        cf = list(getattr(spec, "connect_from", ()) or ())
+        ct = list(getattr(spec, "connect_to", ()) or ())
+        if cf or ct:
+            text = (
+                "connect your stones between the designated terminal cells "
+                f"(from {cf or 'edge'} to {ct or 'edge'})"
+            )
+        else:
+            text = (
+                "connect your stones from one edge to the opposite edge "
+                "(X links top to bottom; O links left to right)"
+            )
     elif spec.win_type == "expr":
         text = (
             "satisfy the custom objective: "
@@ -476,6 +491,15 @@ def _rules_bullets(rs) -> list[str]:
     s1 = _player_view(rs, 1)
     same = s0 == s1
     bullets: list[str] = []
+    if rs.topology == "hex":
+        bullets.append(
+            "<strong>Board:</strong> hex grid; every cell has up to six neighbours, and rows use offset hex coordinates."
+        )
+    elif rs.topology == "graph":
+        bullets.append(
+            f"<strong>Board:</strong> graph with {rs.width * rs.height} indexed cells and {len(rs.edges)} edges; "
+            "adjacency, movement, connection and capture follow the listed graph edges."
+        )
 
     if same:
         bullets.append(f"<strong>Goal:</strong> {_esc(_goal_text(s0))}.")
@@ -587,7 +611,21 @@ def _rules_bullets(rs) -> list[str]:
     return bullets
 
 
-def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
+def _opponent_options(has_model: bool) -> str:
+    choices = [("model", "Trained model"), ("bot", "Practice bot"), ("human", "Two players")]
+    if not has_model:
+        choices = choices[1:]
+    return "".join(
+        f'<option value="{value}"{" selected" if idx == 0 else ""}>{label}</option>'
+        for idx, (value, label) in enumerate(choices)
+    )
+
+
+def render_play_page(
+    record: dict[str, Any],
+    run_name: str = "",
+    model: dict[str, Any] | None = None,
+) -> str:
     if record.get("program") is None:
         raise ValueError("evaluation record has no rule program; migrate the run first")
     program = canonical_program(record["program"])
@@ -600,6 +638,21 @@ def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
     plan_json = json.dumps(
         compile_program(program), sort_keys=True
     ).replace("</", "<\\/")
+    if model is not None:
+        label = str(model.get("label") or "trained model")
+        mode_note = (
+            f"You play X. The bot plays O with the trained policy ({label}). "
+            "Click a highlighted stone to see where it can move."
+        )
+        model_json = json.dumps(
+            model, sort_keys=True, separators=(",", ":")
+        ).replace("</", "<\\/")
+    else:
+        mode_note = (
+            "You play X. The bot plays O with a small built-in heuristic — "
+            "not the trained model. Click a highlighted stone to see where it can move."
+        )
+        model_json = "null"
     page = _TEMPLATE
     replacements = {
         "__TITLE__": _esc(title),
@@ -609,8 +662,12 @@ def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
         "__RULES_HTML__": rules_html,
         "__PROGRAM_JSON__": program_json,
         "__RULE_PLAN_JSON__": plan_json,
+        "__PLAY_MODEL_JSON__": model_json,
+        "__OPPONENT_OPTIONS__": _opponent_options(model is not None),
+        "__MODE_NOTE__": _esc(mode_note),
         "__CSS__": _CSS,
         "__ENGINE_JS__": PLAY_ENGINE_JS,
+        "__MODEL_JS__": PLAY_MODEL_JS,
         "__APP_JS__": PLAY_APP_JS,
     }
     for key, value in replacements.items():
@@ -618,12 +675,59 @@ def render_play_page(record: dict[str, Any], run_name: str = "") -> str:
     return page
 
 
+def find_play_model(
+    run_dir: str,
+    program_hash: str,
+    seed: int | None = None,
+) -> tuple[str, str] | None:
+    """Find the best saved checkpoint for a program in a run directory.
+
+    Verified (larger, deeper) finalists are preferred over full-evaluation
+    models, and the lowest seed wins unless ``seed`` is given.  Returns
+    ``(checkpoint_path, label)`` or ``None`` when no checkpoint is saved.
+    """
+    model_dirs = (
+        (os.path.join(run_dir, "models", "verified"), "verified model"),
+        (os.path.join(run_dir, "models"), "trained model"),
+    )
+    for directory, kind in model_dirs:
+        if not os.path.isdir(directory):
+            continue
+        prefix = f"{program_hash}_s"
+        found: list[tuple[int, str]] = []
+        for name in os.listdir(directory):
+            if not (name.startswith(prefix) and name.endswith(".pt")):
+                continue
+            mid = name[len(prefix) : -len(".pt")]
+            if not mid.isdigit():
+                continue
+            s = int(mid)
+            if seed is not None and s != int(seed):
+                continue
+            found.append((s, os.path.join(directory, name)))
+        if found:
+            found.sort()
+            s, path = found[0]
+            return path, f"{kind}, seed {s}"
+    return None
+
+
 def generate_play_page(
     run_dir: str,
     program_hash: str,
     out_path: str | None = None,
+    *,
+    model_path: str | None = None,
+    seed: int | None = None,
+    include_model: bool = True,
 ) -> str:
-    """Write a standalone playable HTML page for ``program_hash`` from a run."""
+    """Write a standalone playable HTML page for ``program_hash`` from a run.
+
+    Saved checkpoints for the program (``models/verified`` preferred over
+    ``models``) are embedded by default so the page can offer the trained
+    policy as an opponent.  Pass ``model_path`` to embed a specific checkpoint,
+    or ``include_model=False`` to keep the heuristic-only page.
+    """
     if not os.path.isdir(run_dir):
         raise FileNotFoundError(f"run directory not found: {run_dir}")
     store = RunStore(run_dir)
@@ -642,7 +746,29 @@ def generate_play_page(
         raise KeyError(f"no evaluation found for program {program_hash}")
     if not rec.get("valid", False):
         raise ValueError(f"program {program_hash} has an invalid evaluation; cannot build a game")
-    html_text = render_play_page(rec, run_name=os.path.basename(os.path.normpath(run_dir)))
+    if rec.get("program") is None:
+        raise ValueError("evaluation record has no rule program; migrate the run first")
+
+    model_payload = None
+    if model_path is not None:
+        from autogamer.learn.export import export_play_model
+
+        model_payload = export_play_model(
+            model_path, rec["program"], label=os.path.basename(model_path)
+        )
+    elif include_model:
+        found = find_play_model(run_dir, program_hash, seed=seed)
+        if found is not None:
+            ckpt_path, label = found
+            from autogamer.learn.export import export_play_model
+
+            model_payload = export_play_model(ckpt_path, rec["program"], label=label)
+
+    html_text = render_play_page(
+        rec,
+        run_name=os.path.basename(os.path.normpath(run_dir)),
+        model=model_payload,
+    )
     if out_path is None:
         out_path = os.path.join(run_dir, f"play-{program_hash}.html")
     parent = os.path.dirname(os.path.abspath(out_path))
@@ -662,9 +788,55 @@ PLAY_ENGINE_JS = r"""
   "use strict";
 
   var DIR_VECTORS = { h: [1, 0], v: [0, 1], d1: [1, 1], d2: [1, -1] };
+  var HEX_AXES = { h: [1, 0], d1: [0, 1], d2: [1, -1] };
+  var HEX_RAYS = [[1, 0], [0, 1], [1, -1], [-1, 0], [0, -1], [-1, 1]];
   var ORTHO = [[1, 0], [-1, 0], [0, 1], [0, -1]];
   var KING = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
   var SHAPE = [0, 1, 5, 25, 150, 1000, 8000];
+
+  function hexToAxial(cell, W) {
+    var x = cell % W, y = Math.floor(cell / W);
+    return [x - Math.floor((y - (y & 1)) / 2), y];
+  }
+  function hexFromAxial(q, r, W, H) {
+    var y = r, x = q + Math.floor((r - (r & 1)) / 2);
+    if (x < 0 || x >= W || y < 0 || y >= H) return -1;
+    return y * W + x;
+  }
+  function hexNeighbors(cell, W, H) {
+    var qr = hexToAxial(cell, W), out = [];
+    for (var i = 0; i < HEX_RAYS.length; i++) {
+      var c = hexFromAxial(qr[0] + HEX_RAYS[i][0], qr[1] + HEX_RAYS[i][1], W, H);
+      if (c >= 0) out.push(c);
+    }
+    out.sort(function (a, b) { return a - b; });
+    return out;
+  }
+  function hexRayCells(cell, W, H, dq, dr) {
+    var qr = hexToAxial(cell, W), out = [], step = 1;
+    while (true) {
+      var c = hexFromAxial(qr[0] + dq * step, qr[1] + dr * step, W, H);
+      if (c < 0) break;
+      out.push(c);
+      step++;
+    }
+    return out;
+  }
+  function topologyRays(cell, W, H, topology, dirs) {
+    if (topology === "hex") {
+      var out = [];
+      for (var h = 0; h < HEX_RAYS.length; h++) out.push(hexRayCells(cell, W, H, HEX_RAYS[h][0], HEX_RAYS[h][1]));
+      return out;
+    }
+    if (topology === "graph") return [];
+    var x0 = cell % W, y0 = Math.floor(cell / W), rays = [];
+    for (var d = 0; d < dirs.length; d++) {
+      var ray = [], x = x0 + dirs[d][0], y = y0 + dirs[d][1];
+      while (x >= 0 && x < W && y >= 0 && y < H) { ray.push(y * W + x); x += dirs[d][0]; y += dirs[d][1]; }
+      rays.push(ray);
+    }
+    return rays;
+  }
 
   function sharedSpec(rs) {
     return {
@@ -678,6 +850,8 @@ PLAY_ENGINE_JS = r"""
       capture: rs.capture === undefined ? null : rs.capture,
       goal_cells: rs.goal_cells || [],
       goal_mode: rs.goal_mode || "all",
+      connect_from: rs.connect_from || null,
+      connect_to: rs.connect_to || null,
       phase_objectives: rs.phase_objectives || []
     };
   }
@@ -697,6 +871,8 @@ PLAY_ENGINE_JS = r"""
           capture: s.capture === undefined ? null : s.capture,
           goal_cells: s.goal_cells || [],
           goal_mode: s.goal_mode || "all",
+          connect_from: s.connect_from || null,
+          connect_to: s.connect_to || null,
           phase_objectives: s.phase_objectives || []
         };
       }
@@ -705,27 +881,8 @@ PLAY_ENGINE_JS = r"""
   }
 
   function makeWindows(game, spec) {
-    var out = [];
-    if (spec.win_type !== "line") return out;
-    for (var di = 0; di < spec.directions.length; di++) {
-      var vec = DIR_VECTORS[spec.directions[di]];
-      if (!vec) continue;
-      var dx = vec[0], dy = vec[1];
-      for (var y0 = 0; y0 < game.H; y0++) {
-        for (var x0 = 0; x0 < game.W; x0++) {
-          var cells = [], ok = true;
-          for (var i = 0; i < spec.k; i++) {
-            var x = x0 + i * dx, y = y0 + i * dy;
-            if (x < 0 || x >= game.W || y < 0 || y >= game.H) { ok = false; break; }
-            var c = y * game.W + x;
-            if (game.blocked[c]) { ok = false; break; }
-            cells.push(c);
-          }
-          if (ok) out.push(cells);
-        }
-      }
-    }
-    return out;
+    if (spec.win_type !== "line") return [];
+    return lineWindowsFor(game, Number(spec.k), spec.directions || []);
   }
 
   function programToView(program) {
@@ -743,6 +900,8 @@ PLAY_ENGINE_JS = r"""
         capture: s.capture === undefined ? null : s.capture,
         goal_cells: s.goal_cells || [],
         goal_mode: s.goal_mode || "all",
+        connect_from: s.connect_from || null,
+        connect_to: s.connect_to || null,
         phase_objectives: s.phase_objectives || []
       };
     });
@@ -758,6 +917,7 @@ PLAY_ENGINE_JS = r"""
     for (var i = 0; i < legal.length; i++) if (legal[i].id === "royal_safety") hasRoyalSafety = true;
     return {
       width: board.width, height: board.height, blocked: board.blocked || [],
+      topology: board.topology || "square", edges: board.edges || [],
       win_type: specs[0].win_type, k: specs[0].k, directions: specs[0].directions || [],
       group_diagonal: !!specs[0].group_diagonal, misere: !!specs[0].misere,
       placement: specs[0].placement, movement: specs[0].movement, capture: specs[0].capture,
@@ -793,7 +953,9 @@ PLAY_ENGINE_JS = r"""
       phases: rs.phases || [],
       phaseCount: (rs.phases && rs.phases.length) || 1,
       maxTurns: rs.max_turns,
-      ortho: [], king: [], windows: [[], []],
+      topology: rs.topology || "square",
+      edges: rs.edges || [],
+      ortho: [], king: [], orthoRays: [], kingRays: [], windows: [[], []],
       hasMovement: false,
       pieceMode: rs.mode === "pieces", goMode: rs.mode === "go",
       passAction: -1, pieceIds: [], pieceRoyal: [],
@@ -810,20 +972,50 @@ PLAY_ENGINE_JS = r"""
       lineWindowsCache: {}
     };
     for (var bi = 0; bi < rs.blocked.length; bi++) game.blocked[rs.blocked[bi]] = true;
+    var graphAdj = [];
+    for (var ga = 0; ga < N; ga++) graphAdj.push([]);
+    if (game.topology === "graph") {
+      for (var ei = 0; ei < game.edges.length; ei++) {
+        var ea = Number(game.edges[ei][0]), eb = Number(game.edges[ei][1]);
+        if (ea >= 0 && ea < N && eb >= 0 && eb < N && ea !== eb) {
+          graphAdj[ea].push(eb);
+          graphAdj[eb].push(ea);
+        }
+      }
+      for (var gj = 0; gj < N; gj++) {
+        var uniq = {};
+        graphAdj[gj] = graphAdj[gj].filter(function (v) {
+          if (uniq[v]) return false;
+          uniq[v] = true;
+          return true;
+        }).sort(function (a, b2) { return a - b2; });
+      }
+    }
     for (var c = 0; c < N; c++) {
       var x = c % W, y = Math.floor(c / W);
       var on = [], kn = [];
-      for (var d = 0; d < ORTHO.length; d++) {
-        var nx = x + ORTHO[d][0], ny = y + ORTHO[d][1];
-        if (nx >= 0 && nx < W && ny >= 0 && ny < H) on.push(ny * W + nx);
-      }
-      for (var k = 0; k < KING.length; k++) {
-        var kx = x + KING[k][0], ky = y + KING[k][1];
-        if (kx >= 0 && kx < W && ky >= 0 && ky < H) kn.push(ky * W + kx);
+      if (game.topology === "hex") {
+        on = hexNeighbors(c, W, H);
+        kn = on.slice();
+      } else if (game.topology === "graph") {
+        on = graphAdj[c].slice();
+        kn = on.slice();
+      } else {
+        for (var d = 0; d < ORTHO.length; d++) {
+          var nx = x + ORTHO[d][0], ny = y + ORTHO[d][1];
+          if (nx >= 0 && nx < W && ny >= 0 && ny < H) on.push(ny * W + nx);
+        }
+        for (var k = 0; k < KING.length; k++) {
+          var kx = x + KING[k][0], ky = y + KING[k][1];
+          if (kx >= 0 && kx < W && ky >= 0 && ky < H) kn.push(ky * W + kx);
+        }
       }
       game.ortho.push(on);
       game.king.push(kn);
+      game.orthoRays.push(topologyRays(c, W, H, game.topology, ORTHO));
+      game.kingRays.push(topologyRays(c, W, H, game.topology, KING));
     }
+    game.axisRays = game.orthoRays;
     game.windows[0] = makeWindows(game, game.specs[0]);
     game.windows[1] = makeWindows(game, game.specs[1]);
     var goalSet = {};
@@ -991,22 +1183,37 @@ PLAY_ENGINE_JS = r"""
     return b;
   }
 
-  function connectionPath(game, board, player) {
-    var W = game.W, H = game.H, stone = player + 1;
-    var prev = {}, seen = {}, queue = [];
+  function connectTerminals(game, player, spec) {
+    var s = spec || game.specs[player] || {};
+    if (s.connect_from && s.connect_from.length && s.connect_to && s.connect_to.length) {
+      return { from: s.connect_from.map(Number), to: s.connect_to.map(Number) };
+    }
+    var W = game.W, H = game.H, from = [], to = [];
     if (player === 0) {
-      for (var x = 0; x < W; x++) {
-        if (board[x] === stone) { seen[x] = true; prev[x] = -1; queue.push(x); }
-      }
+      if (s.connect_from && s.connect_from.length) from = s.connect_from.map(Number);
+      else for (var x = 0; x < W; x++) from.push(x);
+      if (s.connect_to && s.connect_to.length) to = s.connect_to.map(Number);
+      else for (var x2 = 0; x2 < W; x2++) to.push((H - 1) * W + x2);
     } else {
-      for (var y = 0; y < H; y++) {
-        var c0 = y * W;
-        if (board[c0] === stone) { seen[c0] = true; prev[c0] = -1; queue.push(c0); }
-      }
+      if (s.connect_from && s.connect_from.length) from = s.connect_from.map(Number);
+      else for (var y = 0; y < H; y++) from.push(y * W);
+      if (s.connect_to && s.connect_to.length) to = s.connect_to.map(Number);
+      else for (var y2 = 0; y2 < H; y2++) to.push(y2 * W + (W - 1));
     }
-    function isTarget(cell) {
-      return player === 0 ? Math.floor(cell / W) === H - 1 : (cell % W) === W - 1;
+    return { from: from, to: to };
+  }
+
+  function connectionPath(game, board, player, spec) {
+    var stone = player + 1;
+    var prev = {}, seen = {}, queue = [];
+    var terms = connectTerminals(game, player, spec);
+    var targetSet = {};
+    for (var ti = 0; ti < terms.to.length; ti++) targetSet[Number(terms.to[ti])] = true;
+    for (var fi = 0; fi < terms.from.length; fi++) {
+      var fc = Number(terms.from[fi]);
+      if (board[fc] === stone && !seen[fc]) { seen[fc] = true; prev[fc] = -1; queue.push(fc); }
     }
+    function isTarget(cell) { return !!targetSet[cell]; }
     var head = 0;
     while (head < queue.length) {
       var cur = queue[head++];
@@ -1031,23 +1238,42 @@ PLAY_ENGINE_JS = r"""
   function lineWindowsFor(game, k, directions) {
     var key = String(k) + ":" + directions.slice().sort().join(",");
     if (game.lineWindowsCache[key]) return game.lineWindowsCache[key];
-    var out = [];
+    var out = [], seenMasks = {};
     var W = game.W, H = game.H;
+    if (game.topology === "graph") { game.lineWindowsCache[key] = out; return out; }
     for (var di = 0; di < directions.length; di++) {
+      if (game.topology === "hex") {
+        var axis = HEX_AXES[directions[di]];
+        if (!axis) continue;
+        for (var c0 = 0; c0 < game.N; c0++) {
+          if (game.blocked[c0]) continue;
+          var qr = hexToAxial(c0, W), cells = [], ok = true;
+          for (var hi = 0; hi < k; hi++) {
+            var hc = hexFromAxial(qr[0] + axis[0] * hi, qr[1] + axis[1] * hi, W, H);
+            if (hc < 0 || game.blocked[hc]) { ok = false; break; }
+            cells.push(hc);
+          }
+          if (ok) {
+            var mk = cells.slice().sort(function (a, b) { return a - b; }).join(",");
+            if (!seenMasks[mk]) { seenMasks[mk] = true; out.push(cells); }
+          }
+        }
+        continue;
+      }
       var vec = DIR_VECTORS[directions[di]];
       if (!vec) continue;
       var dx = vec[0], dy = vec[1];
       for (var y = 0; y < H; y++) {
         for (var x = 0; x < W; x++) {
-          var cells = [], ok = true;
+          var cells2 = [], ok2 = true;
           for (var i = 0; i < k; i++) {
             var nx = x + i * dx, ny = y + i * dy;
-            if (nx < 0 || nx >= W || ny < 0 || ny >= H) { ok = false; break; }
+            if (nx < 0 || nx >= W || ny < 0 || ny >= H) { ok2 = false; break; }
             var c = ny * W + nx;
-            if (game.blocked[c]) { ok = false; break; }
-            cells.push(c);
+            if (game.blocked[c]) { ok2 = false; break; }
+            cells2.push(c);
           }
-          if (ok) out.push(cells);
+          if (ok2) out.push(cells2);
         }
       }
     }
@@ -1090,6 +1316,11 @@ PLAY_ENGINE_JS = r"""
 
   function ruleConnect(game, board, player, source, target) {
     var stone = player + 1, W = game.W, H = game.H;
+    var sp = (game.specs[player] || {});
+    var defaultPair = player === 0 ? ["top", "bottom"] : ["left", "right"];
+    if ((sp.connect_from || sp.connect_to) && source === defaultPair[0] && target === defaultPair[1]) {
+      return connectionPath(game, board, player, sp) !== null;
+    }
     var starts = [];
     function onEdge(cell, edge) {
       var x = cell % W, y = Math.floor(cell / W);
@@ -1539,7 +1770,7 @@ PLAY_ENGINE_JS = r"""
       return goalMet(spec, board, stone);
     }
     if (spec.win_type === "connect") {
-      return connectionPath(game, board, player) !== null;
+      return connectionPath(game, board, player, spec) !== null;
     }
     if (spec.win_type === "line") {
       var wins = game.windows[player];
@@ -1600,7 +1831,7 @@ PLAY_ENGINE_JS = r"""
         if (comp.length >= spec.k) return comp;
       }
     } else if (spec.win_type === "connect") {
-      var path = connectionPath(game, board, player);
+      var path = connectionPath(game, board, player, spec);
       if (path) return path;
     } else if (spec.win_type === "goal") {
       if (goalMet(spec, board, stone)) {
@@ -1715,12 +1946,10 @@ PLAY_ENGINE_JS = r"""
           if (b[dst] === 0 || (replace && b[dst] === opp)) out.push(base + dst);
         }
       } else if (mv === "slide" || mv === "queen") {
-        var dirs = mv === "slide" ? ORTHO : KING;
-        var x0 = src % W, y0 = Math.floor(src / W);
-        for (var d = 0; d < dirs.length; d++) {
-          var x = x0 + dirs[d][0], y = y0 + dirs[d][1];
-          while (x >= 0 && x < W && y >= 0 && y < H) {
-            var dd = y * W + x;
+        var rays = mv === "slide" ? game.orthoRays[src] : game.kingRays[src];
+        for (var d = 0; d < rays.length; d++) {
+          for (var di = 0; di < rays[d].length; di++) {
+            var dd = rays[d][di];
             if (game.blocked[dd] || b[dd] === mine) break;
             if (b[dd] === 0) {
               out.push(base + dd);
@@ -1728,8 +1957,6 @@ PLAY_ENGINE_JS = r"""
               if (replace) out.push(base + dd);
               break;
             }
-            x += dirs[d][0];
-            y += dirs[d][1];
           }
         }
       } else if (mv === "any") {
@@ -1794,6 +2021,19 @@ PLAY_ENGINE_JS = r"""
         }
       }
     }
+    var effMapP = (game.pieceEffects && game.pieceEffects[mover]) || {};
+    var filteredActs = [];
+    for (var fi = 0; fi < acts.length; fi++) {
+      var fa = acts[fi], fsrc = Math.floor((fa - game.N) / game.N);
+      var ft = pt[fsrc];
+      var feff = effMapP[ft + ":" + fa];
+      if (feff && feff[0] === "push") {
+        var fpc = feff[1];
+        if (fpc === null || fpc === undefined || fpc === fsrc || b[fpc] !== 0) continue;
+      }
+      filteredActs.push(fa);
+    }
+    acts = filteredActs;
     if (game.royalCheck) {
       var safe = [];
       for (var ai = 0; ai < acts.length; ai++) {
@@ -2316,16 +2556,13 @@ PLAY_ENGINE_JS = r"""
     }
     if (action !== game.swapAction && (spec.capture === "custodian" || spec.capture === "flip")) {
       var captured = [];
-      var x0 = dest % W, y0 = Math.floor(dest / W);
-      for (var d = 0; d < ORTHO.length; d++) {
+      var capRays = game.axisRays[dest] || [];
+      for (var d = 0; d < capRays.length; d++) {
         var run = [];
-        var x = x0 + ORTHO[d][0], y = y0 + ORTHO[d][1];
-        while (x >= 0 && x < W && y >= 0 && y < H) {
-          var cc = y * W + x;
+        for (var cri = 0; cri < capRays[d].length; cri++) {
+          var cc = capRays[d][cri];
           if (b[cc] === oppStone) {
             run.push(cc);
-            x += ORTHO[d][0];
-            y += ORTHO[d][1];
           } else {
             if (b[cc] === mine && run.length > 0) {
               for (var r = 0; r < run.length; r++) captured.push(run[r]);
@@ -2534,10 +2771,240 @@ PLAY_ENGINE_JS = r"""
 """
 
 
+PLAY_MODEL_JS = r"""
+(function (root) {
+  "use strict";
+  var P = root.AutogamerPlay;
+
+  function linear(vec, weight, bias) {
+    var out = new Array(weight.length);
+    for (var o = 0; o < weight.length; o++) {
+      var row = weight[o];
+      var s = bias ? bias[o] : 0;
+      for (var i = 0; i < row.length; i++) s += row[i] * vec[i];
+      out[o] = s;
+    }
+    return out;
+  }
+
+  function conv3(a, weight, bias, w, h, cin, cout) {
+    var plane = w * h;
+    var out = new Float32Array(cout * plane);
+    for (var o = 0; o < cout; o++) {
+      var wo = weight[o];
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          var s = bias[o];
+          for (var ci = 0; ci < cin; ci++) {
+            var wc = wo[ci], ai = ci * plane;
+            for (var ky = 0; ky < 3; ky++) {
+              var yy = y + ky - 1;
+              if (yy < 0 || yy >= h) continue;
+              for (var kx = 0; kx < 3; kx++) {
+                var xx = x + kx - 1;
+                if (xx < 0 || xx >= w) continue;
+                s += wc[ky][kx] * a[ai + yy * w + xx];
+              }
+            }
+          }
+          out[o * plane + y * w + x] = s;
+        }
+      }
+    }
+    return out;
+  }
+
+  function reluInPlace(a) {
+    for (var i = 0; i < a.length; i++) if (a[i] < 0) a[i] = 0;
+    return a;
+  }
+
+  // Mirrors autogamer/learn/features.py: board planes plus scalar features
+  // from the perspective of the player to move.
+  function buildFeatures(model, game, state) {
+    var info = model.features, turn = state.turn;
+    var w = game.W, h = game.H, n = w * h;
+    if (w !== info.width || h !== info.height) throw new Error("model board size mismatch");
+    var channels = info.channels;
+    var x = new Float32Array(channels * n);
+    var own = turn + 1, opp = 2 - turn;
+    var c, v, ti;
+    if (game.pieceMode) {
+      for (c = 0; c < n; c++) {
+        v = state.board[c];
+        if (v !== 1 && v !== 2) continue;
+        ti = (state.pieceType && state.pieceType[c] !== undefined) ? state.pieceType[c] : 0;
+        if (ti < 0 || ti >= info.piece_count) continue;
+        x[((v === own ? 2 * ti : 2 * ti + 1) * n) + c] = 1;
+      }
+    } else {
+      for (c = 0; c < n; c++) {
+        v = state.board[c];
+        if (v === own) x[c] = 1;
+        else if (v === opp) x[n + c] = 1;
+      }
+    }
+    var blockedIdx = 2 * info.piece_count;
+    var emptyIdx = blockedIdx + 1;
+    var seatIdx = blockedIdx + 2;
+    for (c = 0; c < n; c++) {
+      var blocked = game.blocked[c] ? 1 : 0;
+      x[blockedIdx * n + c] = blocked;
+      x[emptyIdx * n + c] = (state.board[c] === 0 && !blocked) ? 1 : 0;
+      x[seatIdx * n + c] = turn === 0 ? 1 : 0;
+    }
+    if (info.has_resources) {
+      var resStart = 2 * info.piece_count + 3;
+      var fillResources = function (owner, uses, cds, base) {
+        for (var rc = 0; rc < n; rc++) {
+          if (state.board[rc] !== owner + 1) continue;
+          var rt = state.pieceType ? state.pieceType[rc] : -1;
+          if (rt < 0) continue;
+          var u = (uses && uses[rc] !== undefined) ? uses[rc] : -1;
+          var cd = (cds && cds[rc] !== undefined) ? cds[rc] : 0;
+          var unavailable = cd > 0 || (u >= 0 && u <= 0);
+          var cdCfg = Number(info.piece_cooldowns[rt] || 0);
+          var uCfg = Number(info.piece_max_uses[rt] || 0);
+          var cdNorm = cd > 0 ? Math.min(1, cd / Math.max(1, cdCfg + 1)) : 0;
+          var pressure = (uCfg > 0 && u >= 0)
+            ? Math.max(0, Math.min(1, 1 - u / Math.max(1, uCfg)))
+            : 0;
+          var activity = Math.max(cdNorm, pressure);
+          if (unavailable) x[base * n + rc] = 1;
+          x[(base + 1) * n + rc] = activity;
+        }
+      };
+      if (turn === 0) {
+        fillResources(0, state.uses0, state.cooldown0, resStart);
+        fillResources(1, state.uses1, state.cooldown1, resStart + 2);
+      } else {
+        fillResources(1, state.uses1, state.cooldown1, resStart);
+        fillResources(0, state.uses0, state.cooldown0, resStart + 2);
+      }
+    }
+    var scalars = new Float32Array(info.scalar_dim);
+    var ownCount = 0, oppCount = 0;
+    for (c = 0; c < n; c++) {
+      if (state.board[c] === own) ownCount++;
+      else if (state.board[c] === opp) oppCount++;
+    }
+    scalars[0] = ownCount / n;
+    scalars[1] = oppCount / n;
+    scalars[2] = state.ply / Math.max(1, info.max_turns);
+    for (var ci = 0; ci < info.context.length; ci++) scalars[3 + ci] = info.context[ci];
+    var idx = 3 + info.context.length;
+    if (info.action_points > 1) {
+      scalars[idx++] = Number(state.actionsLeft || 0) / Math.max(1, info.action_points);
+    }
+    if (info.phase_count > 1) {
+      scalars[idx++] = Number(state.phase || 0) / Math.max(1, info.phase_count - 1);
+      scalars[idx++] = Math.min(1, Number(state.phasePlies || 0) / 20);
+    }
+    if (info.topology && info.topology !== "square") {
+      scalars[idx++] = info.topology === "hex" ? 1 : 0;
+      scalars[idx++] = info.topology === "graph" ? 1 : 0;
+    }
+    return { x: x, scalars: scalars };
+  }
+
+  function predict(model, game, state) {
+    var feat = buildFeatures(model, game, state);
+    var x = feat.x, scalars = feat.scalars;
+    var cfg = model.config, wgt = model.weights;
+    var W = cfg.width, H = cfg.height, N = W * H, D = cfg.emb, C = cfg.channels;
+    var a = conv3(x, wgt["encoder.0.weight"], wgt["encoder.0.bias"], W, H, cfg.in_channels, C);
+    reluInPlace(a);
+    a = conv3(a, wgt["encoder.2.weight"], wgt["encoder.2.bias"], W, H, C, C);
+    reluInPlace(a);
+    var ctx = linear(scalars, wgt["context_proj.weight"], wgt["context_proj.bias"]);
+    var emb = new Array(N);
+    var cellVec = new Array(C);
+    for (var n = 0; n < N; n++) {
+      for (var c = 0; c < C; c++) cellVec[c] = a[c * N + n];
+      var e = linear(cellVec, wgt["cell_proj.weight"], wgt["cell_proj.bias"]);
+      for (var d = 0; d < D; d++) e[d] += ctx[d];
+      emb[n] = e;
+    }
+    var place = new Array(N), q = new Array(N), k = new Array(N);
+    var srcBias = new Array(N), dstBias = new Array(N);
+    for (n = 0; n < N; n++) {
+      var en = emb[n];
+      place[n] = linear(en, wgt["place_head.weight"], wgt["place_head.bias"])[0];
+      q[n] = linear(en, wgt["q_proj.weight"], null);
+      k[n] = linear(en, wgt["k_proj.weight"], null);
+      srcBias[n] = linear(en, wgt["src_bias.weight"], wgt["src_bias.bias"])[0];
+      dstBias[n] = linear(en, wgt["dst_bias.weight"], wgt["dst_bias.bias"])[0];
+    }
+    var typeBias = wgt["type_bias"];
+    var logits = new Float32Array(N + N * N + 1);
+    var scale = 1 / Math.sqrt(cfg.qk_dim);
+    for (var s = 0; s < N; s++) {
+      logits[s] = place[s] + typeBias[0];
+      var qs = q[s];
+      for (var t = 0; t < N; t++) {
+        var kt = k[t], dot = 0;
+        for (var z = 0; z < cfg.qk_dim; z++) dot += qs[z] * kt[z];
+        logits[N + s * N + t] = dot * scale + srcBias[s] + dstBias[t] + typeBias[1];
+      }
+    }
+    logits[N + N * N] = typeBias[2];
+    var pooled = new Array(D);
+    for (d = 0; d < D; d++) pooled[d] = 0;
+    for (n = 0; n < N; n++) {
+      for (d = 0; d < D; d++) pooled[d] += emb[n][d];
+    }
+    for (d = 0; d < D; d++) pooled[d] /= N;
+    var vinput = pooled.slice();
+    for (var si = 0; si < scalars.length; si++) vinput.push(scalars[si]);
+    var vh = linear(vinput, wgt["value_head.0.weight"], wgt["value_head.0.bias"]);
+    reluInPlace(vh);
+    var value = Math.tanh(linear(vh, wgt["value_head.2.weight"], wgt["value_head.2.bias"])[0]);
+    return { logits: logits, value: value, x: x, scalars: scalars };
+  }
+
+  function create(payload) {
+    if (!payload || payload.format !== "autogamer.play-model" || payload.version !== 1) {
+      throw new Error("unsupported play model payload");
+    }
+    return {
+      config: payload.model_config,
+      features: payload.features,
+      weights: payload.weights,
+      meta: { label: payload.label || "", seed: payload.seed, programHash: payload.program_hash }
+    };
+  }
+
+  function chooseAction(model, game, state) {
+    if (state.result !== null) return null;
+    var legal = P.legalActions(game, state);
+    if (legal.length === 0) return null;
+    if (legal.length === 1) return legal[0];
+    var logits = predict(model, game, state).logits;
+    var sorted = legal.slice().sort(function (a, b) { return a - b; });
+    var best = sorted[0], bestVal = logits[best];
+    for (var i = 1; i < sorted.length; i++) {
+      var val = logits[sorted[i]];
+      if (val > bestVal) { bestVal = val; best = sorted[i]; }
+    }
+    return best;
+  }
+
+  root.AutogamerModel = {
+    create: create,
+    features: buildFeatures,
+    predict: predict,
+    chooseAction: chooseAction
+  };
+})(typeof window !== "undefined" ? window : globalThis);
+"""
+
+
 PLAY_APP_JS = r"""
 (function () {
   "use strict";
   var P = window.AutogamerPlay;
+  var M = window.AutogamerModel;
+  var MODEL = window.__PLAY_MODEL__ ? M.create(window.__PLAY_MODEL__) : null;
   var PROGRAM = window.__RULE_PROGRAM__;
   var PROGRAM_HASH = document.getElementById("programHash").textContent;
   var game = P.createGame(PROGRAM);
@@ -2571,7 +3038,7 @@ PLAY_APP_JS = r"""
   };
   var RATING_KEY = "autogamer-play-rating:" + PROGRAM_HASH;
 
-  var mode = "bot";
+  var mode = MODEL ? "model" : "bot";
   var state = P.createState(game);
   var history = [];
   var moves = [];
@@ -2587,6 +3054,20 @@ PLAY_APP_JS = r"""
     : "";
   var NOTE_BOT = "You play X. The bot plays O with a small built-in heuristic — not the trained model. Click a highlighted stone to see where it can move." + PHASE_NOTE;
   var NOTE_HUMAN = "Pass and play: X and O take turns on this device. Select one of your stones to move it, or click a highlighted square to place." + PHASE_NOTE;
+  var MODEL_LABEL = MODEL && MODEL.meta && MODEL.meta.label ? MODEL.meta.label : "trained model";
+  var NOTE_MODEL = MODEL
+    ? "You play X. The bot plays O with the trained policy (" + MODEL_LABEL + "). Click a highlighted stone to see where it can move." + PHASE_NOTE
+    : NOTE_BOT;
+
+  function noteForMode(m) {
+    if (m === "model" && MODEL) return NOTE_MODEL;
+    if (m === "human") return NOTE_HUMAN;
+    return NOTE_BOT;
+  }
+
+  function isBotTurn() {
+    return (mode === "bot" || mode === "model") && state.turn === BOT;
+  }
 
   function loadScores() {
     try {
@@ -2667,7 +3148,28 @@ PLAY_APP_JS = r"""
 
   function buildBoard() {
     els.board.innerHTML = "";
+    els.board.classList.remove("board-topology-square", "board-topology-hex", "board-topology-graph");
+    els.board.classList.add("board-topology-" + (game.topology || "square"));
     els.board.style.gridTemplateColumns = "repeat(" + game.W + ", minmax(0, 1fr))";
+    if (game.topology === "graph" && document.createElementNS) {
+      var NS = "http:" + "//www.w3.org/2000/svg";
+      var svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("class", "edge-layer");
+      svg.setAttribute("viewBox", "0 0 " + game.W + " " + game.H);
+      svg.setAttribute("preserveAspectRatio", "none");
+      for (var ei = 0; ei < game.edges.length; ei++) {
+        var a = Number(game.edges[ei][0]), b = Number(game.edges[ei][1]);
+        var line = document.createElementNS(NS, "line");
+        line.setAttribute("x1", String((a % game.W) + 0.5));
+        line.setAttribute("y1", String(Math.floor(a / game.W) + 0.5));
+        line.setAttribute("x2", String((b % game.W) + 0.5));
+        line.setAttribute("y2", String(Math.floor(b / game.W) + 0.5));
+        line.setAttribute("stroke", "rgba(255,255,255,0.22)");
+        line.setAttribute("stroke-width", "0.035");
+        svg.appendChild(line);
+      }
+      els.board.appendChild(svg);
+    }
     cells = [];
     for (var i = 0; i < game.N; i++) {
       (function (cell) {
@@ -2675,6 +3177,10 @@ PLAY_APP_JS = r"""
         btn.type = "button";
         btn.className = "cell";
         btn.dataset.cell = String(cell);
+        if (game.topology === "hex") {
+          var row = Math.floor(cell / game.W);
+          if (row % 2 === 1) btn.style.transform = "translateX(50%)";
+        }
         btn.setAttribute("role", "gridcell");
         btn.addEventListener("click", function () { onCellClick(cell); });
         els.board.appendChild(btn);
@@ -2709,7 +3215,7 @@ PLAY_APP_JS = r"""
   }
 
   function render() {
-    var locked = state.result !== null || botThinking || (mode === "bot" && state.turn === BOT && state.result === null);
+    var locked = state.result !== null || botThinking || isBotTurn();
     var legal = state.result === null ? P.legalActions(game, state) : [];
     var legalSet = {};
     for (var li = 0; li < legal.length; li++) legalSet[legal[li]] = true;
@@ -2864,9 +3370,10 @@ PLAY_APP_JS = r"""
       botThinking = false;
       var action;
       try {
-        action = P.chooseBotMove(game, state);
+        if (mode === "model" && MODEL) action = M.chooseAction(MODEL, game, state);
+        else action = P.chooseBotMove(game, state);
       } catch (e) {
-        action = null;
+        try { action = P.chooseBotMove(game, state); } catch (e2) { action = null; }
       }
       if (action === null) { render(); return; }
       makeMove(action);
@@ -2893,13 +3400,13 @@ PLAY_APP_JS = r"""
       recordResult(state.result);
       resultRecorded = true;
     }
-    if (state.result === null && mode === "bot" && state.turn === BOT) scheduleBot();
+    if (state.result === null && isBotTurn()) scheduleBot();
     render();
   }
 
   function onCellClick(cell) {
     if (state.result !== null || botThinking) return;
-    if (mode === "bot" && state.turn !== HUMAN) return;
+    if (isBotTurn()) return;
     var legal = P.legalActions(game, state);
     if (selected !== null) {
       var moveAction = game.N + selected * game.N + cell;
@@ -2916,7 +3423,7 @@ PLAY_APP_JS = r"""
 
   function onSwapClick() {
     if (state.result !== null || botThinking) return;
-    if (mode === "bot" && state.turn !== HUMAN) return;
+    if (isBotTurn()) return;
     var legal = P.legalActions(game, state);
     if (legal.indexOf(game.swapAction) !== -1) makeMove(game.swapAction);
   }
@@ -2954,7 +3461,7 @@ PLAY_APP_JS = r"""
 
   function onModeChange() {
     mode = els.modeSelect.value;
-    els.modeNote.textContent = mode === "bot" ? NOTE_BOT : NOTE_HUMAN;
+    els.modeNote.textContent = noteForMode(mode);
     newGame();
   }
 
@@ -2965,7 +3472,7 @@ PLAY_APP_JS = r"""
   els.modeSelect.addEventListener("change", onModeChange);
   if (els.saveRatingBtn) els.saveRatingBtn.addEventListener("click", function () { persistRating(); });
   if (els.exportRatingBtn) els.exportRatingBtn.addEventListener("click", exportRating);
-  els.modeNote.textContent = NOTE_BOT;
+  els.modeNote.textContent = noteForMode(mode);
   restoreRating();
   render();
 })();
@@ -3027,8 +3534,14 @@ h1 .accent { background: linear-gradient(90deg, var(--x) 10%, var(--gold) 90%); 
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 -10px 30px rgba(0, 0, 0, 0.25);
   --ghost: rgba(255, 255, 255, 0.2);
 }
+.board { position: relative; }
 .board.turn-x { --ghost: rgba(255, 123, 108, 0.75); }
 .board.turn-o { --ghost: rgba(88, 207, 255, 0.75); }
+.board-topology-hex { padding-left: clamp(18px, 3vw, 32px); }
+.board-topology-hex .cell { border-radius: 22%; }
+.board-topology-graph .edge-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
+.board-topology-graph .cell { z-index: 1; }
+.board-topology-graph .cell.blocked { visibility: hidden; }
 .cell {
   position: relative; display: flex; align-items: center; justify-content: center;
   aspect-ratio: 1 / 1; width: 100%; min-width: 0; padding: 0;
@@ -3185,13 +3698,10 @@ __CSS__
           <button type="button" class="btn" id="swapBtn" hidden>Swap sides (pie rule)</button>
           <label class="mode-select" for="modeSelect">
             Opponent
-            <select id="modeSelect">
-              <option value="bot">Practice bot</option>
-              <option value="human">Two players</option>
-            </select>
+            <select id="modeSelect">__OPPONENT_OPTIONS__</select>
           </label>
         </div>
-        <p class="mode-note" id="modeNote">You play X. The bot plays O with a small built-in heuristic — not the trained model.</p>
+        <p class="mode-note" id="modeNote">__MODE_NOTE__</p>
       </div>
 
       <aside class="sidebar">
@@ -3267,8 +3777,12 @@ __CSS__
   </main>
   <script>window.__RULE_PROGRAM__ = __PROGRAM_JSON__;</script>
   <script>window.__RULE_PLAN__ = __RULE_PLAN_JSON__;</script>
+  <script>window.__PLAY_MODEL__ = __PLAY_MODEL_JSON__;</script>
   <script>
 __ENGINE_JS__
+  </script>
+  <script>
+__MODEL_JS__
   </script>
   <script>
 __APP_JS__

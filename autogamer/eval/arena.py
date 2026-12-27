@@ -15,6 +15,7 @@ from autogamer.engine.game import (
     legal_actions,
     step,
 )
+from autogamer.learn.device import model_device
 from autogamer.learn.features import batch_features
 from autogamer.learn.mcts import root_policy, run_mcts
 from autogamer.learn.model import PolicyValueNet
@@ -72,17 +73,20 @@ class NeuralAgent:
         mask_np = np.zeros((n, compiled.action_space), dtype=bool)
         for i, st in enumerate(states):
             mask_np[i, legal_actions(compiled, st)] = True
+        dev = model_device(self.model)
         with torch.no_grad():
-            logits, values = self.model(torch.from_numpy(x_np), torch.from_numpy(s_np))
-            masked = logits.masked_fill(~torch.from_numpy(mask_np), -1e9)
+            logits, values = self.model(
+                torch.from_numpy(x_np).to(dev), torch.from_numpy(s_np).to(dev)
+            )
+            masked = logits.masked_fill(~torch.from_numpy(mask_np).to(dev), -1e9)
             if greedy:
                 actions = masked.argmax(dim=1)
             else:
                 probs = torch.softmax(masked, dim=1)
                 actions = torch.multinomial(probs, 1).squeeze(1)
-        acts_np = actions.numpy().astype(np.int64)
-        vals_np = values.numpy().astype(np.float32)
-        logits_np = masked.numpy() if return_logits else None
+        acts_np = actions.cpu().numpy().astype(np.int64)
+        vals_np = values.cpu().numpy().astype(np.float32)
+        logits_np = masked.cpu().numpy() if return_logits else None
         return acts_np, vals_np, logits_np
 
 
@@ -131,12 +135,13 @@ class MCTSAgent:
             mask_np = np.zeros((len(states), compiled.action_space), dtype=bool)
             for i, st in enumerate(states):
                 mask_np[i, legal_actions(compiled, st)] = True
+            dev = model_device(self.model)
             with torch.no_grad():
                 logits, _ = self.model(
-                    torch.from_numpy(x_np), torch.from_numpy(s_np)
+                    torch.from_numpy(x_np).to(dev), torch.from_numpy(s_np).to(dev)
                 )
-                masked = logits.masked_fill(~torch.from_numpy(mask_np), -1e9)
-            raw_actions = masked.argmax(dim=1).numpy()
+                masked = logits.masked_fill(~torch.from_numpy(mask_np).to(dev), -1e9)
+            raw_actions = masked.argmax(dim=1).cpu().numpy()
         acts: list[int] = []
         vals: list[float] = []
         policies = np.zeros((len(states), compiled.action_space), dtype=np.float32)

@@ -218,10 +218,14 @@ class ProgramRuntime:
         key = (int(k), tuple(sorted(directions)))
         masks = self._mask_cache.get(key)
         if masks is None:
-            blocked = (self.compiled.program.get("board") or {}).get("blocked", [])
-            masks = geometry.line_window_masks_wh(
-                self.compiled.w, self.compiled.h, blocked, int(k), key[1]
-            )
+            topo = getattr(self.compiled, "topology_obj", None)
+            if topo is not None:
+                masks = topo.line_window_masks(int(k), key[1])
+            else:
+                blocked = (self.compiled.program.get("board") or {}).get("blocked", [])
+                masks = geometry.line_window_masks_wh(
+                    self.compiled.w, self.compiled.h, blocked, int(k), key[1]
+                )
             self._mask_cache[key] = masks
         return masks
 
@@ -230,6 +234,20 @@ class ProgramRuntime:
         board = self._board(player)
         if board == 0:
             return False
+        topo = getattr(self.compiled, "topology_obj", None)
+        custom_sets = getattr(self.compiled, "connect_custom", None)
+        default_pair = ("top", "bottom") if int(player) == 0 else ("left", "right")
+        raw_players = (self.compiled.program.get("players") or [])
+        raw_spec = raw_players[int(player)] if int(player) < len(raw_players) else {}
+        if (
+            custom_sets is not None
+            and (source, target) == default_pair
+            and (raw_spec.get("connect_from") is not None or raw_spec.get("connect_to") is not None)
+        ):
+            starts, targets = custom_sets[int(player)]
+            return geometry.has_connection_cells(
+                board, list(starts), list(targets), self.compiled.ortho_nbrs
+            )
         seen = 0
         stack = [c for c in _edge_cells(w, h, source) if board & (1 << c)]
         while stack:
@@ -252,10 +270,15 @@ class ProgramRuntime:
         if board == 0:
             return False
         w, h, n = self.compiled.w, self.compiled.h, self.compiled.n
-        boundary = set(range(w))
-        boundary |= {(h - 1) * w + x for x in range(w)}
-        boundary |= {y * w for y in range(h)}
-        boundary |= {y * w + (w - 1) for y in range(h)}
+        topo = getattr(self.compiled, "topology_obj", None)
+        if topo is not None:
+            boundary = set(topo.edge_cells("top")) | set(topo.edge_cells("bottom"))
+            boundary |= set(topo.edge_cells("left")) | set(topo.edge_cells("right"))
+        else:
+            boundary = set(range(w))
+            boundary |= {(h - 1) * w + x for x in range(w)}
+            boundary |= {y * w for y in range(h)}
+            boundary |= {y * w + (w - 1) for y in range(h)}
         seen = 0
         stack = []
         for c in boundary:
@@ -330,7 +353,12 @@ class ProgramRuntime:
             return geometry.has_line(self._board(player), self._line_masks(k, directions))
         if name == "group":
             player, k, diagonal = int(args[0]), int(args[1]), bool(args[2])
-            return geometry.has_group(self._board(player), k, c.w, c.h, diagonal)
+            nbrs = (
+                c.king_nbrs
+                if diagonal and getattr(c, "topology", "square") == "square"
+                else c.ortho_nbrs
+            )
+            return geometry.has_group_adj(self._board(player), k, nbrs)
         if name == "connect":
             return self._connect(int(args[0]), str(args[1]), str(args[2]))
         if name == "ring":
@@ -414,6 +442,22 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
     p["version"] = IR_SCHEMA_VERSION
     board = p.get("board") or {}
     board["blocked"] = sorted(int(c) for c in board.get("blocked", []))
+    topology = str(board.get("topology", "square") or "square").lower()
+    if topology == "square":
+        board.pop("topology", None)
+        board.pop("edges", None)
+    else:
+        board["topology"] = topology
+        if topology == "graph":
+            edges = []
+            for edge in board.get("edges") or []:
+                if isinstance(edge, (list, tuple)) and len(edge) == 2:
+                    a, b = int(edge[0]), int(edge[1])
+                    edges.append([min(a, b), max(a, b)])
+            board["edges"] = sorted({(a, b) for a, b in edges})
+            board["edges"] = [[a, b] for a, b in board["edges"]]
+        else:
+            board.pop("edges", None)
     p["board"] = board
     setup = p.get("setup") or {}
     setup["initial_pieces"] = sorted(
@@ -448,6 +492,10 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
         if spec.get("win_type") == "goal" or spec.get("goal_cells") is not None:
             spec["goal_cells"] = sorted({int(c) for c in (spec.get("goal_cells") or [])})
             spec["goal_mode"] = str(spec.get("goal_mode", "all"))
+        if spec.get("connect_from") is not None:
+            spec["connect_from"] = sorted({int(c) for c in spec["connect_from"]})
+        if spec.get("connect_to") is not None:
+            spec["connect_to"] = sorted({int(c) for c in spec["connect_to"]})
         po = spec.get("phase_objectives")
         if isinstance(po, list):
             new_po = []
@@ -465,6 +513,10 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
                         {int(c) for c in (ps.get("goal_cells") or [])}
                     )
                     ps["goal_mode"] = str(ps.get("goal_mode", "all"))
+                if ps.get("connect_from") is not None:
+                    ps["connect_from"] = sorted({int(c) for c in ps["connect_from"]})
+                if ps.get("connect_to") is not None:
+                    ps["connect_to"] = sorted({int(c) for c in ps["connect_to"]})
                 new_po.append(ps)
             spec["phase_objectives"] = new_po
     p["players"] = players

@@ -1,0 +1,277 @@
+import numpy as np
+import pytest
+
+from autogamer.engine import compile_rules, initial_state, legal_actions, step
+from autogamer.engine.game import _piece_legal_actions
+from autogamer.search.coverage import record_features
+from autogamer.rules import move_pattern, piece_def
+from autogamer.learn.features import feature_shapes, batch_features
+from autogamer.play_page import render_play_page
+from autogamer.rules import BUILTINS, build_program, player_spec
+from autogamer.rules.program import canonical_program, program_hash
+from autogamer.rules.program_modules import program_summary
+from autogamer.rules.program_ops import (
+    _base_of,
+    _op_graph_edges,
+    _op_topology,
+    random_program,
+)
+from autogamer.rules.program_validate import structural_program_errors
+from autogamer.rules.search_mutate import propose_program_mutation
+from tests.test_mechanics import _assert_js_matches, _js_state
+
+
+def _record(prog):
+    return {
+        "program_hash": program_hash(prog),
+        "program": prog,
+        "summary": program_summary(prog),
+        "valid": True,
+    }
+
+
+def _edge_set():
+    return [
+        [0, 1], [1, 2], [2, 5], [5, 8], [0, 3], [3, 6], [6, 7], [7, 8],
+        [1, 4], [4, 7], [3, 4], [4, 5],
+    ]
+
+
+def _hex_line():
+    return build_program(
+        width=4, height=4, topology="hex", win_type="line", k=3,
+        directions=("h", "d1", "d2"), mode="place", max_turns=16,
+    )
+
+
+def _graph_connect():
+    p0 = player_spec(win_type="connect", connect_from=[0], connect_to=[8], placement="any")
+    p1 = player_spec(win_type="connect", connect_from=[0], connect_to=[8], placement="any")
+    return build_program(
+        width=3, height=3, topology="graph", edges=_edge_set(), win_type="connect",
+        p0_rules=p0, p1_rules=p1, max_turns=18,
+    )
+
+
+def test_hex_engine_lines_capture_go_and_js_parity():
+    prog = _hex_line()
+    assert structural_program_errors(prog) == []
+    assert "topology=hex" in program_summary(prog)
+    assert prog["board"]["topology"] == "hex"
+    c = compile_rules(prog)
+    assert c.topology == "hex"
+    assert c.ortho_nbrs[0] == (1, 4)
+    assert len(c.ortho_nbrs[5]) == 6
+    # horizontal top-row win for X: 0, 1, 2; O plays 4, 5
+    seq = [0, 4, 1, 5, 2]
+    st = initial_state(c)
+    for a in seq:
+        st = step(c, st, a)
+    assert st.result == 0
+    _assert_js_matches(c, _js_state(prog, seq), st)
+
+    cap = build_program(
+        width=4, height=4, topology="hex", win_type="majority", mode="place",
+        capture="custodian", max_turns=16,
+    )
+    assert structural_program_errors(cap) == []
+    cc = compile_rules(cap)
+    stc = initial_state(cc)
+    for a in (1, 2, 3):
+        stc = step(cc, stc, a)
+    assert not (stc.p0 & (1 << 2)) and not (stc.p1 & (1 << 2))  # bracketed O at 2 removed
+    _assert_js_matches(cc, _js_state(cap, [1, 2, 3]), stc)
+
+    go = build_program(
+        width=4, height=4, topology="hex", mode="go", win_type="area", komi=0.5, max_turns=60
+    )
+    assert structural_program_errors(go) == []
+    cg = compile_rules(go)
+    assert len(legal_actions(cg, initial_state(cg))) == 17
+    stg = initial_state(cg)
+    for a in (0, 1, 4, 5, 15):
+        stg = step(cg, stg, a)
+    _assert_js_matches(cg, _js_state(go, [0, 1, 4, 5, 15]), stg)
+
+
+def test_hex_validation_and_features():
+    assert structural_program_errors(
+        build_program(width=4, height=4, topology="hex", win_type="line", k=3,
+                      directions=("h", "v"), mode="place", max_turns=16)
+    )
+    assert structural_program_errors(
+        build_program(width=4, height=4, topology="hex", win_type="line", k=3,
+                      directions=("h",), mode="place", placement="gravity", max_turns=16)
+    )
+    assert structural_program_errors(
+        build_program(width=4, height=4, topology="hex", win_type="group", k=3,
+                      mode="move", initial="checker", max_turns=16)
+    )
+    prog = _hex_line()
+    c = compile_rules(prog)
+    assert feature_shapes(c)[1] == 3 + 17 + 2
+    x, s = batch_features(c, [initial_state(c)])
+    assert x.shape == (1, 5, 4, 4)
+    assert list(s[0, -2:]) == [1.0, 0.0]
+
+
+def test_graph_engine_connect_group_go_and_js_parity():
+    prog = _graph_connect()
+    assert structural_program_errors(prog) == []
+    assert "topology=graph" in program_summary(prog)
+    c = compile_rules(prog)
+    assert c.ortho_nbrs[0] == (1, 3)
+    assert c.ortho_nbrs[4] == (1, 3, 5, 7)
+    seq = [0, 3, 1, 6, 2, 7, 5, 4, 8]
+    st = initial_state(c)
+    for a in seq:
+        assert a in legal_actions(c, st)
+        st = step(c, st, a)
+    assert st.result == 0
+    _assert_js_matches(c, _js_state(prog, seq), st)
+
+    gg = build_program(
+        width=3, height=3, topology="graph", edges=_edge_set(), win_type="group",
+        k=3, mode="place", max_turns=18,
+    )
+    assert structural_program_errors(gg) == []
+    cg = compile_rules(gg)
+    stg = initial_state(cg)
+    for a in (0, 2, 1, 5, 3):
+        stg = step(cg, stg, a)
+    assert stg.result == 0  # X owns the connected group 0-1-3
+    _assert_js_matches(cg, _js_state(gg, [0, 2, 1, 5, 3]), stg)
+
+    ggo = build_program(
+        width=3, height=3, topology="graph", edges=_edge_set(), mode="go",
+        win_type="area", max_turns=40,
+    )
+    assert structural_program_errors(ggo) == []
+    cgo = compile_rules(ggo)
+    stgo = initial_state(cgo)
+    for a in (0, 1, 2, 3, 5):
+        stgo = step(cgo, stgo, a)
+    _assert_js_matches(cgo, _js_state(ggo, [0, 1, 2, 3, 5]), stgo)
+    x, s = batch_features(c, [initial_state(c)])
+    assert x.shape == (1, 5, 3, 3)
+    assert list(s[0, -2:]) == [0.0, 1.0]
+
+
+def test_graph_validation_restrictions():
+    edges = _edge_set()
+    # line objective deferred on graph
+    assert any(
+        "line objective is not supported on graph" in e
+        for e in structural_program_errors(
+            build_program(width=3, height=3, topology="graph", edges=edges,
+                          win_type="line", k=3, directions=("h",), mode="place", max_turns=18)
+        )
+    )
+    assert structural_program_errors(
+        build_program(width=3, height=3, topology="graph", edges=edges, win_type="majority",
+                      mode="move", movement="slide", initial="none", max_turns=18)
+    )
+    assert structural_program_errors(
+        build_program(width=3, height=3, topology="graph", edges=edges, win_type="majority",
+                      mode="place", placement="gravity", max_turns=18)
+    )
+    # connect needs explicit terminals on graph
+    assert any(
+        "explicit connect_from and connect_to" in e
+        for e in structural_program_errors(
+            build_program(width=3, height=3, topology="graph", edges=edges,
+                          win_type="connect", mode="place", max_turns=18)
+        )
+    )
+    # structural graph errors
+    assert any(
+        "self-loop" in e or "isolated" in e or "connected" in e or "duplicate" in e
+        for e in structural_program_errors(
+            build_program(width=3, height=3, topology="graph", edges=[[0, 0], [0, 1]],
+                          win_type="majority", mode="place", max_turns=18)
+        )
+    )
+    assert structural_program_errors(
+        build_program(width=3, height=3, topology="graph", edges=[[0, 1]],
+                      win_type="majority", mode="place", max_turns=18)
+    )
+
+
+def test_topology_mutations_and_random_programs():
+    base = _base_of(BUILTINS["three_in_row_4x4"])
+    rng = np.random.default_rng(0)
+    hexp = None
+    graphp = None
+    for _ in range(80):
+        out = _op_topology(base, rng)
+        if out is None:
+            continue
+        topo = out["board"].get("topology", "square")
+        if topo == "hex" and hexp is None:
+            hexp = out
+        if topo == "graph" and graphp is None:
+            graphp = out
+        if hexp is not None and graphp is not None:
+            break
+    assert hexp is not None and graphp is not None
+    assert not structural_program_errors(hexp)
+    assert not structural_program_errors(graphp)
+    assert graphp["board"]["edges"]
+    changed = _op_graph_edges(_base_of(graphp), np.random.default_rng(3))
+    assert changed is not None and not structural_program_errors(changed)
+
+    hex_line = _hex_line()
+    produced = 0
+    for i in range(20):
+        res = propose_program_mutation(hex_line, np.random.default_rng(i))
+        if res is not None:
+            assert not structural_program_errors(res[0])
+            produced += 1
+    assert produced >= 10
+
+    for i in range(20):
+        q = random_program(np.random.default_rng(100 + i))
+        assert not structural_program_errors(q)
+
+
+def test_piece_push_action_filter_and_coverage_and_viability():
+    piece = piece_def(
+        "P",
+        (
+            move_pattern(rays=((1, 1),), capture="capture", displacement="push"),
+            move_pattern(steps=((2, 2),), capture="capture", displacement="push"),
+        ),
+    )
+    prog = build_program(
+        width=5, height=5, mode="pieces", win_type="majority", placement=None,
+        movement=None, capture=None, pieces=(piece,),
+        initial_pieces=((0, 0, "P"), (1, 12, "P"), (1, 18, "P")),
+        max_turns=40, repetition_limit=None,
+    )
+    c = compile_rules(prog)
+    st = initial_state(c)
+    acts = _piece_legal_actions(c, st)
+    # action 0->12 would push via the ray onto occupied cell 18; only the
+    # step pattern could push to 24, but the stored effect uses the ray cell,
+    # so the engine must not offer that action.
+    assert (25 + 0 * 25 + 12) not in acts
+    # coverage now recognises explicit piece layouts as initial:pieces
+    assert "initial:pieces" in record_features({"program": prog})
+
+    from autogamer.rules.search_mutate import program_quick_viable
+
+    immediate = build_program(
+        width=3, height=3, win_type="goal", goal_cells=(4,), goal_mode="any",
+        mode="place", max_turns=16,
+    )
+    assert program_quick_viable(immediate) is False
+    assert program_quick_viable(_hex_line()) is True
+
+
+def test_play_page_renders_hex_and_graph():
+    hex_text = render_play_page(_record(_hex_line()), run_name="demo")
+    assert "hex grid" in hex_text and "topology" in hex_text
+    graph_text = render_play_page(_record(_graph_connect()), run_name="demo")
+    assert "graph with 9 indexed cells and 12 edges" in graph_text
+    assert "designated terminal cells" in graph_text
+    assert "board-topology-graph" in graph_text

@@ -58,8 +58,10 @@ def descriptor(record: dict[str, Any]) -> str:
     else:
         draw_bucket = "lowdraw" if draw < 0.15 else ("middraw" if draw < 0.5 else "highdraw")
 
+    topology = str(board.get("topology", "square") or "square")
+    topo_bit = "" if topology == "square" else f"{topology}|"
     return (
-        f"{size}|{win_type}{k}|{mode}|{has_movement}|cap={capture}|init={initial}|"
+        f"{topo_bit}{size}|{win_type}{k}|{mode}|{has_movement}|cap={capture}|init={initial}|"
         f"{misere}|{pie}|{asymmetric}|{length_bucket}|{draw_bucket}"
     )
 

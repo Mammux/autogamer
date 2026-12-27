@@ -1,6 +1,8 @@
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import copy
@@ -53,11 +55,19 @@ def _promotion_program(promotes_to="R", promotion_cells=None):
 
 def _js_state(program, actions):
     jsc = shutil.which("jsc") or "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
-    if not Path(jsc).exists():
-        pytest.skip("JavaScriptCore jsc not available")
+    node = shutil.which("node")
+    if Path(jsc).exists():
+        runtime = [jsc]
+        prefix = ""
+    elif node:
+        runtime = [node]
+        prefix = "globalThis.print = console.log;\n"
+    else:
+        pytest.skip("no JavaScript runtime (jsc or node) available")
     plan = compile_program(program)
     script = (
-        "globalThis.__RULE_PLAN__ = " + json.dumps(plan) + ";\n"
+        prefix
+        + "globalThis.__RULE_PLAN__ = " + json.dumps(plan) + ";\n"
         + PLAY_ENGINE_JS
         + "\nvar program = " + json.dumps(program) + ";\n"
         + "var game = AutogamerPlay.createGame(program);\n"
@@ -69,9 +79,15 @@ def _js_state(program, actions):
         + "actionsLeft: state.actionsLeft, phase: state.phase, phasePlies: state.phasePlies, "
         + "uses0: state.uses0, uses1: state.uses1, cooldown0: state.cooldown0, cooldown1: state.cooldown1}));\n"
     )
-    path = Path("/tmp/autogamer_mechanics_parity.js")
-    path.write_text(script)
-    out = subprocess.check_output([jsc, str(path)], text=True)
+    path = Path(tempfile.gettempdir()) / f"autogamer_mechanics_parity_{os.getpid()}.js"
+    path.write_text(script, encoding="utf-8")
+    try:
+        out = subprocess.check_output(runtime + [str(path)], text=True)
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
     return json.loads(out.strip().splitlines()[-1])
 
 

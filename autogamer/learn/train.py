@@ -12,6 +12,7 @@ Two trainers share the same policy/value network and checkpoint format:
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
@@ -29,9 +30,59 @@ from autogamer.engine.game import (
     legal_actions,
     step,
 )
+from .device import describe_device, model_device, resolve_device
 from .features import batch_features, feature_shapes
 from .mcts import root_policy, run_mcts, select_root_action
 from .model import PolicyValueNet, default_model_config
+
+
+class _DirectMLAdam(torch.optim.Optimizer):
+    """Plain Adam using mul/add ops that DirectML supports.
+
+    PyTorch's Adam calls ``lerp_`` (and the foreach variant), which the DirectML
+    backend falls back to CPU for; this equivalent update stays on the device.
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+    ):
+        super().__init__(params, {"lr": float(lr), "betas": betas, "eps": float(eps)})
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            for param in group["params"]:
+                grad = param.grad
+                if grad is None:
+                    continue
+                state = self.state[param]
+                if not state:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(param)
+                    state["exp_avg_sq"] = torch.zeros_like(param)
+                state["step"] += 1
+                step = state["step"]
+                exp_avg = state["exp_avg"]
+                exp_avg_sq = state["exp_avg_sq"]
+                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+                bias_correction1 = 1.0 - beta1 ** step
+                bias_correction2 = 1.0 - beta2 ** step
+                step_size = lr / bias_correction1
+                denom = exp_avg_sq.sqrt().div_(math.sqrt(bias_correction2)).add_(eps)
+                param.addcdiv_(exp_avg, denom, value=-step_size)
+        return loss
 
 
 @dataclass
@@ -51,6 +102,7 @@ class TrainingConfig:
     value_coef: float = 0.1
     grad_clip: float = 1.0
     seed: int = 0
+    device: str = "auto"  # auto, cpu, cuda[:N], mps, xpu, dml[:N] (or $AUTOGAMER_DEVICE)
     self_play_frac: float = 0.6
     random_opponent_frac: float = 0.2
     past_opponent_frac: float = 0.2
@@ -78,15 +130,18 @@ class TrainingResult:
     config: dict[str, Any]
     checkpoints: list[dict[str, torch.Tensor]] = field(default_factory=list)
     stats: list[dict[str, Any]] = field(default_factory=list)
+    device: str = ""
 
-    def load_checkpoint(self, index: int) -> PolicyValueNet:
+    def load_checkpoint(self, index: int, device: Any = None) -> PolicyValueNet:
         model = PolicyValueNet.from_config(self.model_config)
         model.load_state_dict(self.checkpoints[index])
+        if device is not None:
+            model.to(device)
         model.eval()
         return model
 
-    def final_model(self) -> PolicyValueNet:
-        return self.load_checkpoint(len(self.checkpoints) - 1)
+    def final_model(self, device: Any = None) -> PolicyValueNet:
+        return self.load_checkpoint(len(self.checkpoints) - 1, device=device)
 
 
 def _legal_masks(compiled: CompiledRules, states) -> tuple[np.ndarray, list[list[int]]]:
@@ -109,10 +164,11 @@ def _epsilon_greedy_actions(
     rng: np.random.Generator,
     epsilon: float,
 ) -> np.ndarray:
+    dev = model_device(model)
     with torch.no_grad():
-        q, _ = model(torch.from_numpy(x_np), torch.from_numpy(s_np))
-        q = q.masked_fill(~torch.from_numpy(masks_np), -1e9)
-        greedy = q.argmax(dim=1).numpy()
+        q, _ = model(torch.from_numpy(x_np).to(dev), torch.from_numpy(s_np).to(dev))
+        q = q.masked_fill(~torch.from_numpy(masks_np).to(dev), -1e9)
+        greedy = q.argmax(dim=1).cpu().numpy()
     out = np.empty(len(legal_lists), dtype=np.int64)
     for i, legal in enumerate(legal_lists):
         if rng.random() < epsilon:
@@ -442,6 +498,12 @@ def _update_alphazero(
             target[row, acts] = torch.as_tensor(
                 np.asarray(entry["pi"], dtype=np.float32), dtype=torch.float32
             )
+        dev = model_device(model)
+        xs = xs.to(dev)
+        ss = ss.to(dev)
+        zs = zs.to(dev)
+        legal_mask = legal_mask.to(dev)
+        target = target.to(dev)
         logits, values = model(xs, ss)
         masked = logits.masked_fill(~legal_mask, -1e9)
         log_probs = F.log_softmax(masked, dim=1)
@@ -492,6 +554,18 @@ def _update(
         nss = torch.from_numpy(np.stack([e["ns"] for e in batch]))
         nmasks = torch.from_numpy(np.stack([e["nmask"] for e in batch]))
         rets = torch.tensor([e["ret"] for e in batch], dtype=torch.float32)
+        dev = model_device(model)
+        if dev.type != "cpu":
+            xs = xs.to(dev)
+            ss = ss.to(dev)
+            masks = masks.to(dev)
+            actions = actions.to(dev)
+            rewards = rewards.to(dev)
+            done = done.to(dev)
+            nxs = nxs.to(dev)
+            nss = nss.to(dev)
+            nmasks = nmasks.to(dev)
+            rets = rets.to(dev)
         if cfg.bootstrap:
             with torch.no_grad():
                 nq, _ = target(nxs, nss)
@@ -534,6 +608,8 @@ def train(
         raise ValueError(f"unknown training algorithm {cfg.algorithm!r}")
     if algorithm == "alphazero" and int(cfg.search_sims) < 1:
         raise ValueError("alphazero training requires search_sims >= 1")
+    device = resolve_device(cfg.device)
+    resolved_device = describe_device(device)
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     model_cfg = default_model_config(
@@ -546,8 +622,12 @@ def train(
         override = getattr(cfg, key)
         if override is not None:
             model_cfg[key] = int(override)
-    model = PolicyValueNet.from_config(model_cfg)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    model = PolicyValueNet.from_config(model_cfg).to(device)
+    if device.type == "privateuseone":
+        # torch.optim.Adam's lerp_/foreach ops fall back to CPU on DirectML.
+        optimizer: torch.optim.Optimizer = _DirectMLAdam(model.parameters(), lr=cfg.lr)
+    else:
+        optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     buffer: deque = deque(maxlen=cfg.buffer_size)
 
     def clone_state() -> dict[str, torch.Tensor]:
@@ -573,9 +653,10 @@ def train(
             config=asdict(cfg),
             checkpoints=checkpoints,
             stats=stats_list,
+            device=resolved_device,
         )
 
-    target = PolicyValueNet.from_config(model.config)
+    target = PolicyValueNet.from_config(model.config).to(device)
     _sync(target, model)
     span = max(1, cfg.rounds - 1)
     for r in range(1, cfg.rounds):
@@ -584,7 +665,7 @@ def train(
         past_model: PolicyValueNet | None = None
         if cfg.past_opponent_frac > 0 and len(checkpoints) > 0:
             idx = int(rng.integers(0, len(checkpoints)))
-            past_model = PolicyValueNet.from_config(model.config)
+            past_model = PolicyValueNet.from_config(model.config).to(device)
             past_model.load_state_dict(checkpoints[idx])
             past_model.eval()
         entries, stats = _rollout(model, compiled, cfg, rng, epsilon, past_model)
@@ -604,4 +685,5 @@ def train(
         config=asdict(cfg),
         checkpoints=checkpoints,
         stats=stats_list,
+        device=resolved_device,
     )

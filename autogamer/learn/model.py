@@ -99,7 +99,7 @@ class PolicyValueNet(nn.Module):
         place = self.place_head(emb).squeeze(-1) + self.type_bias[0]  # (B, N)
         q = self.q_proj(emb)  # (B, N, K)
         k = self.k_proj(emb)  # (B, N, K)
-        move = torch.einsum("bsk,btk->bst", q, k) / (q.shape[-1] ** 0.5)
+        move = torch.matmul(q, k.transpose(1, 2)) / (q.shape[-1] ** 0.5)
         move = move + self.src_bias(emb) + self.dst_bias(emb).transpose(1, 2)
         move = move + self.type_bias[1]
         move = move.reshape(b, self.n * self.n)

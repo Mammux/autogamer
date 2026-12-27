@@ -7,6 +7,8 @@ from autogamer.eval.evaluate import EvalConfig
 from autogamer.html_report import generate_report
 from autogamer.search import RunStore, SearchConfig, run_search
 from autogamer.search.verify import verify_run
+from autogamer.rules import BUILTINS
+from autogamer.rules.program import program_hash
 
 
 def _tiny(fidelity):
@@ -62,6 +64,40 @@ def _tiny_verify_cfg():
             "qk_dim": 24,
         },
     )
+
+
+def test_search_auto_verifies_special_finalist(tmp_path):
+    run_dir = str(tmp_path / "run-auto-verify")
+    cfg = SearchConfig(
+        budget_seconds=120.0,
+        seed=1,
+        builtins=["simple_chess"],
+        seed_full_top=1,
+        max_candidates=0,
+        promote_threshold=0.0,
+        promote_batch=1,
+        min_full_seconds=0.0,
+        initial_full_estimate=0.2,
+        proxy_config=_tiny("proxy"),
+        full_config=_tiny("full"),
+        piece_proxy_config=_tiny("proxy"),
+        piece_full_config=_tiny("full"),
+        verify_special_top=1,
+        verify_special_threshold=0.0,
+        verify_special_config=_tiny_verify_cfg(),
+        workers=1,
+    )
+    res = run_search(run_dir, cfg)
+    assert res["auto_verified"]
+    item = res["auto_verified"][0]
+    chess_hash = program_hash(BUILTINS["simple_chess"])
+    assert item["hash"] == chess_hash
+    assert item["verified_score"] is not None and item["full_score"] is not None
+    store = RunStore(run_dir)
+    rec = store.record_for(chess_hash, fidelity="verified")
+    store.close()
+    assert rec is not None and rec["fidelity"] == "verified"
+    assert rec["verification"]["verified_score"] == item["verified_score"]
 
 
 def test_shared_cache_and_parallel_workers(tmp_path):

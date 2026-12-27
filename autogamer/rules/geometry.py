@@ -277,6 +277,287 @@ def connection_path(board: int, w: int, h: int, player: int) -> int | None:
     return None
 
 
+HEX_AXES: dict[str, tuple[int, int]] = {"h": (1, 0), "d1": (0, 1), "d2": (1, -1)}
+_HEX_RAY_DIRS = ((1, 0), (0, 1), (1, -1), (-1, 0), (0, -1), (-1, 1))
+_ORTHO_DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_KING_DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+
+
+def hex_to_axial(cell: int, w: int, h: int) -> tuple[int, int]:
+    x, y = cell % w, cell // w
+    return x - (y - (y & 1)) // 2, y
+
+
+def axial_to_hex(q: int, r: int, w: int, h: int) -> int | None:
+    y = r
+    x = q + (r - (r & 1)) // 2
+    if 0 <= x < w and 0 <= y < h:
+        return y * w + x
+    return None
+
+
+def hex_neighbors(cell: int, w: int, h: int) -> list[int]:
+    """Six neighbours of an odd-r offset hex cell in row-major indexing."""
+    x, y = cell % w, cell // w
+    odd = y & 1
+    if odd:
+        offsets = ((1, 0), (-1, 0), (1, -1), (0, -1), (1, 1), (0, 1))
+    else:
+        offsets = ((1, 0), (-1, 0), (0, -1), (-1, -1), (0, 1), (-1, 1))
+    out: list[int] = []
+    for dx, dy in offsets:
+        nx, ny = x + dx, y + dy
+        if 0 <= nx < w and 0 <= ny < h:
+            out.append(ny * w + nx)
+    return out
+
+
+def hex_rays(cell: int, w: int, h: int) -> list[list[int]]:
+    q, r = hex_to_axial(cell, w, h)
+    rays: list[list[int]] = []
+    for dq, dr in _HEX_RAY_DIRS:
+        ray: list[int] = []
+        step = 1
+        while True:
+            c = axial_to_hex(q + dq * step, r + dr * step, w, h)
+            if c is None:
+                break
+            ray.append(c)
+            step += 1
+        rays.append(ray)
+    return rays
+
+
+class BoardTopology:
+    """Compiled geometry for square, hex (odd-r offset) or graph boards."""
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        blocked_cells=(),
+        topology: str = "square",
+        edges=(),
+    ):
+        self.topology = str(topology or "square")
+        self.w = int(width)
+        self.h = int(height)
+        self.n = self.w * self.h
+        self.blocked = {int(c) for c in (blocked_cells or ())}
+        self.edges = tuple(
+            sorted({tuple(sorted((int(a), int(b)))) for a, b in (edges or ())})
+        )
+        raw_ortho: list[list[int]] = []
+        raw_king: list[list[int]] = []
+        if self.topology == "hex":
+            for c in range(self.n):
+                nb = hex_neighbors(c, self.w, self.h)
+                raw_ortho.append(nb)
+                raw_king.append(list(nb))
+        elif self.topology == "graph":
+            adj: list[list[int]] = [[] for _ in range(self.n)]
+            for a, b in self.edges:
+                if 0 <= a < self.n and 0 <= b < self.n and a != b:
+                    adj[a].append(b)
+                    adj[b].append(a)
+            for c in range(self.n):
+                nb = sorted(set(adj[c]))
+                raw_ortho.append(nb)
+                raw_king.append(list(nb))
+        else:
+            for c in range(self.n):
+                raw_ortho.append(ortho_neighbors(c, self.w, self.h))
+                raw_king.append(king_neighbors(c, self.w, self.h))
+        # Filter blocked cells out of primary adjacency for all callers.
+        self.neighbors = tuple(
+            tuple(nb for nb in raw_ortho[c] if nb not in self.blocked)
+            for c in range(self.n)
+        )
+        self.king_neighbors = tuple(
+            tuple(nb for nb in raw_king[c] if nb not in self.blocked)
+            for c in range(self.n)
+        )
+        if self.topology == "square":
+            self.axis_rays = tuple(
+                tuple(tuple(r) for r in ray_cells(c, self.w, self.h, list(_ORTHO_DIRS)))
+                for c in range(self.n)
+            )
+            self.king_rays = tuple(
+                tuple(tuple(r) for r in ray_cells(c, self.w, self.h, list(_KING_DIRS)))
+                for c in range(self.n)
+            )
+        elif self.topology == "hex":
+            self.axis_rays = tuple(
+                tuple(tuple(r) for r in hex_rays(c, self.w, self.h)) for c in range(self.n)
+            )
+            self.king_rays = self.axis_rays
+        else:
+            self.axis_rays = tuple(() for _ in range(self.n))
+            self.king_rays = tuple(() for _ in range(self.n))
+
+    def line_window_masks(self, k: int, directions) -> tuple[int, ...]:
+        dirs = tuple(str(d) for d in (directions or ()))
+        if self.topology == "square":
+            return line_window_masks_wh(self.w, self.h, self.blocked, int(k), dirs)
+        if self.topology != "hex":
+            return ()
+        masks: list[int] = []
+        k = int(k)
+        if k <= 0:
+            return ()
+        seen: set[int] = set()
+        for d in dirs:
+            axis = HEX_AXES.get(d)
+            if axis is None:
+                continue
+            dq, dr = axis
+            for c in range(self.n):
+                if c in self.blocked:
+                    continue
+                q, r = hex_to_axial(c, self.w, self.h)
+                cells: list[int] = []
+                ok = True
+                for i in range(k):
+                    nc = axial_to_hex(q + dq * i, r + dr * i, self.w, self.h)
+                    if nc is None or nc in self.blocked:
+                        ok = False
+                        break
+                    cells.append(nc)
+                if ok:
+                    m = 0
+                    for nc in cells:
+                        m |= 1 << nc
+                    if m not in seen:
+                        seen.add(m)
+                        masks.append(m)
+        return tuple(sorted(masks))
+
+    def edge_cells(self, edge: str) -> list[int]:
+        if edge == "top":
+            return list(range(self.w))
+        if edge == "bottom":
+            return [(self.h - 1) * self.w + x for x in range(self.w)]
+        if edge == "left":
+            return [y * self.w for y in range(self.h)]
+        if edge == "right":
+            return [y * self.w + (self.w - 1) for y in range(self.h)]
+        raise ValueError(f"unknown edge {edge!r}")
+
+    def cell_on_edge(self, cell: int, edge: str) -> bool:
+        x, y = cell % self.w, cell // self.w
+        if edge == "top":
+            return y == 0
+        if edge == "bottom":
+            return y == self.h - 1
+        if edge == "left":
+            return x == 0
+        if edge == "right":
+            return x == self.w - 1
+        raise ValueError(f"unknown edge {edge!r}")
+
+    def connection_sets(self, player: int, spec: Any = None) -> tuple[list[int], list[int]]:
+        """Return (source_cells, target_cells) for a player's connect objective."""
+        from_cells = _spec_attr(spec, "connect_from", None) if spec is not None else None
+        to_cells = _spec_attr(spec, "connect_to", None) if spec is not None else None
+        default_src, default_tgt = (
+            (self.edge_cells("top"), self.edge_cells("bottom"))
+            if int(player) == 0
+            else (self.edge_cells("left"), self.edge_cells("right"))
+        )
+        src = [int(c) for c in from_cells] if from_cells else default_src
+        tgt = [int(c) for c in to_cells] if to_cells else default_tgt
+        return src, tgt
+
+
+
+
+def has_connection_cells(
+    board: int,
+    starts: list[int],
+    targets: list[int],
+    neighbors,
+) -> bool:
+    if board == 0 or not starts or not targets:
+        return False
+    target_set = set(int(c) for c in targets)
+    stack = [int(c) for c in starts if board & (1 << int(c))]
+    seen = 0
+    while stack:
+        cell = stack.pop()
+        bit = 1 << cell
+        if seen & bit:
+            continue
+        seen |= bit
+        if cell in target_set:
+            return True
+        for nb in neighbors[cell]:
+            nbit = 1 << nb
+            if (board & nbit) and not (seen & nbit):
+                stack.append(nb)
+    return False
+
+
+def connection_path_cells(
+    board: int,
+    starts: list[int],
+    targets: list[int],
+    neighbors,
+) -> int | None:
+    if board == 0 or not starts or not targets:
+        return None
+    target_set = set(int(c) for c in targets)
+    prev: dict[int, int] = {}
+    seen = 0
+    stack: list[int] = []
+    for c in starts:
+        c = int(c)
+        if board & (1 << c) and not (seen & (1 << c)):
+            prev[c] = -1
+            seen |= 1 << c
+            stack.append(c)
+    while stack:
+        cell = stack.pop()
+        if cell in target_set:
+            mask = 0
+            cur = cell
+            while cur != -1:
+                mask |= 1 << cur
+                cur = prev[cur]
+            return mask
+        for nb in neighbors[cell]:
+            nbit = 1 << nb
+            if (board & nbit) and not (seen & nbit):
+                seen |= nbit
+                prev[nb] = cell
+                stack.append(nb)
+    return None
+
+
+def has_group_adj(board: int, k: int, neighbors) -> bool:
+    if k <= 0:
+        return False
+    remaining = board
+    while remaining:
+        lsb = remaining & -remaining
+        start = lsb.bit_length() - 1
+        stack = [start]
+        seen = 1 << start
+        remaining &= ~lsb
+        size = 0
+        while stack:
+            cur = stack.pop()
+            size += 1
+            if size >= k:
+                return True
+            for nb in neighbors[cur]:
+                bit = 1 << nb
+                if remaining & bit and not (seen & bit):
+                    seen |= bit
+                    remaining &= ~bit
+                    stack.append(nb)
+    return False
+
+
 def has_group(board: int, k: int, w: int, h: int, diagonal: bool) -> bool:
     if k <= 0:
         return False

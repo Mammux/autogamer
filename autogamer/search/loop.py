@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from autogamer.eval.evaluate import EvalConfig, go_config, piece_config
+from autogamer.eval.evaluate import EvalConfig, go_config, piece_config, verify_config
 from autogamer.eval.evaluate import full_config as make_full_config
 from autogamer.eval.evaluate import proxy_config as make_proxy_config
 from autogamer.rules import BUILTINS
@@ -27,6 +27,7 @@ from autogamer.rules.search_mutate import (
     canonicalize_program_for_search,
     program_family,
     program_from_record,
+    program_quick_viable,
     propose_program_module_recombination,
     propose_program_mutation,
     propose_program_recombination,
@@ -90,6 +91,19 @@ class SearchConfig:
     adapt_operators: bool = True
     operator_reward: float = 0.25
     operator_decay: float = 0.08
+    # keep adaptive weights from saturating/collapsing: cap, floor, only decay
+    # truly weak/invalid results, and periodically sample operators uniformly
+    operator_weight_cap: float = 3.0
+    operator_weight_floor: float = 0.35
+    operator_weak_threshold: float = 0.15
+    uniform_explore_prob: float = 0.10
+    # cap the share of evaluated candidates from the reduced-profile special
+    # families so classic search is not crowded out (None disables the cap)
+    max_special_share: float | None = 0.30
+    # optional post-search verification of the top special-family finalists
+    verify_special_top: int = 0
+    verify_special_threshold: float = 0.75
+    verify_special_config: EvalConfig | None = None
     max_complexity_score: int = 12
     workers: int = 1
     cache_path: str | None = None
@@ -294,6 +308,16 @@ def run_search(
             full_durations_by_family.setdefault(_record_family(rec), []).append(dur)
 
     rng = np.random.default_rng(cfg.seed + 1009 * store.count())
+    family_eval_counts = {"classic": 0, "go": 0, "pieces": 0}
+    seen_family_hashes: set[str] = set()
+    for rec in store.records(valid_only=True):
+        h_rec = record_key(rec)
+        if h_rec in seen_family_hashes:
+            continue
+        seen_family_hashes.add(h_rec)
+        fam_rec = _record_family(rec)
+        if fam_rec in family_eval_counts:
+            family_eval_counts[fam_rec] += 1
     t_start = time.time()
     deadline = t_start + max(0.0, cfg.budget_seconds)
     counters = {
@@ -390,17 +414,28 @@ def run_search(
                     if rec.get("valid") and score_v >= cfg.promote_threshold:
                         for op in ops:
                             w = weights.get(str(op), 1.0)
-                            weights[str(op)] = min(5.0, w * (1.0 + cfg.operator_reward))
-                    elif not rec.get("valid") or score_v < cfg.promote_threshold - 0.15:
+                            weights[str(op)] = min(
+                                float(cfg.operator_weight_cap),
+                                w * (1.0 + cfg.operator_reward),
+                            )
+                    elif not rec.get("valid") or score_v < float(cfg.operator_weak_threshold):
                         for op in ops:
                             w = weights.get(str(op), 1.0)
-                            weights[str(op)] = max(0.1, w * (1.0 - cfg.operator_decay))
-                elif fidelity == "proxy" and rec.get("valid") and score_v < 0.15:
+                            weights[str(op)] = max(
+                                float(cfg.operator_weight_floor),
+                                w * (1.0 - cfg.operator_decay),
+                            )
+                elif fidelity == "proxy" and rec.get("valid") and score_v < float(cfg.operator_weak_threshold):
                     for op in ops:
                         w = weights.get(str(op), 1.0)
-                        weights[str(op)] = max(0.1, w * 0.995)
+                        weights[str(op)] = max(
+                            float(cfg.operator_weight_floor), w * 0.995
+                        )
         if rec.get("valid") and h not in counted_valid:
             counted_valid.add(h)
+            fam_rec = _record_family(rec)
+            if fam_rec in family_eval_counts:
+                family_eval_counts[fam_rec] += 1
             bkey = archive_key(rec)
             island.bin_counts[bkey] = island.bin_counts.get(bkey, 0) + 1
             for feat in record_features(rec):
@@ -490,6 +525,19 @@ def run_search(
             from_cache = False
         return handle_result(task, raw, from_cache)
 
+    def family_cap_ok(prog: dict[str, Any]) -> bool:
+        cap = cfg.max_special_share
+        if cap is None or cap < 0.0 or cap >= 1.0:
+            return True
+        fam = program_family(prog)
+        if fam == "classic":
+            return True
+        total = sum(family_eval_counts.values())
+        if total < 10:
+            return True
+        special = family_eval_counts["go"] + family_eval_counts["pieces"]
+        return (special + 1) / (total + 1) <= float(cap) + 1e-9
+
     def propose_candidate(island: Island) -> tuple[dict[str, Any], str, str | None, dict[str, Any]] | None:
         for _ in range(25):
             archive_entries = island.archive.entries()
@@ -574,6 +622,10 @@ def run_search(
                 if cfg.max_complexity_score is not None and cfg.max_complexity_score >= 0:
                     if program_complexity(cand_prog)["score"] > cfg.max_complexity_score:
                         continue
+                if not program_quick_viable(cand_prog):
+                    continue
+                if not family_cap_ok(cand_prog):
+                    continue
                 ph: str | None = None
                 mut: dict[str, Any] = {"type": "random"}
             else:
@@ -618,7 +670,7 @@ def run_search(
                             )
                     if crossed is not None and mate is not None:
                         ch = program_hash(crossed)
-                        if ch not in known:
+                        if ch not in known and family_cap_ok(crossed):
                             counters["crossovers"] += 1
                             return (
                                 crossed,
@@ -630,10 +682,15 @@ def run_search(
                                     "parent2_hash": record_key(mate),
                                 },
                             )
+                use_weights = (
+                    island.operator_weights if cfg.adapt_operators else None
+                )
+                if rng.random() < float(cfg.uniform_explore_prob):
+                    use_weights = None
                 res = propose_program_mutation(
                     parent_prog,
                     rng,
-                    operator_weights=island.operator_weights if cfg.adapt_operators else None,
+                    operator_weights=use_weights,
                     n_ops=1 if local else None,
                     max_complexity_score=cfg.max_complexity_score,
                     module_mutation_prob=float(cfg.module_mutation_prob),
@@ -641,6 +698,8 @@ def run_search(
                 if res is None:
                     continue
                 cand_prog, ops_used = res
+                if not family_cap_ok(cand_prog):
+                    continue
                 ph = record_key(parent_rec)
                 mut = {
                     "type": "refine" if local else "mutate",
@@ -919,6 +978,16 @@ def run_search(
         )
     total_bins = sum(len(isl.archive) for isl in islands)
     total_front = sum(len(isl.archive.front_entries()) for isl in islands)
+    auto_hashes: list[str] = []
+    if int(cfg.verify_special_top) > 0:
+        specials = [
+            r
+            for r in store.records(fidelity="full", valid_only=True)
+            if _record_family(r) in ("pieces", "go")
+            and float(r.get("score", 0.0)) >= float(cfg.verify_special_threshold)
+        ]
+        specials.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
+        auto_hashes = [str(r["program_hash"]) for r in specials[: int(cfg.verify_special_top)]]
     result = {
         "run_dir": out_dir,
         "elapsed_seconds": round(time.time() - t_start, 2),
@@ -947,6 +1016,37 @@ def run_search(
             if best_rec
             else None
         ),
+        "auto_verified": [],
     }
+    store.set_meta("last_result", result)
     store.close()
+    if auto_hashes:
+        from .verify import verify_run
+
+        vcfg = cfg.verify_special_config or verify_config()
+        vres = verify_run(
+            out_dir,
+            top=len(auto_hashes),
+            cfg=vcfg,
+            workers=1,
+            cache_path=cfg.cache_path,
+            progress=log,
+            hashes=auto_hashes,
+        )
+        auto_records = []
+        for rec in vres.get("records", []):
+            v = rec.get("verification") or {}
+            auto_records.append(
+                {
+                    "hash": rec.get("program_hash"),
+                    "full_score": v.get("full_score"),
+                    "verified_score": v.get("verified_score"),
+                    "delta": v.get("delta"),
+                    "summary": rec.get("summary", ""),
+                }
+            )
+        result["auto_verified"] = auto_records
+        st_after = RunStore(out_dir)
+        st_after.set_meta("last_result", result)
+        st_after.close()
     return result
