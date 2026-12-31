@@ -369,7 +369,7 @@ def test_search_uses_family_profiles_and_reaches_special_families(tmp_path):
         seed=1,
         builtins=["tic_tac_toe"],
         seed_full_top=1,
-        max_candidates=24,
+        max_candidates=80,
         promote_threshold=0.0,
         promote_batch=2,
         min_full_seconds=0.0,

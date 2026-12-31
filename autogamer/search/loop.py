@@ -61,7 +61,10 @@ class SearchConfig:
     proxy_config: EvalConfig = field(default_factory=make_proxy_config)
     full_config: EvalConfig = field(default_factory=make_full_config)
     promote_threshold: float = 0.5
-    promote_batch: int = 5
+    promote_batch: int = 4
+    # successive-halving style promotion: wait for a cohort and only advance
+    # its top-scoring candidate instead of promoting every proxy >= threshold
+    cohort_promotion: bool = True
     seed_full_top: int = 3
     restart_prob: float = 0.12
     builtins: list[str] | None = None
@@ -104,6 +107,11 @@ class SearchConfig:
     verify_special_top: int = 0
     verify_special_threshold: float = 0.75
     verify_special_config: EvalConfig | None = None
+    # held-out confirmation of the top full candidates (all families) after
+    # the search loop; uses verify config with an independent seed offset
+    verify_top: int = 0
+    verify_top_threshold: float = 0.0
+    verify_config: EvalConfig | None = None
     max_complexity_score: int = 12
     workers: int = 1
     cache_path: str | None = None
@@ -536,7 +544,14 @@ def run_search(
         if total < 10:
             return True
         special = family_eval_counts["go"] + family_eval_counts["pieces"]
-        return (special + 1) / (total + 1) <= float(cap) + 1e-9
+        total_after = total + 1
+        if (special + 1) / total_after > float(cap) + 1e-9:
+            return False
+        # Reserve half of the special quota per family so one of Go/pieces
+        # cannot crowd the other out of the exploration budget.
+        own_cap = float(cap) / 2.0
+        own_count = family_eval_counts.get(fam, 0)
+        return (own_count + 1) / total_after <= own_cap + 1e-9
 
     def propose_candidate(island: Island) -> tuple[dict[str, Any], str, str | None, dict[str, Any]] | None:
         for _ in range(25):
@@ -868,15 +883,18 @@ def run_search(
 
             maybe_migrate()
 
-            # promote the best pending proxy batch whenever a worker slot is free
+            # promote the best pending proxy cohort whenever a worker slot is free
             if pending and len(inflight) < workers:
                 prove_iid, best = max(
                     pending, key=lambda item: item[1].get("score", 0.0)
                 )
-                ready = (
-                    best.get("score", 0.0) >= cfg.promote_threshold
-                    or len(pending) >= cfg.promote_batch
-                )
+                if cfg.cohort_promotion:
+                    ready = len(pending) >= max(1, int(cfg.promote_batch))
+                else:
+                    ready = (
+                        best.get("score", 0.0) >= cfg.promote_threshold
+                        or len(pending) >= cfg.promote_batch
+                    )
                 if ready:
                     best_prog = program_from_record(best)
                     if remaining() >= est_full(program_family(best_prog)) * 0.7:
@@ -979,15 +997,32 @@ def run_search(
     total_bins = sum(len(isl.archive) for isl in islands)
     total_front = sum(len(isl.archive.front_entries()) for isl in islands)
     auto_hashes: list[str] = []
-    if int(cfg.verify_special_top) > 0:
-        specials = [
-            r
-            for r in store.records(fidelity="full", valid_only=True)
-            if _record_family(r) in ("pieces", "go")
-            and float(r.get("score", 0.0)) >= float(cfg.verify_special_threshold)
-        ]
-        specials.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
-        auto_hashes = [str(r["program_hash"]) for r in specials[: int(cfg.verify_special_top)]]
+    if int(cfg.verify_special_top) > 0 or int(cfg.verify_top) > 0:
+        all_full = sorted(
+            store.records(fidelity="full", valid_only=True),
+            key=lambda r: float(r.get("score", 0.0)),
+            reverse=True,
+        )
+        if int(cfg.verify_top) > 0:
+            for r in all_full:
+                if float(r.get("score", 0.0)) < float(cfg.verify_top_threshold):
+                    continue
+                h_v = str(r["program_hash"])
+                if h_v not in auto_hashes:
+                    auto_hashes.append(h_v)
+                if len(auto_hashes) >= int(cfg.verify_top):
+                    break
+        if int(cfg.verify_special_top) > 0:
+            specials = [
+                r
+                for r in all_full
+                if _record_family(r) in ("pieces", "go")
+                and float(r.get("score", 0.0)) >= float(cfg.verify_special_threshold)
+            ]
+            for r in specials[: int(cfg.verify_special_top)]:
+                h_v = str(r["program_hash"])
+                if h_v not in auto_hashes:
+                    auto_hashes.append(h_v)
     result = {
         "run_dir": out_dir,
         "elapsed_seconds": round(time.time() - t_start, 2),
@@ -1023,7 +1058,11 @@ def run_search(
     if auto_hashes:
         from .verify import verify_run
 
-        vcfg = cfg.verify_special_config or verify_config()
+        vcfg = (
+            cfg.verify_config
+            or cfg.verify_special_config
+            or verify_config(seed_base=int(cfg.seed_base) + 2000)
+        )
         vres = verify_run(
             out_dir,
             top=len(auto_hashes),

@@ -133,6 +133,35 @@ def test_evaluate_asymmetric_ruleset():
     json.dumps(rec)
 
 
+def test_confidence_lower_bound_and_search_evaluation():
+    cfg = EvalConfig(
+        fidelity="test",
+        rounds=2,
+        seeds=2,
+        games_anchor=4,
+        games_ladder=4,
+        games_gap=4,
+        games_strong=4,
+        playouts=4,
+        use_solver=False,
+        search_eval_sims=2,
+        search_eval_games=2,
+        train_overrides={"games_per_round": 8, "updates_per_round": 2},
+    )
+    rec = evaluate_program(BUILTINS["tic_tac_toe"], cfg)
+    assert rec["valid"] is True
+    assert rec["score_confidence"]["lcb_enabled"] is True
+    assert rec["score"] == rec["score_confidence"]["lower"]
+    assert rec["score_point"] == rec["score_confidence"]["point"]
+    assert rec["score"] <= rec["score_point"] + 1e-9
+    assert "planning" in rec["criteria"]
+    assert rec["descriptors"]["search_verification"]["sims"] == 2
+    assert rec["descriptors"]["search_verification"]["games_per_match"] == 2
+    for name, lower in rec["criteria_lower"].items():
+        assert lower <= rec["criteria"][name].get("score", 1.09) + 1e-9
+    assert "score" in rec["criteria"]["skill"]
+
+
 def test_evaluate_invalid_ruleset():
     rs = build_program(
         width=4,
