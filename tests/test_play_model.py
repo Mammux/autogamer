@@ -268,6 +268,15 @@ def test_js_model_features_match_for_hex_and_graph(tmp_path):
         p0_rules=p0, p1_rules=p1, max_turns=18,
     )
     _parity_case(tmp_path, "graph", graph, [0, 3, 1])
+    tempo = BUILTINS["tempo_4x4"]
+    c_t = compile_rules(tempo)
+    st_t = initial_state(c_t)
+    t_seq = []
+    for a in legal_actions(c_t, st_t)[:1]:
+        t_seq.append(int(a))
+        st_t = step(c_t, st_t, a)
+    t_seq.append(int(legal_actions(c_t, st_t)[0]))
+    _parity_case(tmp_path, "tempo", tempo, t_seq)
 
 
 def test_export_payload_is_compact_and_validates_program(tmp_path):

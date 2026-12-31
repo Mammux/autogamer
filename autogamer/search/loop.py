@@ -69,6 +69,11 @@ class SearchConfig:
     seed_full_top: int = 3
     restart_prob: float = 0.12
     builtins: list[str] | None = None
+    # frontier builtins seeded in addition to the classic defaults when
+    # `builtins` is not explicitly given
+    frontier_builtins: list[str] | None = field(
+        default_factory=lambda: ["simple_chess", "mini_go_7x7"]
+    )
     max_candidates: int | None = None
     min_full_seconds: float = 6.0
     initial_full_estimate: float = 14.0
@@ -798,11 +803,13 @@ def run_search(
 
     try:
         # ---- seed with builtins -----------------------------------------
-        builtin_names = (
-            cfg.builtins
-            if cfg.builtins is not None
-            else default_builtin_names()
-        )
+        if cfg.builtins is not None:
+            builtin_names = list(cfg.builtins)
+        else:
+            builtin_names = list(default_builtin_names())
+            for extra_name in cfg.frontier_builtins or []:
+                if extra_name in BUILTINS and extra_name not in builtin_names:
+                    builtin_names.append(extra_name)
         seed_records: list[dict[str, Any]] = []
         seed_futures: list[Future] = []
         for idx, name in enumerate(builtin_names):

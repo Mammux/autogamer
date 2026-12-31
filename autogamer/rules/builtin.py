@@ -88,10 +88,16 @@ def _classic(
     max_turns: int | None = None,
     p0_rules: dict[str, Any] | None = None,
     p1_rules: dict[str, Any] | None = None,
+    topology: str = "square",
+    edges: tuple[Any, ...] | list[Any] = (),
+    connect_from: tuple[int, ...] | list[int] | None = None,
+    connect_to: tuple[int, ...] | list[int] | None = None,
 ) -> dict[str, Any]:
     return build_program(
         width=width,
         height=height,
+        topology=topology,
+        edges=edges,
         win_type=win_type,
         k=k,
         directions=directions,
@@ -104,6 +110,34 @@ def _classic(
         max_turns=max_turns,
         p0_rules=p0_rules,
         p1_rules=p1_rules,
+        connect_from=connect_from,
+        connect_to=connect_to,
+    )
+
+
+def _graph_connect_3x3() -> dict[str, Any]:
+    edges = [
+        (0, 1), (1, 2), (0, 3), (3, 6), (6, 7), (7, 8), (2, 5), (5, 8),
+        (1, 4), (4, 7), (3, 4), (4, 5),
+    ]
+    return build_program(
+        width=3,
+        height=3,
+        topology="graph",
+        edges=edges,
+        win_type="connect",
+        placement="any",
+        movement=None,
+        capture=None,
+        max_turns=18,
+        p0_rules=player_spec(
+            win_type="connect", placement="any",
+            connect_from=(0, 1, 2), connect_to=(6, 7, 8),
+        ),
+        p1_rules=player_spec(
+            win_type="connect", placement="any",
+            connect_from=(0, 3, 6), connect_to=(2, 5, 8),
+        ),
     )
 
 
@@ -170,6 +204,33 @@ BUILTINS: dict[str, dict[str, Any]] = {
         placement="any",
         max_turns=50,
     ),
+    "tempo_4x4": _classic(
+        4,
+        4,
+        k=3,
+        mode="tempo",
+        placement="any",
+        movement="step",
+        capture="flip",
+        max_turns=64,
+    ),
+    "hex_lines_4x4": _classic(
+        4,
+        4,
+        topology="hex",
+        k=3,
+        directions=("h", "d1", "d2"),
+        max_turns=32,
+    ),
+    "hex_connect_5x5": _classic(
+        5,
+        5,
+        topology="hex",
+        win_type="connect",
+        placement="any",
+        max_turns=50,
+    ),
+    "graph_connect_3x3": _graph_connect_3x3(),
     "simple_chess": _simple_chess(),
     "mini_go_7x7": _mini_go_7x7(),
 }

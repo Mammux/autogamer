@@ -23,6 +23,7 @@ EXPECTED_FEATURES = {
     "mode:place_then_move",
     "mode:go",
     "mode:pieces",
+    "mode:tempo",
     "capture:replacement",
     "capture:custodian",
     "capture:flip",

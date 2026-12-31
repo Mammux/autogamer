@@ -61,6 +61,7 @@ def _blocked_grid(compiled: CompiledRules) -> np.ndarray:
 def _scalar_dim(compiled: CompiledRules) -> int:
     extra = 1 if int(getattr(compiled, "action_points", 1) or 1) > 1 else 0
     extra += 2 if int(getattr(compiled, "phase_count", 1) or 1) > 1 else 0
+    extra += 1 if str(getattr(compiled, "mode", "")) == "tempo" else 0
     extra += 2 if str(getattr(compiled, "topology", "square")) != "square" else 0
     return 3 + CONTEXT_DIM + extra
 
@@ -182,6 +183,9 @@ def batch_features(
                 1.0, float(getattr(st, "phase_plies", 0) or 0) / 20.0
             )
             extra_idx += 2
+        if str(getattr(compiled, "mode", "")) == "tempo":
+            scalars[i, extra_idx] = float(getattr(st, "tempo_stage", 0) or 0)
+            extra_idx += 1
         topology = str(getattr(compiled, "topology", "square"))
         if topology != "square":
             scalars[i, extra_idx] = 1.0 if topology == "hex" else 0.0
