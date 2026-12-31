@@ -22,6 +22,7 @@ from autogamer.eval.evaluate import proxy_config as make_proxy_config
 from autogamer.rules import BUILTINS
 from autogamer.rules.complexity import program_complexity
 from autogamer.rules.program import canonical_program, program_hash
+from autogamer.rules.program_canonical import symmetry_key
 from autogamer.rules.program_ops import random_program
 from autogamer.rules.search_mutate import (
     canonicalize_program_for_search,
@@ -103,6 +104,13 @@ class SearchConfig:
     # cap the share of evaluated candidates from the reduced-profile special
     # families so classic search is not crowded out (None disables the cap)
     max_special_share: float | None = 0.30
+    # diversity pressure: prefer promoting under-represented behavior bins,
+    # penalise near-duplicate bins in final ranking, and reserve exploration
+    # for non-square topologies
+    bin_novelty_bonus: float = 0.06
+    top_duplicate_penalty: float = 0.04
+    target_non_square_share: float = 0.20
+    topology_explore_boost: float = 2.0
     # optional post-search verification of the top special-family finalists
     verify_special_top: int = 0
     verify_special_threshold: float = 0.75
@@ -241,6 +249,23 @@ def run_search(
     known = store.known_hashes()
     n_islands = max(1, int(cfg.islands))
     existing_all = store.records(valid_only=True)
+
+    def _sym_dedup_key(prog: dict[str, Any] | None) -> str | None:
+        if not isinstance(prog, dict):
+            return None
+        board = prog.get("board") or {}
+        setup = prog.get("setup") or {}
+        if str(board.get("topology", "square") or "square") != "square":
+            return None
+        if setup.get("mode") in ("go", "pieces") or setup.get("pieces"):
+            return symmetry_key(prog)
+        return None
+
+    symmetry_known: set[str] = set()
+    for _rec in existing_all:
+        _key = _sym_dedup_key(_rec.get("program"))
+        if _key is not None:
+            symmetry_known.add(_key)
     feature_counts, _coverage_programs = compute_feature_counts(existing_all)
     loaded_weights = store.get_meta("operator_weights", {}) or {}
     loaded_island_weights = store.get_meta("island_operator_weights", {}) or {}
@@ -317,6 +342,7 @@ def run_search(
 
     rng = np.random.default_rng(cfg.seed + 1009 * store.count())
     family_eval_counts = {"classic": 0, "go": 0, "pieces": 0}
+    topology_eval_counts = {"square": 0, "hex": 0, "graph": 0}
     seen_family_hashes: set[str] = set()
     for rec in store.records(valid_only=True):
         h_rec = record_key(rec)
@@ -326,6 +352,12 @@ def run_search(
         fam_rec = _record_family(rec)
         if fam_rec in family_eval_counts:
             family_eval_counts[fam_rec] += 1
+        topo_rec = str(
+            ((rec.get("program") or {}).get("board") or {}).get("topology", "square")
+            or "square"
+        )
+        if topo_rec in topology_eval_counts:
+            topology_eval_counts[topo_rec] += 1
     t_start = time.time()
     deadline = t_start + max(0.0, cfg.budget_seconds)
     counters = {
@@ -408,6 +440,9 @@ def run_search(
             rec["program_hash"] = h
         store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
         known.add(h)
+        _skey = _sym_dedup_key(rec.get("program"))
+        if _skey is not None:
+            symmetry_known.add(_skey)
         if rec.get("valid"):
             island.archive.observe(rec)
         # Adaptive operator weights: reward operators behind successful full
@@ -444,6 +479,12 @@ def run_search(
             fam_rec = _record_family(rec)
             if fam_rec in family_eval_counts:
                 family_eval_counts[fam_rec] += 1
+            topo_rec = str(
+                ((rec.get("program") or {}).get("board") or {}).get("topology", "square")
+                or "square"
+            )
+            if topo_rec in topology_eval_counts:
+                topology_eval_counts[topo_rec] += 1
             bkey = archive_key(rec)
             island.bin_counts[bkey] = island.bin_counts.get(bkey, 0) + 1
             for feat in record_features(rec):
@@ -477,6 +518,9 @@ def run_search(
         prog = canonical_program(program)
         h = precomputed_hash or program_hash(prog)
         known.add(h)
+        _skey = _sym_dedup_key(prog)
+        if _skey is not None:
+            symmetry_known.add(_skey)
         family = program_family(prog)
         eval_cfg = family_config(family, fidelity)
         fp = config_fingerprint(eval_cfg)
@@ -685,7 +729,12 @@ def run_search(
                             )
                     if crossed is not None and mate is not None:
                         ch = program_hash(crossed)
-                        if ch not in known and family_cap_ok(crossed):
+                        c_sym = _sym_dedup_key(crossed)
+                        if (
+                            ch not in known
+                            and (c_sym is None or c_sym not in symmetry_known)
+                            and family_cap_ok(crossed)
+                        ):
                             counters["crossovers"] += 1
                             return (
                                 crossed,
@@ -698,9 +747,28 @@ def run_search(
                                 },
                             )
                 use_weights = (
-                    island.operator_weights if cfg.adapt_operators else None
+                    dict(island.operator_weights) if cfg.adapt_operators else {}
                 )
                 if rng.random() < float(cfg.uniform_explore_prob):
+                    use_weights = {}
+                topo_total = sum(topology_eval_counts.values())
+                if topo_total >= 10 and float(cfg.topology_explore_boost) > 0:
+                    non_square = (
+                        topology_eval_counts["hex"] + topology_eval_counts["graph"]
+                    )
+                    if non_square / topo_total < float(cfg.target_non_square_share):
+                        boost = float(cfg.topology_explore_boost)
+                        use_weights["topology"] = (
+                            float(use_weights.get("topology", 1.0)) * boost
+                        )
+                    graph_share = topology_eval_counts["graph"] / topo_total
+                    if graph_share < 0.08:
+                        boost = float(cfg.topology_explore_boost)
+                        for op_name in ("graph_edges", "graph_terminals"):
+                            use_weights[op_name] = (
+                                float(use_weights.get(op_name, 1.0)) * boost
+                            )
+                if not use_weights:
                     use_weights = None
                 res = propose_program_mutation(
                     parent_prog,
@@ -722,7 +790,8 @@ def run_search(
                     "changed": _diff_programs(parent_prog, cand_prog),
                 }
             h = program_hash(cand_prog)
-            if h in known:
+            c_sym = _sym_dedup_key(cand_prog)
+            if h in known or (c_sym is not None and c_sym in symmetry_known):
                 continue
             return cand_prog, h, ph, mut
         return None
@@ -885,9 +954,16 @@ def run_search(
 
             # promote the best pending proxy cohort whenever a worker slot is free
             if pending and len(inflight) < workers:
-                prove_iid, best = max(
-                    pending, key=lambda item: item[1].get("score", 0.0)
-                )
+                def _promotion_rank(item: tuple[int, dict[str, Any]]) -> float:
+                    p_iid, p_rec = item
+                    val = float(p_rec.get("score", 0.0))
+                    if cfg.bin_novelty_bonus > 0.0 and p_rec.get("valid"):
+                        bkey = archive_key(p_rec)
+                        cnt = islands[p_iid].bin_counts.get(bkey, 0)
+                        val += float(cfg.bin_novelty_bonus) / math.sqrt(1.0 + cnt)
+                    return val
+
+                prove_iid, best = max(pending, key=_promotion_rank)
                 if cfg.cohort_promotion:
                     ready = len(pending) >= max(1, int(cfg.promote_batch))
                 else:
@@ -972,9 +1048,22 @@ def run_search(
     if n_islands > 1:
         store.set_meta("island_migrations", migration_history)
     full_records = store.records(fidelity="full", valid_only=True)
+    full_bin_counts: dict[str, int] = {}
+    for r in full_records:
+        bk = archive_key(r)
+        full_bin_counts[bk] = full_bin_counts.get(bk, 0) + 1
+
+    def _final_rank(r: dict[str, Any]) -> float:
+        val = float(r.get("score", 0.0))
+        if cfg.top_duplicate_penalty > 0.0 and r.get("valid"):
+            val -= float(cfg.top_duplicate_penalty) * max(
+                0, full_bin_counts.get(archive_key(r), 1) - 1
+            )
+        return val
+
     best_rec: dict[str, Any] | None = None
     if full_records:
-        best_rec = max(full_records, key=lambda r: r.get("score", 0.0))
+        best_rec = max(full_records, key=_final_rank)
     island_summary = []
     for isl in islands:
         entries = isl.archive.entries()
@@ -1000,7 +1089,7 @@ def run_search(
     if int(cfg.verify_special_top) > 0 or int(cfg.verify_top) > 0:
         all_full = sorted(
             store.records(fidelity="full", valid_only=True),
-            key=lambda r: float(r.get("score", 0.0)),
+            key=_final_rank,
             reverse=True,
         )
         if int(cfg.verify_top) > 0:

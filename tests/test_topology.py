@@ -13,8 +13,14 @@ from autogamer.rules.program_modules import program_summary
 from autogamer.rules.program_ops import (
     _base_of,
     _op_graph_edges,
+    _op_resize,
     _op_topology,
     random_program,
+)
+from autogamer.rules.program_canonical import (
+    all_program_symmetries,
+    canonicalize_program,
+    symmetry_key,
 )
 from autogamer.rules.program_validate import structural_program_errors
 from autogamer.rules.search_mutate import propose_program_mutation
@@ -266,6 +272,32 @@ def test_piece_push_action_filter_and_coverage_and_viability():
     )
     assert program_quick_viable(immediate) is False
     assert program_quick_viable(_hex_line()) is True
+
+
+def test_special_canonicalization_and_graph_resize():
+    # Authored program identity/canonical JSON is unchanged for builtins, while
+    # the search/audit symmetry key collapses equivalent Go/piece transforms.
+    go = BUILTINS["mini_go_7x7"]
+    assert canonicalize_program(go) == canonical_program(go)
+    go_syms = all_program_symmetries(go, include_special=True)
+    assert len(go_syms) >= 2
+    assert len({symmetry_key(s) for s in go_syms}) == 1
+    chess = BUILTINS["simple_chess"]
+    assert canonicalize_program(chess) == canonical_program(chess)
+    chess_syms = all_program_symmetries(chess, include_special=True)
+    assert len(chess_syms) >= 1
+    assert len({symmetry_key(s) for s in chess_syms}) == 1
+    assert symmetry_key(chess) == symmetry_key(canonicalize_program(chess))
+    # Graph resize remaps nodes/edges and produces valid graphs where possible
+    graph = _graph_connect()
+    made = 0
+    for i in range(30):
+        out = _op_resize(_base_of(graph), np.random.default_rng(i))
+        if out is not None:
+            assert out["board"].get("topology") == "graph"
+            assert not structural_program_errors(out)
+            made += 1
+    assert made >= 1
 
 
 def test_play_page_renders_hex_and_graph():

@@ -365,6 +365,14 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.promote_batch = max(1, int(args.promote_batch))
     if getattr(args, "no_cohort_promotion", False):
         cfg.cohort_promotion = False
+    if getattr(args, "bin_novelty_bonus", None) is not None:
+        cfg.bin_novelty_bonus = float(args.bin_novelty_bonus)
+    if getattr(args, "top_duplicate_penalty", None) is not None:
+        cfg.top_duplicate_penalty = float(args.top_duplicate_penalty)
+    if getattr(args, "target_non_square_share", None) is not None:
+        cfg.target_non_square_share = float(args.target_non_square_share)
+    if getattr(args, "topology_explore_boost", None) is not None:
+        cfg.topology_explore_boost = float(args.topology_explore_boost)
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path
     if args.promote_threshold is not None:
@@ -829,6 +837,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--no-cohort-promotion", action="store_true",
         help="promote every proxy >= promote_threshold immediately instead of racing cohorts",
+    )
+    sp.add_argument(
+        "--bin-novelty-bonus", type=float, default=None,
+        help="bonus for promoting proxies from under-represented behavior bins (default 0.06)",
+    )
+    sp.add_argument(
+        "--top-duplicate-penalty", type=float, default=None,
+        help="score penalty per extra top/full result in the same behavior bin (default 0.04)",
+    )
+    sp.add_argument(
+        "--target-non-square-share", type=float, default=None,
+        help="target share of hex/graph programs; topology operator is boosted below it (default 0.20)",
+    )
+    sp.add_argument(
+        "--topology-explore-boost", type=float, default=None,
+        help="multiplicative topology/graph operator boost when below target share (default 2.0)",
     )
     sp.set_defaults(func=_cmd_search)
 

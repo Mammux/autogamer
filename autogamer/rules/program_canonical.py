@@ -107,7 +107,9 @@ def _base_only(program: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
+def all_program_symmetries(
+    program: dict[str, Any], include_special: bool = False
+) -> list[dict[str, Any]]:
     p = canonical_program(program)
     board = p.get("board") or {}
     if str(board.get("topology", "square") or "square") != "square":
@@ -115,9 +117,13 @@ def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
     setup = p.get("setup") or {}
     players = p.get("players") or []
     mode = setup.get("mode", "place")
-    if mode in ("go", "pieces") or setup.get("pieces"):
+    is_go = mode == "go"
+    is_pieces = mode == "pieces" or bool(setup.get("pieces"))
+    if not include_special and (is_go or is_pieces):
         return [p]
-    if setup.get("regions") or setup.get("phases"):
+    if not include_special and setup.get("regions"):
+        return [p]
+    if setup.get("phases"):
         return [p]
     if any(spec.get("win_type") == "expr" for spec in players):
         return [p]
@@ -131,8 +137,16 @@ def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
     initial = str(setup.get("initial", "none"))
     gravity = any(spec.get("placement") == "gravity" for spec in players)
     connect = any(spec.get("win_type") == "connect" for spec in players)
+    # Piece rulesets use relative forward-facing moves / promotion ranks, so
+    # only horizontal reflection preserves orientation; Go has no pieces and
+    # supports the full square D4 symmetry group.
+    transforms = (
+        tuple(t for t in _TRANSFORMS if t[0] in ("id", "mirror_x"))
+        if is_pieces
+        else _TRANSFORMS
+    )
     out: list[dict[str, Any]] = []
-    for name, coord_fn, vec_fn in _TRANSFORMS:
+    for name, coord_fn, vec_fn in transforms:
         if gravity and name not in ("id", "mirror_x"):
             continue
         if connect and name not in ("id", "rot180", "mirror_x", "mirror_y"):
@@ -145,14 +159,15 @@ def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
         new_blocked = tuple(sorted(map_cell(c) for c in blocked))
         if 0 <= n and n == 0:
             continue
-        # initial setup must be the standard setup for the transformed board
-        p0, p1 = _initial_bits(w, h, blocked, initial)
-        nblocked = set(new_blocked)
-        tp0, tp1 = _initial_bits(nw, nh, nblocked, initial)
-        m0 = _map_bits(p0, w, h, coord_fn, nw)
-        m1 = _map_bits(p1, w, h, coord_fn, nw)
-        if (m0, m1) != (tp0, tp1):
-            continue
+        if not (is_go or is_pieces):
+            # initial setup must be the standard setup for the transformed board
+            p0, p1 = _initial_bits(w, h, blocked, initial)
+            nblocked = set(new_blocked)
+            tp0, tp1 = _initial_bits(nw, nh, nblocked, initial)
+            m0 = _map_bits(p0, w, h, coord_fn, nw)
+            m1 = _map_bits(p1, w, h, coord_fn, nw)
+            if (m0, m1) != (tp0, tp1):
+                continue
         new_players = []
         for spec in players:
             ns = dict(spec)
@@ -167,16 +182,79 @@ def all_program_symmetries(program: dict[str, Any]) -> list[dict[str, Any]]:
                 ns["goal_cells"] = sorted(
                     map_cell(int(c)) for c in (ns.get("goal_cells") or [])
                 )
+            for key in ("connect_from", "connect_to"):
+                if ns.get(key) is not None:
+                    ns[key] = sorted(map_cell(int(c)) for c in ns[key])
+            if isinstance(ns.get("phase_objectives"), list):
+                new_po = []
+                for item in ns["phase_objectives"]:
+                    if not isinstance(item, dict):
+                        new_po.append(item)
+                        continue
+                    ps = dict(item)
+                    if ps.get("win_type") == "line":
+                        ps["directions"] = sorted(
+                            {
+                                _name_vector(*vec_fn(*_VECTORS[d]))
+                                for d in (ps.get("directions") or [])
+                                if d in _VECTORS
+                            }
+                        )
+                    if ps.get("goal_cells") is not None:
+                        ps["goal_cells"] = sorted(
+                            map_cell(int(c)) for c in ps["goal_cells"]
+                        )
+                    new_po.append(ps)
+                ns["phase_objectives"] = new_po
             new_players.append(ns)
+        new_setup = dict(setup)
+        if isinstance(setup.get("regions"), list):
+            new_setup["regions"] = sorted(
+                sorted(map_cell(int(c)) for c in region)
+                for region in setup["regions"]
+            )
+        if is_pieces:
+            new_pieces = []
+            for piece in setup.get("pieces") or []:
+                np = dict(piece)
+                new_moves = []
+                for pat in piece.get("moves") or []:
+                    npat = dict(pat)
+                    if name != "id":
+                        if npat.get("steps") is not None:
+                            npat["steps"] = sorted(
+                                [int(vec_fn(int(dx), int(dy))[0]), int(vec_fn(int(dx), int(dy))[1])]
+                                for dx, dy in npat["steps"]
+                            )
+                        if npat.get("rays") is not None:
+                            npat["rays"] = sorted(
+                                [int(vec_fn(int(dx), int(dy))[0]), int(vec_fn(int(dx), int(dy))[1])]
+                                for dx, dy in npat["rays"]
+                            )
+                    new_moves.append(npat)
+                np["moves"] = new_moves
+                pc = piece.get("promotion_cells")
+                if isinstance(pc, list) and len(pc) == 2:
+                    np["promotion_cells"] = [
+                        sorted(map_cell(int(c)) for c in (part or []))
+                        for part in pc
+                    ]
+                new_pieces.append(np)
+            new_setup["pieces"] = sorted(new_pieces, key=lambda x: str(x.get("id", "")))
+            new_setup["initial_pieces"] = sorted(
+                [int(item[0]), map_cell(int(item[1])), str(item[2])]
+                for item in (setup.get("initial_pieces") or [])
+            )
+        else:
+            new_setup["pieces"] = []
+            new_setup["initial_pieces"] = []
         cand = {
             "schema": p.get("schema", "autogamer.rule-ir"),
             "version": p.get("version", 2),
             "board": {"width": nw, "height": nh, "blocked": list(new_blocked)},
-            "setup": dict(setup),
+            "setup": new_setup,
             "players": new_players,
         }
-        cand["setup"]["pieces"] = []
-        cand["setup"]["initial_pieces"] = []
         cand = canonical_program(sync_program_modules(cand))
         out.append(cand)
     return out or [p]
@@ -187,4 +265,15 @@ def canonicalize_program(program: dict[str, Any]) -> dict[str, Any]:
     return min(candidates, key=program_json)
 
 
-__all__ = ["all_program_symmetries", "canonicalize_program"]
+def symmetry_key(program: dict[str, Any]) -> str:
+    """Canonical dedup key including Go/piece board-symmetry equivalents.
+
+    Program identity (hash/JSON) is intentionally unchanged for authored
+    programs such as the builtin corpus; search/audit can use this key to
+    collapse symmetry-equivalent Go and piece candidates.
+    """
+    candidates = all_program_symmetries(program, include_special=True)
+    return min(program_json(c) for c in candidates)
+
+
+__all__ = ["all_program_symmetries", "canonicalize_program", "symmetry_key"]
