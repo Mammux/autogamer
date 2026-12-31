@@ -510,6 +510,13 @@ recalibrated if the learner changes.
   solver cap; piece/Go 12 rounds, 2 seeds, 12–16 games) runs for seed builtins and promoted
   candidates and includes the light MCTS planning pass. Full/confirmation seeds are held out
   from the proxy seeds in CLI search (`seed+1000`); proxy/full scores use confidence LCBs.
+- **Diversity and dedup pressure**: promotions prefer proxies from
+  under-represented behavior bins (`bin_novelty_bonus=0.06`), final best/auto-verify
+  selection applies a duplicate-bin penalty (`top_duplicate_penalty=0.04`), Go/piece
+  symmetry-equivalent candidates share a dedup key (authored program hashes/goldens
+  stay unchanged), and topology exploration gets a boost when hex/graph programs are
+  below `target_non_square_share` (0.20, boost 2.0). Graph resize remaps nodes/edges
+  instead of being rejected; audit reports topology counts and duplicate top-10 bins.
 - **Cohort racing (successive halving)**: by default (`cohort_promotion=True`,
   `promote_batch=4`) proxies accumulate in cohorts and only the cohort's best LCB candidate
   advances to full evaluation (disable with `--no-cohort-promotion` for the old immediate
@@ -610,7 +617,8 @@ lineage depth/islands/migrations, per-operator attempts, validity, full yield an
 operator weight saturation and attempt entropy, and auto-verified special-family finalists. The 5-minute pilot matrix is in
 [`docs/audit-pilot.md`](docs/audit-pilot.md); the 2-hour before/after audit and the improvements
 it motivated are in [`docs/audit-long.md`](docs/audit-long.md); the controlled LCB/search-eval/racing
-A/B is in [`docs/reliable-search-ab.md`](docs/reliable-search-ab.md).
+A/B is in [`docs/reliable-search-ab.md`](docs/reliable-search-ab.md); the follow-up
+dedup/diversity/topology A/B is in [`docs/diversity-step4-ab.md`](docs/diversity-step4-ab.md).
 
 ### Human playtest feedback
 

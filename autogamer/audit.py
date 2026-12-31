@@ -194,6 +194,7 @@ def audit_run(run_dir: str) -> dict[str, Any]:
     # ---- coverage / diversity --------------------------------------------
     coverage = coverage_summary(records)
     family_counts: Counter[str] = Counter()
+    topology_counts: Counter[str] = Counter()
     feature_programs: dict[str, int] = defaultdict(int)
     seen_hashes: set[str] = set()
     for rec in records:
@@ -203,6 +204,14 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         if h in seen_hashes:
             continue
         seen_hashes.add(h)
+        topology_counts[
+            str(
+                ((rec.get("program") or {}).get("board") or {}).get(
+                    "topology", "square"
+                )
+                or "square"
+            )
+        ] += 1
         for feat in record_features(rec):
             feature_programs[feat] += 1
             if feat.startswith("family:"):
@@ -217,9 +226,19 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         )
     except Exception:
         bin_count = 0
+    top10_full = sorted(
+        full_valid, key=lambda r: float(r.get("score", 0.0)), reverse=True
+    )[:10]
+    try:
+        top10_bins = [archive_key(r) for r in top10_full]
+        top10_dup = len(top10_bins) - len(set(top10_bins))
+    except Exception:
+        top10_dup = 0
     diversity = {
         "unique_valid_programs": len(valid_hashes),
         "families": dict(sorted(family_counts.items())),
+        "topologies": dict(sorted(topology_counts.items())),
+        "top10_duplicate_bins": top10_dup,
         "distinct_features": coverage["distinct_features"],
         "archive_bins_observed": bin_count,
         "feature_program_counts": dict(sorted(feature_programs.items())),
@@ -358,6 +377,8 @@ def format_audit(report: dict[str, Any]) -> str:
             "module_mutation_prob", "module_crossover_prob", "adapt_operators",
             "uniform_explore_prob", "operator_weight_cap", "operator_weight_floor",
             "max_special_share", "promote_batch", "cohort_promotion",
+            "bin_novelty_bonus", "top_duplicate_penalty",
+            "target_non_square_share", "topology_explore_boost",
             "verify_special_top", "verify_top", "max_candidates", "builtins",
         )
         bits = [f"{k}={cfg.get(k)}" for k in keep if cfg.get(k) is not None]
@@ -431,6 +452,11 @@ def format_audit(report: dict[str, Any]) -> str:
         f"archive_bins={div['archive_bins_observed']} families="
         + ", ".join(f"{k}:{v}" for k, v in div["families"].items())
     )
+    if div.get("topologies"):
+        lines.append(
+            "Topologies: " + " ".join(f"{k}:{v}" for k, v in div["topologies"].items())
+            + f" top10_duplicate_bins={div.get('top10_duplicate_bins', 0)}"
+        )
     lin = report["lineage"]
     lines.append(
         f"Lineage: with_parent={lin['programs_with_parent']} mean_depth={lin['mean_depth']} "

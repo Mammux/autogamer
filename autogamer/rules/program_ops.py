@@ -332,6 +332,53 @@ def _op_resize(base, rng):
     if w * h > max_cells:
         return None
     n = w * h
+    if _board_topology(board) == "graph":
+        old_w, old_h = int(board["width"]), int(board["height"])
+        old_blocked = {int(c) for c in board.get("blocked", [])}
+
+        def _mapc(c: int):
+            x, y = c % old_w, c // old_w
+            if x < w and y < h:
+                return y * w + x
+            return None
+
+        mapped_old = set()
+        new_blocked_set = set()
+        open_new = set()
+        for c in range(old_w * old_h):
+            nc = _mapc(c)
+            if nc is None:
+                continue
+            mapped_old.add(nc)
+            if c in old_blocked:
+                new_blocked_set.add(nc)
+            else:
+                open_new.add(nc)
+        for c in range(n):
+            if c not in mapped_old:
+                open_new.add(c)
+        edges = set()
+        for a, b in board.get("edges") or []:
+            na, nb = _mapc(int(a)), _mapc(int(b))
+            if na is not None and nb is not None and na != nb:
+                edges.add((min(na, nb), max(na, nb)))
+        for c in open_new:
+            x, y = c % w, c // w
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < w and 0 <= ny < h:
+                    nb = ny * w + nx
+                    if nb in open_new:
+                        edges.add((min(c, nb), max(c, nb)))
+        board["width"], board["height"] = w, h
+        board["blocked"] = sorted(new_blocked_set)
+        board["edges"] = [[a, b] for a, b in sorted(edges)]
+        hi = 8 * n if family == "go" else 4 * n
+        if int(setup.get("max_turns", 2 * n)) < n:
+            setup["max_turns"] = min(hi, 2 * n)
+        elif int(setup["max_turns"]) > hi:
+            setup["max_turns"] = hi
+        return _finish(base)
     board["width"], board["height"] = w, h
     blocked = tuple(c for c in board.get("blocked", []) if c < n)[: max(0, min(3, n // 5))]
     board["blocked"] = list(blocked)
