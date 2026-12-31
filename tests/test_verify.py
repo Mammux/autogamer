@@ -100,6 +100,98 @@ def test_search_auto_verifies_special_finalist(tmp_path):
     assert rec["verification"]["verified_score"] == item["verified_score"]
 
 
+def test_in_loop_confirmation_uses_verified_score(tmp_path):
+    run_dir = str(tmp_path / "run-inloop")
+    cfg = _tiny_search(
+        max_candidates=1,
+        confirm_in_loop=True,
+        confirm_threshold=0.0,
+        confirm_archive_top=1,
+        confirm_config=_tiny_verify_cfg(),
+        verify_top=0,
+        verify_special_top=0,
+    )
+    res = run_search(run_dir, cfg)
+    assert res["new_evaluations"]["confirm_queued"] >= 1
+    assert res["new_evaluations"]["verified"] >= 1
+    store = RunStore(run_dir)
+    full = store.records(fidelity="full", valid_only=True)
+    verified = store.records(fidelity="verified", valid_only=True)
+    assert full and verified
+    assert full[0]["confirmation"]["status"] == "confirmed"
+    assert full[0]["confirmation"]["confirmed_score"] == verified[0]["score"]
+    v = verified[0]
+    assert v["confirmation"]["in_loop"] is True
+    assert v["verification"]["in_loop"] is True
+    assert v["verification"]["full_score"] == full[0]["score"]
+    store.close()
+    # final best uses the confirmed score, not the lucky raw full score
+    assert res["best"] is not None
+    assert res["best"]["score"] == verified[0]["score"]
+
+    from autogamer.audit import audit_run, format_audit
+
+    report = audit_run(run_dir)
+    assert report["confirmation"]["status_counts"].get("confirmed", 0) >= 1
+    assert report["confirmation"]["verified_pairs"] >= 1
+    assert report["quality"]["confirmed_scores"]["count"] >= 1
+    assert report["quality"]["top"][0]["score"] == round(verified[0]["score"], 4)
+    text = format_audit(report)
+    assert "Confirmed quality:" in text and "Confirmation:" in text
+
+
+def test_in_loop_confirmation_failure_evicts_and_blocks_parent(
+    tmp_path, monkeypatch
+):
+    import autogamer.search.loop as loop_mod
+    from autogamer.rules.program import canonical_program, program_hash
+
+    orig = loop_mod.evaluate_worker
+
+    def fake_worker(payload):
+        if payload["config"].get("fidelity") == "verified":
+            prog = canonical_program(payload["program"])
+            return {
+                "program_hash": program_hash(prog),
+                "valid": False,
+                "errors": ["forced confirmation failure"],
+                "fidelity": "verified",
+                "score": 0.0,
+                "interesting": False,
+                "criteria": {},
+                "descriptors": {},
+                "training": {},
+                "sample_games": [],
+                "config": payload["config"],
+                "program": prog,
+                "summary": "forced failure",
+                "duration_s": 0.0,
+            }
+        return orig(payload)
+
+    monkeypatch.setattr(loop_mod, "evaluate_worker", fake_worker)
+    run_dir = str(tmp_path / "run-inloop-fail")
+    cfg = _tiny_search(
+        max_candidates=0,
+        confirm_in_loop=True,
+        confirm_threshold=0.0,
+        confirm_archive_top=1,
+        confirm_config=_tiny_verify_cfg(),
+        verify_top=0,
+        verify_special_top=0,
+    )
+    res = run_search(run_dir, cfg)
+    store = RunStore(run_dir)
+    full = store.records(fidelity="full", valid_only=True)
+    verified = store.records(fidelity="verified")
+    assert full and full[0]["confirmation"]["status"] == "failed"
+    assert verified and not verified[0]["valid"]
+    store.close()
+    # the failed high-scoring full never becomes an archive parent or final best
+    assert res["archive_bins"] == 0
+    assert res["best"] is None
+
+
 def test_shared_cache_and_parallel_workers(tmp_path):
     cache_path = str(tmp_path / "cache" / "evals.sqlite")
     d1 = str(tmp_path / "run1")

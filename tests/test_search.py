@@ -75,6 +75,11 @@ def test_archive_keeps_best_per_bin():
     assert arch.add(b)
     assert not arch.add(c)
     assert [r["program_hash"] for r in arch.entries()] == ["b"]
+    assert arch.remove("b")
+    assert arch.entries() == [] and arch.top == [] and arch.front == []
+    # re-adding after eviction works
+    assert arch.add(c)
+    assert [r["program_hash"] for r in arch.entries()] == ["c"]
 
 
 def test_descriptor_behavior_buckets_and_archive_keeps_all_bins():

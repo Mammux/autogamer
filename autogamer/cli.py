@@ -310,6 +310,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
     cfg.go_full_config = go_config("full", seed_base=full_seed)
     cfg.piece_proxy_config = piece_config("proxy", seed_base=args.seed)
     cfg.piece_full_config = piece_config("full", seed_base=full_seed)
+    confirm_seed = int(args.seed) + 2000
+    cfg.confirm_config = verify_config(seed_base=confirm_seed)
     for profile in (
         cfg.proxy_config,
         cfg.full_config,
@@ -317,6 +319,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.go_full_config,
         cfg.piece_proxy_config,
         cfg.piece_full_config,
+        cfg.confirm_config,
     ):
         _apply_training_options(profile, args)
         _apply_model_options(profile, args)
@@ -361,6 +364,11 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.verify_top = max(0, int(args.verify_top))
     if getattr(args, "verify_top_threshold", None) is not None:
         cfg.verify_top_threshold = float(args.verify_top_threshold)
+    cfg.confirm_in_loop = not bool(getattr(args, "no_confirm_in_loop", False))
+    if getattr(args, "confirm_threshold", None) is not None:
+        cfg.confirm_threshold = float(args.confirm_threshold)
+    if getattr(args, "confirm_archive_top", None) is not None:
+        cfg.confirm_archive_top = max(1, int(args.confirm_archive_top))
     if getattr(args, "promote_batch", None) is not None:
         cfg.promote_batch = max(1, int(args.promote_batch))
     if getattr(args, "no_cohort_promotion", False):
@@ -393,8 +401,22 @@ def _cmd_search(args: argparse.Namespace) -> int:
           f"{result['new_evaluations'].get('cache_hits', 0)} cache hits, "
           f"archive bins={result['archive_bins']}")
     store = RunStore(out_dir)
-    top = store.top(args.top, fidelity="full")
-    print(format_show_table(top))
+    verified_map = {
+        r["program_hash"]: r
+        for r in store.records(fidelity="verified", valid_only=True)
+    }
+    ranked = []
+    for r in store.records(fidelity="full", valid_only=True):
+        h_r = str(r.get("program_hash") or "")
+        if h_r in verified_map:
+            ranked.append(verified_map[h_r])
+            continue
+        status = str((r.get("confirmation") or {}).get("status", ""))
+        if status in ("pending", "failed", "unconfirmed"):
+            continue
+        ranked.append(r)
+    ranked.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
+    print(format_show_table(ranked[: args.top], verified=verified_map or None))
     store.close()
     auto_verified = result.get("auto_verified") or []
     if auto_verified:
@@ -829,6 +851,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--verify-top-threshold", type=float, default=0.0,
         help="minimum full score for top-result auto-verification (default 0.0)",
+    )
+    sp.add_argument(
+        "--no-confirm-in-loop", action="store_true",
+        help="disable in-loop held-out confirmation of high/top-archive full results",
+    )
+    sp.add_argument(
+        "--confirm-threshold", type=float, default=None,
+        help="minimum full score that triggers in-loop confirmation (default 0.58)",
+    )
+    sp.add_argument(
+        "--confirm-archive-top", type=int, default=None,
+        help="full results that would enter this top archive rank are confirmed (default 5)",
     )
     sp.add_argument(
         "--promote-batch", type=int, default=None,

@@ -667,12 +667,24 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
     store = RunStore(run_dir)
     try:
         full_valid = store.records(fidelity="full", valid_only=True)
-        full_valid.sort(
+        verified_records = store.records(fidelity="verified", valid_only=True)
+        verified_map = {r.get("program_hash", ""): r for r in verified_records}
+        effective: list[dict[str, Any]] = []
+        for r in full_valid:
+            h = str(r.get("program_hash", ""))
+            if h in verified_map:
+                effective.append(verified_map[h])
+                continue
+            status = str((r.get("confirmation") or {}).get("status", ""))
+            if status in ("pending", "failed", "unconfirmed"):
+                continue
+            effective.append(r)
+        effective.sort(
             key=lambda r: (float(r.get("score", 0.0)), str(r.get("program_hash", ""))),
             reverse=True,
         )
-        if full_valid:
-            source = full_valid
+        if effective:
+            source = effective
             showing_proxy = False
         else:
             proxy_valid = store.records(fidelity="proxy", valid_only=True)
@@ -688,13 +700,11 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
             "proxy": store.count("proxy"),
             "full": store.count("full"),
             "valid_full": len(full_valid),
-            "interesting": sum(1 for r in full_valid if r.get("interesting")),
+            "interesting": sum(1 for r in effective if r.get("interesting")),
             "top_score": float(records[0].get("score", 0.0)) if records else 0.0,
             "showing_proxy": showing_proxy and bool(records),
         }
         lineages = {r.get("program_hash", ""): store.lineage(r.get("program_hash", "")) for r in records}
-        verified_records = store.records(fidelity="verified", valid_only=True)
-        verified_map = {r.get("program_hash", ""): r for r in verified_records}
         verification_meta = store.get_meta("verification")
     finally:
         store.close()

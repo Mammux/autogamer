@@ -120,8 +120,47 @@ def audit_run(run_dir: str) -> dict[str, Any]:
     for r in full_valid:
         full_unique[str(r.get("program_hash"))] = r
     full_valid = list(full_unique.values())
+    verified_valid = [r for r in by_fidelity.get("verified", []) if r.get("valid")]
+    verified_by_hash = {
+        str(r.get("program_hash") or ""): r for r in verified_valid
+    }
+
+    def effective_score(rec: dict[str, Any]) -> float | None:
+        h = str(rec.get("program_hash") or "")
+        vrec = verified_by_hash.get(h)
+        if vrec is not None:
+            return float(vrec.get("score", 0.0))
+        status = str((rec.get("confirmation") or {}).get("status", ""))
+        if status in ("pending", "failed", "unconfirmed"):
+            return None
+        return float(rec.get("score", 0.0))
+
     full_scores = [float(r.get("score", 0.0)) for r in full_valid]
+    effective_scores = [
+        s for s in (effective_score(r) for r in full_valid) if s is not None
+    ]
     interesting = [r for r in full_valid if r.get("interesting") or float(r.get("score", 0.0)) >= 0.58]
+    confirm_status = Counter(
+        str((r.get("confirmation") or {}).get("status", "none"))
+        for r in full_valid
+    )
+    confirm_pairs = []
+    for r in full_valid:
+        vrec = verified_by_hash.get(str(r.get("program_hash") or ""))
+        if vrec is not None:
+            confirm_pairs.append(
+                (float(r.get("score", 0.0)), float(vrec.get("score", 0.0)))
+            )
+    confirm_deltas = [v - f for f, v in confirm_pairs]
+    confirmation = {
+        "status_counts": dict(sorted(confirm_status.items())),
+        "verified_pairs": len(confirm_pairs),
+        "delta_mean": (
+            round(statistics.mean(confirm_deltas), 4) if confirm_deltas else None
+        ),
+        "delta_min": round(min(confirm_deltas), 4) if confirm_deltas else None,
+        "delta_max": round(max(confirm_deltas), 4) if confirm_deltas else None,
+    }
     criteria_means: dict[str, float | None] = {}
     for name in _CRITERIA:
         vals: list[float] = []
@@ -135,15 +174,21 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         for r in full_valid
         if r.get("utilization_multiplier") is not None
     ]
-    top = sorted(full_valid, key=lambda r: float(r.get("score", 0.0)), reverse=True)[:5]
+    ranked_full = [
+        (r, effective_score(r)) for r in full_valid if effective_score(r) is not None
+    ]
+    ranked_full.sort(key=lambda item: float(item[1] or 0.0), reverse=True)
+    top = [r for r, _s in ranked_full[:5]]
     proxy_full_pairs: list[tuple[float, float]] = []
     for recs in by_hash.values():
         pr = [r for r in recs if r.get("fidelity") == "proxy" and r.get("valid")]
         fr = [r for r in recs if r.get("fidelity") == "full" and r.get("valid")]
         if pr and fr:
-            proxy_full_pairs.append(
-                (float(pr[-1].get("score", 0.0)), float(fr[-1].get("score", 0.0)))
-            )
+            eff = effective_score(fr[-1])
+            if eff is not None:
+                proxy_full_pairs.append(
+                    (float(pr[-1].get("score", 0.0)), float(eff))
+                )
     proxy_full_corr: float | None = None
     if len(proxy_full_pairs) >= 3:
         xs = [p[0] for p in proxy_full_pairs]
@@ -164,6 +209,7 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         "full_valid": len(full_valid),
         "proxy_valid": len(proxy_valid),
         "full_scores": _score_stats(full_scores),
+        "confirmed_scores": _score_stats(effective_scores),
         "full_point_scores": _score_stats(
             [float(r.get("score_point", r.get("score", 0.0))) for r in full_valid]
         ),
@@ -184,7 +230,8 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         "top": [
             {
                 "hash": r.get("program_hash"),
-                "score": round(float(r.get("score", 0.0)), 4),
+                "score": round(float(effective_score(r) or 0.0), 4),
+                "full_score": round(float(r.get("score", 0.0)), 4),
                 "summary": r.get("summary", ""),
             }
             for r in top
@@ -226,9 +273,17 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         )
     except Exception:
         bin_count = 0
-    top10_full = sorted(
-        full_valid, key=lambda r: float(r.get("score", 0.0)), reverse=True
-    )[:10]
+    top10_full = [
+        r for r, _s in sorted(
+            (
+                (r, effective_score(r))
+                for r in full_valid
+                if effective_score(r) is not None
+            ),
+            key=lambda item: float(item[1] or 0.0),
+            reverse=True,
+        )
+    ][:10]
     try:
         top10_bins = [archive_key(r) for r in top10_full]
         top10_dup = len(top10_bins) - len(set(top10_bins))
@@ -300,7 +355,12 @@ def audit_run(run_dir: str) -> dict[str, Any]:
                 full_recs = [r for r in recs if r.get("fidelity") == "full" and r.get("valid")]
                 if full_recs:
                     st["full_valid"] += 1
-                    st["full_scores"].append(max(float(r.get("score", 0.0)) for r in full_recs))
+                    effs = [
+                        s for s in (effective_score(r) for r in full_recs)
+                        if s is not None
+                    ]
+                    if effs:
+                        st["full_scores"].append(max(effs))
     operators: dict[str, Any] = {}
     for op, st in sorted(op_stats.items(), key=lambda kv: (-kv[1]["attempts"], kv[0])):
         scores = st.pop("full_scores")
@@ -357,6 +417,7 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         "run": result_info,
         "funnel": funnel,
         "quality": quality,
+        "confirmation": confirmation,
         "coverage": coverage,
         "diversity": diversity,
         "lineage": lineage_summary,
@@ -380,6 +441,7 @@ def format_audit(report: dict[str, Any]) -> str:
             "bin_novelty_bonus", "top_duplicate_penalty",
             "target_non_square_share", "topology_explore_boost",
             "verify_special_top", "verify_top", "frontier_builtins",
+            "confirm_in_loop", "confirm_threshold", "confirm_archive_top",
             "max_candidates", "builtins",
         )
         bits = [f"{k}={cfg.get(k)}" for k in keep if cfg.get(k) is not None]
@@ -420,6 +482,25 @@ def format_audit(report: dict[str, Any]) -> str:
             f"Full point-score mean={fps['mean']:.3f} max={fps['max']:.3f} "
             f"(LCB score mean={fs['mean']:.3f} max={fs['max']:.3f})"
         )
+    cs = q.get("confirmed_scores") or {}
+    if cs.get("count"):
+        lines.append(
+            f"Confirmed quality: n={cs['count']} mean={cs['mean']:.3f} "
+            f"median={cs['median']:.3f} max={cs['max']:.3f}"
+        )
+    conf = report.get("confirmation") or {}
+    if conf.get("status_counts"):
+        status_txt = " ".join(
+            f"{k}={v}" for k, v in sorted(conf["status_counts"].items())
+        )
+        delta_txt = ""
+        if conf.get("verified_pairs"):
+            delta_txt = (
+                f"; verified pairs={conf['verified_pairs']} "
+                f"delta_mean={conf.get('delta_mean', 0.0):+.3f} "
+                f"range=[{conf.get('delta_min', 0.0):+.3f},{conf.get('delta_max', 0.0):+.3f}]"
+            )
+        lines.append(f"Confirmation: {status_txt}{delta_txt}")
     ps = q["proxy_scores"]
     if ps["count"]:
         lines.append(
@@ -437,7 +518,15 @@ def format_audit(report: dict[str, Any]) -> str:
     if q.get("top"):
         lines.append("Top full:")
         for row in q["top"]:
-            lines.append(f"  {row['score']:.3f}  {row['summary']}  [{row['hash']}]")
+            full_s = row.get("full_score")
+            extra = (
+                f" (full {full_s:.3f})"
+                if full_s is not None and abs(float(full_s) - float(row["score"])) > 1e-4
+                else ""
+            )
+            lines.append(
+                f"  {row['score']:.3f}{extra}  {row['summary']}  [{row['hash']}]"
+            )
 
     cov = report["coverage"]
     lines.append(

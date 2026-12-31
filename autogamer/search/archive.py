@@ -416,6 +416,23 @@ class Archive:
         self.front = pareto_front(entries)
         return True
 
+    def remove(self, program_hash: str) -> bool:
+        """Remove a program from the archive bins (used when confirmation fails)."""
+        target = str(program_hash or "")
+        removed = False
+        for key, rec in list(self.bins.items()):
+            if str(rec.get("program_hash") or "") == target:
+                del self.bins[key]
+                removed = True
+        if removed:
+            by_hash = {r["program_hash"]: r for r in self.bins.values()}
+            entries = list(by_hash.values())
+            self.top = sorted(
+                entries, key=lambda r: r.get("score", 0.0), reverse=True
+            )[: self.top_n]
+            self.front = pareto_front(entries)
+        return removed
+
     def entries(self) -> list[dict[str, Any]]:
         """All bin incumbents (not just the global top list)."""
         return sorted(self.bins.values(), key=lambda r: r.get("score", 0.0), reverse=True)

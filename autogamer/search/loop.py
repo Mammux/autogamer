@@ -125,6 +125,14 @@ class SearchConfig:
     verify_top: int = 0
     verify_top_threshold: float = 0.0
     verify_config: EvalConfig | None = None
+    # in-loop confirmation: high-scoring full candidates (>= threshold or
+    # would enter the top of the archive) must pass a held-out verify pass
+    # before entering the archive / becoming parents (CLI enables this by
+    # default; programmatic/tiny runs keep it opt-in)
+    confirm_in_loop: bool = False
+    confirm_threshold: float = 0.58
+    confirm_archive_top: int = 5
+    confirm_config: EvalConfig | None = None
     max_complexity_score: int = 12
     workers: int = 1
     cache_path: str | None = None
@@ -134,6 +142,8 @@ class SearchConfig:
     go_full_config: EvalConfig | None = None
     piece_proxy_config: EvalConfig | None = None
     piece_full_config: EvalConfig | None = None
+    go_confirm_config: EvalConfig | None = None
+    piece_confirm_config: EvalConfig | None = None
 
 
 def record_key(rec: dict[str, Any]) -> str:
@@ -239,6 +249,7 @@ class Island:
     immigrants: list[dict[str, Any]] = field(default_factory=list)
     proxy_count: int = 0
     full_count: int = 0
+    confirmed_count: int = 0
 
 
 def run_search(
@@ -305,13 +316,31 @@ def run_search(
         islands.append(isl)
 
     counted_valid: set[str] = set()
+    verified_init = store.records(fidelity="verified", valid_only=True)
+    verified_hashes_init = {record_key(r) for r in verified_init}
     for rec in store.records(fidelity="full", valid_only=True):
+        h = record_key(rec)
+        known.add(h)
+        if h in verified_hashes_init:
+            continue  # confirmed record below takes precedence
+        status = str((rec.get("confirmation") or {}).get("status", ""))
+        if status in ("pending", "failed", "unconfirmed"):
+            # never let an unconfirmed/lucky full score become a parent
+            isl = islands[record_island.get(h, 0)]
+            isl.full_count += 1
+            continue
+        isl = islands[record_island.get(h, 0)]
+        isl.archive.add(rec)
+        isl.archive.observe(rec)
+        isl.full_count += 1
+    for rec in verified_init:
         h = record_key(rec)
         known.add(h)
         isl = islands[record_island.get(h, 0)]
         isl.archive.add(rec)
         isl.archive.observe(rec)
         isl.full_count += 1
+        isl.confirmed_count += 1
     for rec in store.records(fidelity="proxy", valid_only=True):
         h = record_key(rec)
         known.add(h)
@@ -344,6 +373,13 @@ def run_search(
             dur = float(d)
             full_durations.append(dur)
             full_durations_by_family.setdefault(_record_family(rec), []).append(dur)
+    confirm_durations_by_family: dict[str, list[float]] = {}
+    for rec in store.records(fidelity="verified"):
+        d = rec.get("duration_s")
+        if d:
+            confirm_durations_by_family.setdefault(_record_family(rec), []).append(
+                float(d)
+            )
 
     rng = np.random.default_rng(cfg.seed + 1009 * store.count())
     family_eval_counts = {"classic": 0, "go": 0, "pieces": 0}
@@ -369,6 +405,8 @@ def run_search(
         "proxy": 0,
         "full": 0,
         "promoted": 0,
+        "verified": 0,
+        "confirm_queued": 0,
         "cache_hits": 0,
         "novelty_parents": 0,
         "crossovers": 0,
@@ -376,10 +414,13 @@ def run_search(
         "coverage_parents": 0,
     }
     model_dir = os.path.join(out_dir, "models")
+    confirm_model_dir = os.path.join(model_dir, "verified")
+    default_confirm_cfg: EvalConfig | None = None
     cache = EvalCache(cfg.cache_path) if cfg.cache_path else None
     executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else SyncExecutor()
     inflight: dict[Future, dict[str, Any]] = {}
     pending: list[tuple[int, dict[str, Any]]] = []
+    pending_confirmation: dict[str, dict[str, Any]] = {}
     proposal_meta: dict[str, dict[str, Any]] = {}
     operator_weights: dict[str, float] = islands[0].operator_weights
 
@@ -397,7 +438,28 @@ def run_search(
             return max(cfg.min_full_seconds, float(np.mean(full_durations[-5:])))
         return cfg.initial_full_estimate
 
+    def est_confirm(family: str | None = None) -> float:
+        if family is not None:
+            ds = confirm_durations_by_family.get(family, [])
+            if ds:
+                return max(cfg.min_full_seconds, float(np.mean(ds[-3:])))
+        return max(cfg.min_full_seconds, est_full(family) * 2.5)
+
+    def get_confirm_config(family: str) -> EvalConfig:
+        nonlocal default_confirm_cfg
+        if family == "go" and cfg.go_confirm_config is not None:
+            return cfg.go_confirm_config
+        if family == "pieces" and cfg.piece_confirm_config is not None:
+            return cfg.piece_confirm_config
+        if cfg.confirm_config is not None:
+            return cfg.confirm_config
+        if default_confirm_cfg is None:
+            default_confirm_cfg = verify_config(seed_base=int(cfg.seed) + 2000)
+        return default_confirm_cfg
+
     def family_config(family: str, fidelity: str) -> EvalConfig:
+        if fidelity == "verified":
+            return get_confirm_config(family)
         if family == "go":
             special = cfg.go_proxy_config if fidelity == "proxy" else cfg.go_full_config
         elif family == "pieces":
@@ -412,6 +474,44 @@ def run_search(
         if progress is not None:
             progress(msg)
 
+    def _reward_ops(ops: list[str], valid: bool, score_v: float, island: Island) -> None:
+        if not cfg.adapt_operators or not ops:
+            return
+        weights = island.operator_weights
+        if valid and score_v >= float(cfg.promote_threshold):
+            for op in ops:
+                w = weights.get(str(op), 1.0)
+                weights[str(op)] = min(
+                    float(cfg.operator_weight_cap),
+                    w * (1.0 + cfg.operator_reward),
+                )
+        elif not valid or score_v < float(cfg.operator_weak_threshold):
+            for op in ops:
+                w = weights.get(str(op), 1.0)
+                weights[str(op)] = max(
+                    float(cfg.operator_weight_floor),
+                    w * (1.0 - cfg.operator_decay),
+                )
+
+    def _proxy_decay(ops: list[str], island: Island) -> None:
+        if not cfg.adapt_operators:
+            return
+        weights = island.operator_weights
+        for op in ops:
+            w = weights.get(str(op), 1.0)
+            weights[str(op)] = max(
+                float(cfg.operator_weight_floor), w * 0.995
+            )
+
+    def _needs_confirmation(score_v: float, island: Island) -> bool:
+        if score_v >= float(cfg.confirm_threshold):
+            return True
+        top_n = max(1, int(cfg.confirm_archive_top))
+        top = island.archive.top[:top_n]
+        if len(top) < top_n:
+            return True
+        return bool(top) and score_v > float(top[-1].get("score", 0.0))
+
     def handle_result(task: dict[str, Any], raw: dict[str, Any], from_cache: bool) -> dict[str, Any]:
         rec = raw
         h = task["hash"]
@@ -421,6 +521,7 @@ def run_search(
         fam = task.get("family", "classic")
         island_id = int(task.get("island", 0))
         island = islands[island_id]
+        task_model_dir = task.get("model_dir")
         island.inflight = max(0, island.inflight - 1)
         island.last_evaluated_at = time.time()
         record_island[h] = island_id
@@ -428,57 +529,133 @@ def run_search(
             counters["cache_hits"] += 1
             rec["cache_hit"] = True
             rec["duration_s"] = 0.0
-            if fidelity == "full" and cache is not None:
-                cache.restore_models(fp, h, model_dir, eval_cfg.seeds)
+            if fidelity in ("full", "verified") and cache is not None and task_model_dir:
+                cache.restore_models(fp, h, task_model_dir, eval_cfg.seeds)
             tag = "cached"
         else:
             tag = f"{rec.get('duration_s', 0.0)}s"
             if cache is not None:
                 cache.put(fp, h, rec)
-                if fidelity == "full":
-                    cache.store_models(fp, h, model_dir, eval_cfg.seeds)
+                if fidelity in ("full", "verified") and task_model_dir:
+                    cache.store_models(fp, h, task_model_dir, eval_cfg.seeds)
             if fidelity == "full":
                 dur = float(rec.get("duration_s", 0.0))
                 full_durations.append(dur)
                 full_durations_by_family.setdefault(fam, []).append(dur)
+            elif fidelity == "verified":
+                dur = float(rec.get("duration_s", 0.0))
+                confirm_durations_by_family.setdefault(fam, []).append(dur)
         if not rec.get("program_hash"):
             rec["program_hash"] = h
-        store.save_record(rec, parent_hash=task.get("parent_hash"), mutation=task.get("mutation"))
+        mut = task.get("mutation") or {}
+        ops = [str(op) for op in (mut.get("ops") or [])]
+
+        # ---- in-loop confirmation routing ---------------------------------
+        confirm_pending = False
+        full_meta: dict[str, Any] = {}
+        if fidelity == "full":
+            if rec.get("valid"):
+                score_v = float(rec.get("score", 0.0))
+                if cfg.confirm_in_loop:
+                    needs = _needs_confirmation(score_v, island)
+                    if needs and remaining() >= est_confirm(fam) * 0.6:
+                        rec["confirmation"] = {
+                            "status": "pending",
+                            "full_score": score_v,
+                        }
+                        pending_confirmation[h] = {
+                            "full_score": score_v,
+                            "ops": ops,
+                            "island": island_id,
+                        }
+                        confirm_pending = True
+                    elif needs:
+                        rec["confirmation"] = {
+                            "status": "unconfirmed",
+                            "full_score": score_v,
+                            "reason": "budget",
+                        }
+                    else:
+                        rec["confirmation"] = {
+                            "status": "not_required",
+                            "full_score": score_v,
+                        }
+                else:
+                    rec["confirmation"] = {
+                        "status": "not_required",
+                        "full_score": score_v,
+                    }
+            store.save_record(
+                rec,
+                parent_hash=task.get("parent_hash"),
+                mutation=task.get("mutation"),
+            )
+        elif fidelity == "verified":
+            full_meta = pending_confirmation.pop(h, {})
+            if not full_meta:
+                stored_full = store.record_for(h, fidelity="full")
+                if stored_full is not None:
+                    full_meta = {
+                        "full_score": float(stored_full.get("score", 0.0)),
+                        "ops": ops,
+                        "island": island_id,
+                    }
+            full_score = float(full_meta.get("full_score", rec.get("score", 0.0)))
+            confirmed = bool(rec.get("valid"))
+            confirmed_score = float(rec.get("score", 0.0)) if confirmed else None
+            rec["confirmation"] = {
+                "status": "confirmed" if confirmed else "failed",
+                "full_score": full_score,
+                "confirmed_score": confirmed_score,
+                "delta": (
+                    round(float(confirmed_score) - full_score, 6)
+                    if confirmed_score is not None
+                    else None
+                ),
+                "in_loop": True,
+            }
+            rec["verification"] = {
+                "full_score": full_score,
+                "full_rank": None,
+                "verified_score": confirmed_score or 0.0,
+                "verified_rank": None,
+                "delta": rec["confirmation"]["delta"],
+                "in_loop": True,
+            }
+            store.save_record(rec)
+            store.update_record(
+                h,
+                "full",
+                {"confirmation": dict(rec["confirmation"])},
+            )
+            # Demote/evict any previous incumbent for this hash before adding
+            # the confirmed result (its score, not the lucky full score, is used).
+            island.archive.remove(h)
+            if confirmed:
+                island.archive.observe(rec)
+                if island.archive.add(rec):
+                    counters["promoted"] += 1
+            full_ops = [str(op) for op in (full_meta.get("ops") or ops)]
+            _reward_ops(full_ops, confirmed, float(confirmed_score or 0.0), island)
+        else:
+            store.save_record(rec)
         known.add(h)
         _skey = _sym_dedup_key(rec.get("program"))
         if _skey is not None:
             symmetry_known.add(_skey)
         if rec.get("valid"):
             island.archive.observe(rec)
-        # Adaptive operator weights: reward operators behind successful full
-        # evaluations, decay those behind failures/very weak candidates.
-        if cfg.adapt_operators:
-            mut = task.get("mutation") or {}
-            ops = mut.get("ops") or []
-            if ops:
-                score_v = float(rec.get("score", 0.0))
-                weights = island.operator_weights
-                if fidelity == "full":
-                    if rec.get("valid") and score_v >= cfg.promote_threshold:
-                        for op in ops:
-                            w = weights.get(str(op), 1.0)
-                            weights[str(op)] = min(
-                                float(cfg.operator_weight_cap),
-                                w * (1.0 + cfg.operator_reward),
-                            )
-                    elif not rec.get("valid") or score_v < float(cfg.operator_weak_threshold):
-                        for op in ops:
-                            w = weights.get(str(op), 1.0)
-                            weights[str(op)] = max(
-                                float(cfg.operator_weight_floor),
-                                w * (1.0 - cfg.operator_decay),
-                            )
-                elif fidelity == "proxy" and rec.get("valid") and score_v < float(cfg.operator_weak_threshold):
-                    for op in ops:
-                        w = weights.get(str(op), 1.0)
-                        weights[str(op)] = max(
-                            float(cfg.operator_weight_floor), w * 0.995
-                        )
+        if fidelity == "full" and rec.get("valid") and not confirm_pending:
+            conf_status = str((rec.get("confirmation") or {}).get("status", ""))
+            if conf_status == "not_required":
+                _reward_ops(ops, True, float(rec.get("score", 0.0)), island)
+        elif fidelity == "full" and not rec.get("valid"):
+            _reward_ops(ops, False, 0.0, island)
+        elif fidelity == "proxy" and ops:
+            if rec.get("valid") and float(rec.get("score", 0.0)) < float(cfg.operator_weak_threshold):
+                _proxy_decay(ops, island)
+            elif not rec.get("valid"):
+                _proxy_decay(ops, island)
         if rec.get("valid") and h not in counted_valid:
             counted_valid.add(h)
             fam_rec = _record_family(rec)
@@ -500,11 +677,24 @@ def run_search(
             if rec.get("valid"):
                 island.proxy_by_hash[h] = rec
                 pending.append((island_id, rec))
-        else:
+        elif fidelity == "full":
             counters["full"] += 1
             island.full_count += 1
-            if rec.get("valid") and island.archive.add(rec):
-                counters["promoted"] += 1
+            if rec.get("valid") and not confirm_pending:
+                conf_status = str((rec.get("confirmation") or {}).get("status", ""))
+                if conf_status == "not_required" and island.archive.add(rec):
+                    counters["promoted"] += 1
+            if confirm_pending:
+                counters["confirm_queued"] += 1
+                submit(
+                    program_from_record(rec),
+                    "verified",
+                    precomputed_hash=h,
+                    island_id=island_id,
+                )
+        else:
+            counters["verified"] += 1
+            island.confirmed_count += 1
         log(
             f"{fidelity:5s} {h} score={rec.get('score', 0.0):.3f} "
             f"valid={rec.get('valid')} {rec.get('summary', '')} ({tag}, "
@@ -532,6 +722,11 @@ def run_search(
         iid = 0 if island_id is None else int(island_id)
         if n_islands > 1 and mutation is not None:
             mutation = {**mutation, "island": iid}
+        task_model_dir = (
+            model_dir
+            if fidelity == "full"
+            else (confirm_model_dir if fidelity == "verified" else None)
+        )
         task = {
             "program": prog,
             "hash": h,
@@ -542,6 +737,7 @@ def run_search(
             "mutation": mutation,
             "config": eval_cfg,
             "island": iid,
+            "model_dir": task_model_dir,
         }
         fut: Future | None = None
         if cache is not None:
@@ -553,7 +749,7 @@ def run_search(
             payload = {
                 "program": prog,
                 "config": eval_cfg.to_dict(),
-                "model_dir": model_dir if fidelity in ("full", "verified") else None,
+                "model_dir": task_model_dir,
             }
             fut = executor.submit(evaluate_worker, payload)
         if fidelity == "proxy" and (parent_hash is not None or mutation is not None):
@@ -1054,7 +1250,21 @@ def run_search(
             )
     if n_islands > 1:
         store.set_meta("island_migrations", migration_history)
-    full_records = store.records(fidelity="full", valid_only=True)
+    verified_final = {
+        record_key(r): r
+        for r in store.records(fidelity="verified", valid_only=True)
+    }
+    full_records: list[dict[str, Any]] = []
+    for r in store.records(fidelity="full", valid_only=True):
+        h_r = record_key(r)
+        if h_r in verified_final:
+            # final ranking uses the confirmed (held-out) score
+            full_records.append(verified_final[h_r])
+            continue
+        status = str((r.get("confirmation") or {}).get("status", ""))
+        if status in ("pending", "failed", "unconfirmed"):
+            continue
+        full_records.append(r)
     full_bin_counts: dict[str, int] = {}
     for r in full_records:
         bk = archive_key(r)
@@ -1125,6 +1335,7 @@ def run_search(
         "new_evaluations": counters,
         "total_proxy": store.count("proxy"),
         "total_full": store.count("full"),
+        "total_verified": store.count("verified"),
         "archive_bins": total_bins,
         "pareto_front": total_front,
         "novelty_parents": int(counters.get("novelty_parents", 0)),
@@ -1157,7 +1368,8 @@ def run_search(
         vcfg = (
             cfg.verify_config
             or cfg.verify_special_config
-            or verify_config(seed_base=int(cfg.seed_base) + 2000)
+            or cfg.confirm_config
+            or verify_config(seed_base=int(cfg.seed) + 2000)
         )
         vres = verify_run(
             out_dir,
