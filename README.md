@@ -423,7 +423,7 @@ Each evaluation trains `seeds` independent models for `rounds` rounds and plays 
 matches. Elo ratings are fitted jointly from checkpoint-vs-random, vs-greedy, checkpoint-vs-previous,
 and training-gap matches; the random anchor sits at Elo 0.
 
-1. **Depth** (`weight 0.35`) — count how many rounds set a new best rating at least `depth_min_gain`
+1. **Depth** (`weight 0.20`) — count how many rounds set a new best rating at least `depth_min_gain`
    (35) Elo above the previous best. With one seed this uses the mean curve; with multiple seeds a
    round only counts when the mean curve improves **and** at least half the seeds show a meaningful
    gain themselves (robust across seeds). Divide by `rounds - 1`. If the exact solver finishes the
@@ -433,28 +433,34 @@ and training-gap matches; the random anchor sits at Elo 0.
    linear falloff outside; draws count against the win rate and are reported separately. The
    score is shrunk by a small-sample reliability factor and reported with a 95% Wilson interval
    and per-pair breakdown.
-3. **Balance** (`0.15`) — final checkpoints from different seeds play both seats; score is
+3. **Balance** (`0.17`) — final checkpoints from different seeds play both seats; score is
    `1 - |X wins - O wins| / decisive games`, with a seat-rate confidence interval. A
    solver-proven forced win caps this at 0.25.
 4. **Decisiveness** (`0.10`) — `1 - draw_rate` in strong-vs-strong play; halved if the solver proves
    perfect play is a draw.
-5. **Tension** (`0.05`) — combines the learned value head's trace (games not already decided
+5. **Tension** (`0.11`) — combines the learned value head's trace (games not already decided
    mid-game and value lead changes) with observed lead-change frequency, comeback rate and
    late-swing/early-decision rates from strong games.
-6. **Diversity** (`0.05`) — fraction of legal first moves that are optimal according to the solver
+6. **Diversity** (`0.12`) — fraction of legal first moves that are optimal according to the solver
    when solved, otherwise the fraction of first moves whose action score is within 0.1 of the best,
    blended with observed state-repetition diversity, opening diversity and initial decision
    margin.
 
-When search-assisted evaluation is enabled (`search_eval_sims > 0`, or `verify --eval-search-sims N`),
-evaluation also runs a small MCTS finalist pass and records
-`descriptors.search_verification` (search skill, search-vs-raw lift, decision-change rate, opening
-entropy and search value tension). A seventh optional **planning** criterion blends search skill
-with search-vs-raw lift and contributes with `search_eval_weight` (default `0.10`) when enabled;
-default proxy/full evaluation remains the fast six-criterion raw-policy pass.
+**Search-based evaluation**: full and verified profiles now run a small batched MCTS pass
+(`search_eval_sims=2`, `search_eval_games=2` for full; `4`/`4` for verify) and record
+`descriptors.search_verification` (search skill, search-vs-raw lift, decision-change rate,
+opening entropy and search value tension). A seventh **planning** criterion blends search
+skill with search-vs-raw lift and contributes with `search_eval_weight` (default `0.25`).
+Proxy evaluation remains the fast raw-policy screen. The `planning` criterion is part of the
+score whenever search evaluation is enabled (including batch verification).
 
-The ruleset score is the weighted sum, multiplied by the rule-utilization penalty described above;
-`interesting` is `score >= 0.58` (the unpenalized weighted sum is stored as
+The recorded `score` is a **confidence-adjusted lower bound** (`confidence_z=1.0`,
+`score_lcb=True`): depth is reduced by its standard error across seeds, skill uses a Wilson
+lower bound on gap win rate, balance/decisiveness/tension/diversity are shrunk by sample
+uncertainty, and planning uses lower bounds on search skill and lift. The raw weighted score
+is stored as `score_point`; per-criterion point and lower values are in `criteria` and
+`criteria_lower`. This prevents small-sample lucky spikes from being promoted as top games.
+`interesting` is `score >= 0.58` (the unpenalized lower-bound weighted sum is stored as
 `score_before_utilization`). All thresholds and weights live in `EvalConfig` and can be changed.
 The exact solver is skipped for piece and Go rulesets (recorded as “not supported”); diversity
 falls back to the action-score opening measure and depth gets no solver discount.
@@ -499,9 +505,18 @@ recalibrated if the learner changes.
   objective-expression AST mutations, scoring expressions, and direct capture trigger/effect edits.
   Every proposal is validated structurally and by the program-native engine (no round-trip
   requirement); program hashes and trigger/primitive module signatures feed archive bins.
-- **Proxy** evaluation (default 8 rounds, 1 seed, 14–20 arena games, 5k solver cap, ~1–3 s) screens
-  fresh mutations; **full** evaluation (16 rounds, 2 seeds, 28–40 arena games, 20k solver cap,
-  ~8–20 s) runs for seed builtins and promoted candidates.
+- **Proxy** evaluation (default 8 rounds, 1 seed, 14–20 arena games, 5k solver cap) screens
+  fresh mutations; **full** evaluation (classic 16 rounds, 2 seeds, 28–40 arena games, 20k
+  solver cap; piece/Go 12 rounds, 2 seeds, 12–16 games) runs for seed builtins and promoted
+  candidates and includes the light MCTS planning pass. Full/confirmation seeds are held out
+  from the proxy seeds in CLI search (`seed+1000`); proxy/full scores use confidence LCBs.
+- **Cohort racing (successive halving)**: by default (`cohort_promotion=True`,
+  `promote_batch=4`) proxies accumulate in cohorts and only the cohort's best LCB candidate
+  advances to full evaluation (disable with `--no-cohort-promotion` for the old immediate
+  `>= promote_threshold` promotion). After the search loop, the top `--verify-top N` (CLI
+  default 1) full candidates across all families, plus top special finalists if
+  `--verify-special > 0`, are re-evaluated with `verify_config` using independent held-out
+  seeds; verified records and deltas are stored/reported.
 - **Parallel workers**: `--workers N` (CLI default: up to 4 CPU cores) evaluates proxy and full
   candidates concurrently in a process pool; the main process owns the archive, run store and cache.
   With `--workers 1` jobs run inline.
@@ -594,7 +609,8 @@ criteria means, top games, feature coverage and missing core features, family/ar
 lineage depth/islands/migrations, per-operator attempts, validity, full yield and scores plus
 operator weight saturation and attempt entropy, and auto-verified special-family finalists. The 5-minute pilot matrix is in
 [`docs/audit-pilot.md`](docs/audit-pilot.md); the 2-hour before/after audit and the improvements
-it motivated are in [`docs/audit-long.md`](docs/audit-long.md).
+it motivated are in [`docs/audit-long.md`](docs/audit-long.md); the controlled LCB/search-eval/racing
+A/B is in [`docs/reliable-search-ab.md`](docs/reliable-search-ab.md).
 
 ### Human playtest feedback
 
@@ -666,6 +682,8 @@ autogamer search [--budget 5m] [--out DIR] [--seed 0] [--top 10]
                 [--device auto|cpu|cuda[:N]|mps|xpu|dml[:N]]
                 [--channels C] [--emb E] [--hidden H] [--qk-dim Q]
                 [--max-special-share F] [--verify-special N] [--verify-special-threshold X]
+                [--verify-top N] [--verify-top-threshold X] [--promote-batch K]
+                [--no-cohort-promotion]
 autogamer verify <run_dir> [--top 5] [--workers N] [--cache PATH] [--no-cache]
                 [--rounds R] [--seeds S] [--games G] [--seed 0]
                 [--trainer q|alphazero] [--search-sims N]

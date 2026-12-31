@@ -164,6 +164,9 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         "full_valid": len(full_valid),
         "proxy_valid": len(proxy_valid),
         "full_scores": _score_stats(full_scores),
+        "full_point_scores": _score_stats(
+            [float(r.get("score_point", r.get("score", 0.0))) for r in full_valid]
+        ),
         "proxy_scores": _score_stats([float(r.get("score", 0.0)) for r in proxy_valid]),
         "interesting_count": len(interesting),
         "interesting_rate": round(len(interesting) / len(full_valid), 4) if full_valid else None,
@@ -354,7 +357,8 @@ def format_audit(report: dict[str, Any]) -> str:
             "novelty_weight", "coverage_prob", "crossover_prob",
             "module_mutation_prob", "module_crossover_prob", "adapt_operators",
             "uniform_explore_prob", "operator_weight_cap", "operator_weight_floor",
-            "max_special_share", "verify_special_top", "max_candidates", "builtins",
+            "max_special_share", "promote_batch", "cohort_promotion",
+            "verify_special_top", "verify_top", "max_candidates", "builtins",
         )
         bits = [f"{k}={cfg.get(k)}" for k in keep if cfg.get(k) is not None]
         lines.append("Config: " + " ".join(bits))
@@ -388,6 +392,12 @@ def format_audit(report: dict[str, Any]) -> str:
         )
     else:
         lines.append("Full quality: no valid full evaluations")
+    fps = q.get("full_point_scores") or {}
+    if fps.get("count") and abs((fps.get("mean") or 0.0) - (fs.get("mean") or 0.0)) > 1e-6:
+        lines.append(
+            f"Full point-score mean={fps['mean']:.3f} max={fps['max']:.3f} "
+            f"(LCB score mean={fs['mean']:.3f} max={fs['max']:.3f})"
+        )
     ps = q["proxy_scores"]
     if ps["count"]:
         lines.append(

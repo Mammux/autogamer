@@ -300,12 +300,16 @@ def _cmd_search(args: argparse.Namespace) -> int:
     budget = parse_budget(args.budget)
     out_dir = args.out or os.path.join("runs", time.strftime("run-%Y%m%d-%H%M%S"))
     cfg = SearchConfig(budget_seconds=budget, seed=args.seed)
+    # proxy screens use the base seed; full/confirmation evaluations use a
+    # held-out seed offset so promotion/confirmation is not fitted to the same
+    # training seeds as the proxy stage.
+    full_seed = int(args.seed) + 1000
     cfg.proxy_config.seed_base = args.seed
-    cfg.full_config.seed_base = args.seed
+    cfg.full_config.seed_base = full_seed
     cfg.go_proxy_config = go_config("proxy", seed_base=args.seed)
-    cfg.go_full_config = go_config("full", seed_base=args.seed)
+    cfg.go_full_config = go_config("full", seed_base=full_seed)
     cfg.piece_proxy_config = piece_config("proxy", seed_base=args.seed)
-    cfg.piece_full_config = piece_config("full", seed_base=args.seed)
+    cfg.piece_full_config = piece_config("full", seed_base=full_seed)
     for profile in (
         cfg.proxy_config,
         cfg.full_config,
@@ -353,6 +357,14 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.verify_special_top = max(0, int(args.verify_special))
     if getattr(args, "verify_special_threshold", None) is not None:
         cfg.verify_special_threshold = float(args.verify_special_threshold)
+    if getattr(args, "verify_top", None) is not None:
+        cfg.verify_top = max(0, int(args.verify_top))
+    if getattr(args, "verify_top_threshold", None) is not None:
+        cfg.verify_top_threshold = float(args.verify_top_threshold)
+    if getattr(args, "promote_batch", None) is not None:
+        cfg.promote_batch = max(1, int(args.promote_batch))
+    if getattr(args, "no_cohort_promotion", False):
+        cfg.cohort_promotion = False
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path
     if args.promote_threshold is not None:
@@ -801,6 +813,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--verify-special-threshold", type=float, default=0.75,
         help="minimum full score for auto-verification of special-family finalists (default 0.75)",
+    )
+    sp.add_argument(
+        "--verify-top", type=int, default=1,
+        help="auto-verify the top N full results (all families) with held-out seeds after search (default 1; 0 disables)",
+    )
+    sp.add_argument(
+        "--verify-top-threshold", type=float, default=0.0,
+        help="minimum full score for top-result auto-verification (default 0.0)",
+    )
+    sp.add_argument(
+        "--promote-batch", type=int, default=None,
+        help="proxy cohort size for successive-halving promotion (default 4)",
+    )
+    sp.add_argument(
+        "--no-cohort-promotion", action="store_true",
+        help="promote every proxy >= promote_threshold immediately instead of racing cohorts",
     )
     sp.set_defaults(func=_cmd_search)
 

@@ -43,12 +43,12 @@ from .ratings import fit_elo, match_record
 from .solver import SolveResult, solve
 
 DEFAULT_WEIGHTS = {
-    "depth": 0.35,
+    "depth": 0.20,
     "skill": 0.30,
-    "balance": 0.15,
+    "balance": 0.17,
     "decisiveness": 0.10,
-    "tension": 0.05,
-    "diversity": 0.05,
+    "tension": 0.11,
+    "diversity": 0.12,
 }
 
 
@@ -70,7 +70,11 @@ class EvalConfig:
     search_eval_sims: int = 0
     search_eval_games: int = 8
     search_eval_c_puct: float = 1.5
-    search_eval_weight: float = 0.10
+    search_eval_weight: float = 0.25
+    # score reliability: overall score uses a confidence-adjusted lower bound
+    # (LCB) across seeds/arena samples when score_lcb is enabled (z=1.0)
+    confidence_z: float = 1.0
+    score_lcb: bool = True
     interesting_threshold: float = 0.58
     seed_base: int = 0
     device: str = "auto"  # auto, cpu, cuda[:N], mps, xpu, dml[:N] (or $AUTOGAMER_DEVICE)
@@ -112,6 +116,9 @@ def full_config(**overrides: Any) -> EvalConfig:
         games_strong=40,
         solver_max_states=20000,
         playouts=16,
+        search_eval_sims=2,
+        search_eval_games=2,
+        search_eval_weight=0.25,
         train_overrides={"games_per_round": 128, "updates_per_round": 24, "lr": 1e-3},
     )
     base.update(overrides)
@@ -132,6 +139,7 @@ def verify_config(**overrides: Any) -> EvalConfig:
         playouts=16,
         search_eval_sims=4,
         search_eval_games=4,
+        search_eval_weight=0.25,
         train_overrides={
             "games_per_round": 128,
             "updates_per_round": 24,
@@ -165,15 +173,18 @@ def piece_config(fidelity: str = "full", **overrides: Any) -> EvalConfig:
     else:
         base = dict(
             fidelity="full",
-            rounds=8,
+            rounds=12,
             seeds=2,
-            games_anchor=8,
-            games_ladder=10,
-            games_gap=10,
-            games_strong=12,
+            games_anchor=12,
+            games_ladder=14,
+            games_gap=14,
+            games_strong=16,
             use_solver=True,
             solver_max_states=0,
             playouts=8,
+            search_eval_sims=2,
+            search_eval_games=2,
+            search_eval_weight=0.25,
             train_overrides={"games_per_round": 32, "updates_per_round": 12, "lr": 1e-3},
         )
     base.update(overrides)
@@ -199,15 +210,18 @@ def go_config(fidelity: str = "full", **overrides: Any) -> EvalConfig:
     else:
         base = dict(
             fidelity="full",
-            rounds=8,
+            rounds=12,
             seeds=2,
-            games_anchor=8,
-            games_ladder=10,
-            games_gap=10,
-            games_strong=12,
+            games_anchor=12,
+            games_ladder=14,
+            games_gap=14,
+            games_strong=16,
             use_solver=True,
             solver_max_states=0,
             playouts=6,
+            search_eval_sims=2,
+            search_eval_games=2,
+            search_eval_weight=0.25,
             train_overrides={"games_per_round": 32, "updates_per_round": 12, "lr": 1e-3},
         )
     base.update(overrides)
@@ -251,6 +265,16 @@ def wilson_interval(wins: int, n: int, z: float = 1.96) -> tuple[float, float]:
     centre = (p + z * z / (2.0 * n)) / denom
     half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)) / denom
     return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def _binom_lower(wins: float, n: float, z: float) -> float:
+    """Lower confidence bound for a binomial proportion (z<=0 gives point rate)."""
+    if n <= 0:
+        return 0.0
+    p = float(wins) / float(n)
+    if z <= 0.0:
+        return max(0.0, min(1.0, p))
+    return wilson_interval(float(wins), int(n), z=z)[0]
 
 
 def _tension_from_traces(traces: list[list[float]]) -> tuple[float, int]:
@@ -869,25 +893,115 @@ def evaluate_program(
         "tension": max(0.0, min(1.0, tension)),
         "diversity": max(0.0, min(1.0, diversity)),
     }
+    # Confidence-adjusted lower bounds for each criterion.  Ranking by these
+    # prevents small-sample lucky spikes from dominating the archive/search.
+    z = max(0.0, float(cfg.confidence_z))
+    depth_lower = depth_score
+    if cfg.seeds >= 2 and per_seed_counts:
+        seed_counts = np.asarray(per_seed_counts, dtype=float)
+        se_counts = (
+            float(seed_counts.std(ddof=1)) / math.sqrt(len(seed_counts))
+            if len(seed_counts) > 1
+            else 0.0
+        )
+        lower_count = max(0.0, float(seed_counts.mean()) - z * se_counts)
+        depth_lower = max(
+            0.0,
+            min(
+                depth_score,
+                lower_count / max(1, cfg.rounds - 1) * solved_factor,
+            ),
+        )
+    skill_lower = max(0.0, min(skill_band, band_score(_binom_lower(gap_wins, gap_games, z)) * skill_reliability))
+    if decisive > 0:
+        p0_dec = p0_wins / decisive
+        se_balance = 2.0 * math.sqrt(max(0.0, p0_dec * (1.0 - p0_dec) / decisive))
+        balance_lower = max(0.0, min(balance, balance - z * se_balance))
+    else:
+        balance_lower = balance
+    if solver_forced:
+        balance_lower = min(balance_lower, 0.25)
+    decisiveness_lower = (
+        max(0.0, min(decisiveness, _binom_lower(decisive, n_strong, z)))
+        if n_strong > 0
+        else decisiveness
+    )
+    if solver.solved and solver.value == 0:
+        decisiveness_lower *= 0.5
+    if tension_games > 0 and z > 0.0:
+        tension_se = math.sqrt(max(0.0, tension * (1.0 - tension) / tension_games))
+        tension_lower = max(0.0, min(tension, tension - z * tension_se))
+    else:
+        tension_lower = tension
+    diversity_n = max(1, len(strong_sequences) + len(viable_fracs))
+    if z > 0.0:
+        diversity_se = math.sqrt(max(0.0, diversity * (1.0 - diversity) / diversity_n))
+        diversity_lower = max(0.0, min(diversity, diversity - z * diversity_se))
+    else:
+        diversity_lower = diversity
+    criteria_lower = {
+        "depth": max(0.0, min(1.0, depth_lower)),
+        "skill": max(0.0, min(1.0, skill_lower)),
+        "balance": max(0.0, min(1.0, balance_lower)),
+        "decisiveness": max(0.0, min(1.0, decisiveness_lower)),
+        "tension": max(0.0, min(1.0, tension_lower)),
+        "diversity": max(0.0, min(1.0, diversity_lower)),
+    }
     planning_info: dict[str, Any] | None = None
+    planning_lower: float | None = None
     planning_weight = float(cfg.search_eval_weight)
     if search_verification is not None and planning_weight > 0.0:
-        sv_skill = search_verification["skill"]["band_score"]
-        lift_rate = float(search_verification["lift"]["search_win_rate"])
+        sv = search_verification
+        sv_skill = sv["skill"]["band_score"]
+        lift_rate = float(sv["lift"]["search_win_rate"])
         lift_score = max(0.0, min(1.0, (lift_rate - 0.5) / 0.3))
         planning_score = 0.5 * sv_skill + 0.5 * lift_score
+        sv_skill_lower = min(
+            sv_skill,
+            band_score(_binom_lower(sv["skill"]["wins"], sv["skill"]["games"], z)),
+        )
+        lift_lower = max(
+            0.0,
+            min(
+                1.0,
+                (
+                    _binom_lower(sv["lift"]["search_wins"], sv["lift"]["games"], z)
+                    - 0.5
+                )
+                / 0.3,
+            ),
+        )
+        planning_lower = 0.5 * sv_skill_lower + 0.5 * lift_lower
         planning_info = {
             "score": planning_score,
+            "lower_score": planning_lower,
             "skill_band": sv_skill,
+            "skill_band_lower": sv_skill_lower,
             "lift_score": lift_score,
+            "lift_score_lower": lift_lower,
         }
         criteria_vals["planning"] = planning_score
-    raw_score = float(sum(cfg.weights.get(k, 0.0) * v for k, v in criteria_vals.items() if k != "planning"))
-    if planning_info is not None:
-        w = max(0.0, min(1.0, planning_weight))
-        raw_score = (1.0 - w) * raw_score + w * float(planning_info["score"])
-    raw_score = max(0.0, min(1.0, raw_score))
-    score = max(0.0, min(1.0, raw_score * utilization["multiplier"]))
+        criteria_lower["planning"] = planning_lower
+
+    def _blend(vals: dict[str, float]) -> float:
+        raw = float(
+            sum(
+                cfg.weights.get(k, 0.0) * v
+                for k, v in vals.items()
+                if k != "planning"
+            )
+        )
+        if planning_info is not None and "planning" in vals:
+            w = max(0.0, min(1.0, planning_weight))
+            raw = (1.0 - w) * raw + w * float(vals["planning"])
+        return max(0.0, min(1.0, raw))
+
+    raw_point = _blend(criteria_vals)
+    raw_lower = _blend(criteria_lower)
+    point_score = max(0.0, min(1.0, raw_point * utilization["multiplier"]))
+    lower_score = max(0.0, min(1.0, raw_lower * utilization["multiplier"]))
+    score = lower_score if cfg.score_lcb else point_score
+    raw_score = raw_lower if cfg.score_lcb else raw_point
 
     last_train_stats = trained[-1].stats[-1] if trained and trained[-1].stats else {}
     board = prog["board"]
@@ -902,7 +1016,15 @@ def evaluate_program(
         "errors": [],
         "fidelity": cfg.fidelity,
         "score": score,
+        "score_point": point_score,
+        "score_confidence": {
+            "z": z,
+            "lcb_enabled": bool(cfg.score_lcb),
+            "point": point_score,
+            "lower": lower_score,
+        },
         "score_before_utilization": raw_score,
+        "score_point_before_utilization": raw_point,
         "utilization_multiplier": utilization["multiplier"],
         "interesting": bool(score >= cfg.interesting_threshold),
         "criteria": {
@@ -921,6 +1043,7 @@ def evaluate_program(
                 "ratings": ratings,
             },
             "skill": {
+                "score": skill_band,
                 "win_rate": gap_win_rate,
                 "draw_rate": gap_draw_rate,
                 "loss_rate": gap_loss_rate,
@@ -1020,4 +1143,9 @@ def evaluate_program(
         "sample_games": sample_games,
         "config": cfg.to_dict(),
     }
+    for name, lower_v in criteria_lower.items():
+        entry = record.get("criteria", {}).get(name)
+        if isinstance(entry, dict):
+            entry["lower_score"] = lower_v
+    record["criteria_lower"] = criteria_lower
     return _jsonable(record)
