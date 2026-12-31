@@ -381,6 +381,8 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append("action_points is not supported in Go mode")
         if mode == "place_then_move":
             errs.append("action_points is not supported with place_then_move")
+        if mode == "tempo":
+            errs.append("action_points is not supported with tempo mode")
         if setup.get("pie_rule"):
             errs.append("pie_rule cannot be combined with action_points")
         if mode not in ("place", "move", "both", "pieces"):
@@ -389,6 +391,8 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
     if phases is not None:
         if mode == "go":
             errs.append("phases are not supported in Go mode")
+        if mode == "tempo":
+            errs.append("phases are not supported in tempo mode")
         if not isinstance(phases, list) or not (2 <= len(phases) <= 4):
             errs.append("phases must be a list of 2..4 phase definitions")
         else:
@@ -773,6 +777,11 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 errs.append(f"{label}: mode=move needs a movement rule")
             if spec.get("placement") is not None:
                 errs.append(f"{label}: mode=move cannot use placement")
+        elif mode == "tempo":
+            if spec.get("placement") is None:
+                errs.append(f"{label}: mode=tempo needs a placement rule for the placement step")
+            if spec.get("movement") is None:
+                errs.append(f"{label}: mode=tempo needs a movement rule for the movement step")
         else:
             if spec.get("placement") is None and spec.get("movement") is None:
                 errs.append(f"{label}: has no available action type in mode={mode}")
@@ -822,6 +831,8 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
     if setup.get("pie_rule"):
         if initial != "none":
             errs.append("pie rule requires initial=none")
+        if mode == "tempo":
+            errs.append("pie rule is not supported with tempo mode")
         if mode == "move" or s0.get("placement") is None:
             errs.append("pie rule requires placement to be possible on the first move")
     if not (n <= max_turns <= 4 * n):

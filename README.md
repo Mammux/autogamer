@@ -85,6 +85,16 @@ movement. The page labels the current phase, and the rules text explicitly notes
 can end before the movement phase is reached (for example a misère group objective that ends the
 game while the board is still filling).
 
+### Per-turn tempo mode
+
+`setup.mode="tempo"` is a distinct per-turn tempo (not phase-based): every turn starts with a
+placement step, then if the mover has a legal movement action they must move a stone on the
+same turn (`State.tempo_stage` 0→1); if no placement exists the turn starts directly with
+movement, and if no move exists after placement the turn passes. Placement or movement that
+completes an objective wins immediately. Position keys include the tempo stage, the learner
+gets a tempo-stage scalar feature, and the JS engine/play page, mutations and export parity
+support the mode. Pie rule, action points and phases are not combined with tempo.
+
 ## Rule program grammar
 
 The canonical representation is a versioned JSON **rule program** (`schema: "autogamer.rule-ir"`,
@@ -109,7 +119,7 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 | `placement` | `any`, `adjacent_own`, `adjacent_stones`, `gravity` | where a placed stone may go |
 | `movement` | `step`, `king`, `slide`, `queen`, `any` | how stones may move |
 | `capture` | `replacement`, `custodian`, `flip` | landing/placing on an enemy replaces it; bracketing removes or flips enemies |
-| `mode` | `place`, `move`, `both`, `place_then_move` | action repertoire; `place_then_move` places while possible, then moves |
+| `mode` | `place`, `move`, `both`, `place_then_move`, `tempo` | action repertoire; `place_then_move` places while possible, then moves; `tempo` gives every turn a placement step followed by a movement step |
 | `initial` | `none`, `corners`, `checker` | optional starting stones |
 | `pie_rule` | bool | second player may swap sides after the first placement |
 | `max_turns` | between N and 4N plies | hard ply bound (and the only draw for piece rulesets) |
@@ -239,11 +249,14 @@ Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_
 `three_in_row_4x4`, `four_in_row_5x5`, `five_in_row_6x6`, `custodian_4x4`, `flip_4x4`,
 `place_or_move_4x4`, `race_5x5`, `checker_war_4x4`, `unequal_lines_5x5` (X needs 4, O needs 5),
 `directional_lines_5x5` (X needs horizontal, O vertical), `connect_5x5` (connection game: X links
-top-bottom, O links left-right), `simple_chess` (fixed piece-mode variant), and `mini_go_7x7`
-(fixed Go-mode variant) — the last two are excluded from default search seeds and from the default
-benchmark (`benchmark --include-pieces` includes special-rule builtins), but search mutations can
-convert classic rulesets into piece and Go families. Connection goals are also reachable by
-classic and piece mutations.
+top-bottom, O links left-right), `tempo_4x4` (per-turn place-then-move tempo), `hex_lines_4x4`,
+`hex_connect_5x5`, `graph_connect_3x3` (hex/graph frontier builtins), `simple_chess` (fixed
+piece-mode variant), and `mini_go_7x7` (fixed Go-mode variant). The last two are excluded from
+`default_builtin_names()` and from the default benchmark (`benchmark --include-pieces` includes
+special-rule builtins), but default search seeds them via `SearchConfig.frontier_builtins`
+(alongside the new hex/graph/tempo builtins) so Go/piece/hex/graph frontier mechanics are
+explored from the start; search mutations can also convert classic rulesets into piece/Go
+families and topology variants.
 
 ### Rule program, native engine and bytecode VM
 
@@ -618,7 +631,8 @@ operator weight saturation and attempt entropy, and auto-verified special-family
 [`docs/audit-pilot.md`](docs/audit-pilot.md); the 2-hour before/after audit and the improvements
 it motivated are in [`docs/audit-long.md`](docs/audit-long.md); the controlled LCB/search-eval/racing
 A/B is in [`docs/reliable-search-ab.md`](docs/reliable-search-ab.md); the follow-up
-dedup/diversity/topology A/B is in [`docs/diversity-step4-ab.md`](docs/diversity-step4-ab.md).
+dedup/diversity/topology A/B is in [`docs/diversity-step4-ab.md`](docs/diversity-step4-ab.md);
+the tempo + frontier-seeding A/B is in [`docs/frontier-step5-ab.md`](docs/frontier-step5-ab.md).
 
 ### Human playtest feedback
 

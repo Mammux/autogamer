@@ -114,7 +114,7 @@ class _ProgramView:
         self.phase_objectives = spec0.phase_objectives
         self.p0_rules = None if spec0.__dict__ == spec1.__dict__ else spec0
         self.p1_rules = None if spec0.__dict__ == spec1.__dict__ else spec1
-        self.has_movement = self.mode in ("move", "both", "place_then_move") or self.mode == "pieces"
+        self.has_movement = self.mode in ("move", "both", "place_then_move", "tempo") or self.mode == "pieces"
 
 
 def _esc(value: Any) -> str:
@@ -467,6 +467,17 @@ def _move_text(spec: Any, mode: str) -> str:
         if has_move:
             return f"on your turn, {_movement_text(spec)}"
         return "you have no legal moves"
+    if mode == "tempo":
+        if has_place and has_move:
+            return (
+                f"each turn first {_placement_text(spec)}, then (if any legal move exists) "
+                f"{_movement_text(spec)}; if no placement is possible you move directly"
+            )
+        if has_place:
+            return f"on your turn, {_placement_text(spec)}"
+        if has_move:
+            return f"on your turn, {_movement_text(spec)}"
+        return "you have no legal moves"
     if has_place and has_move:
         return (
             f"while any legal placement exists, {_placement_text(spec)}; once no placement is possible, "
@@ -522,6 +533,12 @@ def _rules_bullets(rs) -> list[str]:
             f"<strong>Moves</strong> ({_esc(mode)}): X — {_esc(t0)}; O — {_esc(t1)}."
         )
     any_movement = s0.movement is not None or s1.movement is not None
+    if mode == "tempo":
+        bullets.append(
+            "<strong>Turn tempo:</strong> each turn has a placement step followed by a movement step. "
+            "Place a stone first; if you then have a legal move you must move a stone on the same turn, "
+            "otherwise the turn passes. If no legal placement exists, the turn starts directly with movement."
+        )
     if mode == "place_then_move":
         if any_movement:
             bullets.append(
@@ -1155,9 +1172,10 @@ PLAY_ENGINE_JS = r"""
     return "ABCDEF"[cell % game.W] + String(Math.floor(cell / game.W) + 1);
   }
 
-  function positionKey(board, turn, actionsLeft) {
+  function positionKey(board, turn, actionsLeft, tempoStage) {
     var key = board.join("") + "|" + turn;
     if (actionsLeft !== undefined && actionsLeft !== null) key += "|" + actionsLeft;
+    if (tempoStage !== undefined && tempoStage !== null) key += "|t" + tempoStage;
     return key;
   }
 
@@ -2189,6 +2207,14 @@ PLAY_ENGINE_JS = r"""
     } else if (mode === "place_then_move") {
       if (spec.placement !== null && spec.placement !== undefined) acts = placementTargets(game, spec, state);
       if (acts.length === 0 && spec.movement !== null && spec.movement !== undefined) acts = moveActions(game, spec, state);
+    } else if (mode === "tempo") {
+      var tStage = Number(state.tempoStage || 0);
+      if (tStage === 0 && spec.placement !== null && spec.placement !== undefined) {
+        acts = placementTargets(game, spec, state);
+      }
+      if (acts.length === 0 && spec.movement !== null && spec.movement !== undefined) {
+        acts = moveActions(game, spec, state);
+      }
     }
     if (game.rs.pie_rule && state.ply === 1 && state.turn === 1) {
       var stones = 0;
@@ -2265,9 +2291,10 @@ PLAY_ENGINE_JS = r"""
     var board = initialBoard(game);
     var state = {
       board: board, turn: 0, ply: 0, result: null,
-      history: [game.actionPoints > 1 ? positionKey(board, 0, game.actionPoints) : positionKey(board, 0)],
+      history: [game.rs.mode === "tempo" ? positionKey(board, 0, null, 0)
+        : (game.actionPoints > 1 ? positionKey(board, 0, game.actionPoints) : positionKey(board, 0))],
       passes: 0, actionsLeft: game.actionPoints > 1 ? game.actionPoints : 0,
-      phase: 0, phasePlies: 0,
+      phase: 0, phasePlies: 0, tempoStage: 0,
       lastMove: null, lastAction: null, lastAffected: [],
       lastFlips: 0, lastRemoved: 0, winningCells: []
     };
@@ -2582,7 +2609,20 @@ PLAY_ENGINE_JS = r"""
     var ply = state.ply + 1;
     var nextTurn = 1 - mover;
     var nextActionsLeft = 0;
-    if (game.actionPoints > 1) {
+    var nextTempoStage = 0;
+    if (game.rs.mode === "tempo") {
+      var wasPlacement = action < N;
+      if (wasPlacement) {
+        var probeMove = { board: b, turn: mover, ply: ply, result: null, history: [], passes: 0, tempoStage: 1 };
+        var hasMovesT = spec.movement !== null && spec.movement !== undefined &&
+          moveActions(game, spec, probeMove).length > 0;
+        if (hasMovesT) { nextTurn = mover; nextTempoStage = 1; }
+        else { nextTurn = 1 - mover; nextTempoStage = 0; }
+      } else {
+        nextTurn = 1 - mover;
+        nextTempoStage = 0;
+      }
+    } else if (game.actionPoints > 1) {
       var curLeftC = (state.actionsLeft || 0) > 0 ? state.actionsLeft : game.actionPoints;
       var leftAfterC = curLeftC - 1;
       if (leftAfterC > 0) {
@@ -2594,7 +2634,8 @@ PLAY_ENGINE_JS = r"""
       }
     }
     var history = state.history.concat([
-      game.actionPoints > 1 ? positionKey(b, nextTurn, nextActionsLeft) : positionKey(b, nextTurn)
+      game.rs.mode === "tempo" ? positionKey(b, nextTurn, null, nextTempoStage)
+        : (game.actionPoints > 1 ? positionKey(b, nextTurn, nextActionsLeft) : positionKey(b, nextTurn))
     ]);
     var result = null;
     var winCells = [];
@@ -2609,7 +2650,7 @@ PLAY_ENGINE_JS = r"""
       var key = history[history.length - 1];
       var rep = countOccurrences(history, key) >= 3;
       if (isScoreWinType(game.rs.win_type)) {
-        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
+        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage };
         if (full || ply >= game.maxTurns || rep || legalActions(game, probeM).length === 0) {
           result = majorityWinner(game, b);
         }
@@ -2617,7 +2658,7 @@ PLAY_ENGINE_JS = r"""
         if (ply >= game.maxTurns || rep) {
           result = "draw";
         } else {
-          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
+          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage };
           if (legalActions(game, probe).length === 0) {
             if (full && !game.hasMovement) result = "draw";
             else result = mover;
@@ -2632,6 +2673,7 @@ PLAY_ENGINE_JS = r"""
       passes: state.passes || 0,
       actionsLeft: result === null ? (game.actionPoints > 1 ? nextActionsLeft : 0) : 0,
       phase: state.phase || 0, phasePlies: state.phasePlies || 0,
+      tempoStage: result === null ? nextTempoStage : 0,
       lastMove: action === game.swapAction ? null : dest,
       lastAction: action, lastAffected: affected,
       lastFlips: flips, lastRemoved: removed,
@@ -2900,6 +2942,9 @@ PLAY_MODEL_JS = r"""
       scalars[idx++] = Number(state.phase || 0) / Math.max(1, info.phase_count - 1);
       scalars[idx++] = Math.min(1, Number(state.phasePlies || 0) / 20);
     }
+    if (info.tempo_mode) {
+      scalars[idx++] = Number(state.tempoStage || 0);
+    }
     if (info.topology && info.topology !== "square") {
       scalars[idx++] = info.topology === "hex" ? 1 : 0;
       scalars[idx++] = info.topology === "graph" ? 1 : 0;
@@ -3051,7 +3096,9 @@ PLAY_APP_JS = r"""
   var cells = [];
   var PHASE_NOTE = game.rs.mode === "place_then_move"
     ? " Placement comes first; stones can only be moved once no placement is legal."
-    : "";
+    : (game.rs.mode === "tempo"
+      ? " Each turn: place a stone first, then move one of your stones if a legal move exists."
+      : "");
   var NOTE_BOT = "You play X. The bot plays O with a small built-in heuristic — not the trained model. Click a highlighted stone to see where it can move." + PHASE_NOTE;
   var NOTE_HUMAN = "Pass and play: X and O take turns on this device. Select one of your stones to move it, or click a highlighted square to place." + PHASE_NOTE;
   var MODEL_LABEL = MODEL && MODEL.meta && MODEL.meta.label ? MODEL.meta.label : "trained model";
@@ -3309,6 +3356,8 @@ PLAY_APP_JS = r"""
         }
         if (hasPlace) text += " · placement phase";
         else if (hasMove) text += " · movement phase";
+      } else if (game.rs.mode === "tempo") {
+        text += (state.tempoStage || 0) === 1 ? " · movement step" : " · placement step";
       }
       if (selected !== null) text += " · choose a destination";
     }

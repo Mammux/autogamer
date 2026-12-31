@@ -81,6 +81,8 @@ class State:
     # phased objectives state
     phase: int = 0
     phase_plies: int = 0
+    # per-turn tempo: 0 = placement step, 1 = movement step (mode="tempo")
+    tempo_stage: int = 0
 
 
 class CompiledRules:
@@ -518,6 +520,7 @@ def position_key(
     actions_left: int = 0,
     phase: int = 0,
     phase_plies: int = 0,
+    tempo_stage: int = 0,
 ) -> int:
     n = compiled.n
     key = p0 | (p1 << n) | (turn << (2 * n))
@@ -530,6 +533,8 @@ def position_key(
         shift += 2
         key |= (int(phase_plies) & 0x7F) << shift
         shift += 7
+    if str(getattr(compiled, "mode", "")) == "tempo":
+        key |= (int(tempo_stage) & 0x1) << shift
     return key
 
 
@@ -542,6 +547,7 @@ def position_key_state(compiled: CompiledRules, state: State) -> int:
         int(getattr(state, "actions_left", 0) or 0),
         int(getattr(state, "phase", 0) or 0),
         int(getattr(state, "phase_plies", 0) or 0),
+        int(getattr(state, "tempo_stage", 0) or 0),
     )
 
 
@@ -1000,6 +1006,12 @@ def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
             actions = _placement_actions(compiled, spec, own, opp, empty, state.turn)
         if not actions and "move" in kinds and spec.movement is not None:
             actions = _move_actions(compiled, spec, own, opp, empty, state.turn)
+    elif mode == "tempo":
+        stage = int(getattr(state, "tempo_stage", 0) or 0)
+        if stage == 0 and "place" in kinds and spec.placement is not None:
+            actions = _placement_actions(compiled, spec, own, opp, empty, state.turn)
+        if not actions and "move" in kinds and spec.movement is not None:
+            actions = _move_actions(compiled, spec, own, opp, empty, state.turn)
     if (
         "swap" in kinds
         and compiled.plan_pie_swap
@@ -1359,6 +1371,7 @@ def _make_result(
     actions_left: int = 0,
     phase: int = 0,
     phase_plies: int = 0,
+    tempo_stage: int = 0,
 ) -> int:
     if immediate_winner is not None:
         return immediate_winner
@@ -1367,7 +1380,14 @@ def _make_result(
     if ply_new >= compiled.max_turns:
         return _score_winner(compiled, p0, p1) if term.get("ply_limit") == "score" else DRAW
     key = position_key(
-        compiled, p0, p1, next_turn, actions_left, phase, phase_plies
+        compiled,
+        p0,
+        p1,
+        next_turn,
+        actions_left,
+        phase,
+        phase_plies,
+        tempo_stage,
     )
     rep_limit = compiled.repetition_limit
     rep = rep_limit is not None and history_new.count(key) >= int(rep_limit)
@@ -1389,6 +1409,7 @@ def _make_result(
         actions_left=actions_left,
         phase=phase,
         phase_plies=phase_plies,
+        tempo_stage=tempo_stage,
     )
     if not _compute_actions(compiled, probe):
         rule = term.get("no_actions", "full_draw_else_mover_wins")
@@ -1797,6 +1818,85 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         )
     p0, p1, mover, _dest = apply_action(compiled, state, action)
     ply_new = state.ply + 1
+    if compiled.mode == "tempo":
+        m_spec = compiled.specs[mover]
+        kinds = getattr(compiled, "action_kinds", {"place", "move"})
+        phase_now = int(getattr(state, "phase", 0) or 0)
+        phase_plies_now = int(getattr(state, "phase_plies", 0) or 0)
+        is_placement = action < compiled.n
+        next_turn = 1 - mover
+        stage_new = 0
+        if is_placement:
+            probe_move = State(
+                p0,
+                p1,
+                mover,
+                ply_new,
+                (),
+                ONGOING,
+                actions_left=0,
+                phase=phase_now,
+                phase_plies=phase_plies_now,
+                tempo_stage=1,
+            )
+            own2, opp2, _occ2, empty2 = _boards(compiled, probe_move)
+            has_moves = bool(
+                "move" in kinds
+                and m_spec.movement is not None
+                and _move_actions(compiled, m_spec, own2, opp2, empty2, mover)
+            )
+            if has_moves:
+                next_turn = mover
+                stage_new = 1
+        key = position_key(
+            compiled,
+            p0,
+            p1,
+            next_turn,
+            0,
+            phase_now,
+            phase_plies_now,
+            tempo_stage=stage_new,
+        )
+        history_new = state.history + (key,)
+        immediate: int | None = None
+        if compiled.objective_plan.get(mover):
+            mover_board = p0 if mover == 0 else p1
+            if _has_win(
+                compiled,
+                mover_board,
+                mover,
+                full_p0=p0,
+                full_p1=p1,
+                phase=phase_now,
+            ):
+                immediate = (1 - mover) if m_spec.misere else mover
+        result = _make_result(
+            compiled,
+            p0,
+            p1,
+            next_turn,
+            ply_new,
+            history_new,
+            mover,
+            immediate,
+            actions_left=0,
+            phase=phase_now,
+            phase_plies=phase_plies_now,
+            tempo_stage=stage_new,
+        )
+        return State(
+            p0,
+            p1,
+            next_turn,
+            ply_new,
+            history_new,
+            result,
+            actions_left=0,
+            phase=phase_now,
+            phase_plies=phase_plies_now,
+            tempo_stage=stage_new,
+        )
     if compiled.action_points > 1:
         current_left = state.actions_left if state.actions_left > 0 else compiled.action_points
         left_after = current_left - 1

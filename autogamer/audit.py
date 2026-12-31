@@ -379,7 +379,8 @@ def format_audit(report: dict[str, Any]) -> str:
             "max_special_share", "promote_batch", "cohort_promotion",
             "bin_novelty_bonus", "top_duplicate_penalty",
             "target_non_square_share", "topology_explore_boost",
-            "verify_special_top", "verify_top", "max_candidates", "builtins",
+            "verify_special_top", "verify_top", "frontier_builtins",
+            "max_candidates", "builtins",
         )
         bits = [f"{k}={cfg.get(k)}" for k in keep if cfg.get(k) is not None]
         lines.append("Config: " + " ".join(bits))

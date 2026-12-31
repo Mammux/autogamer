@@ -390,7 +390,7 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
                 }
             )
     else:
-        if mode in ("place", "both", "place_then_move"):
+        if mode in ("place", "both", "place_then_move", "tempo"):
             if any(spec.get("placement") is not None for spec in players):
                 actions.append(
                     {
@@ -400,7 +400,7 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
                         ),
                     }
                 )
-        if mode in ("move", "both", "place_then_move"):
+        if mode in ("move", "both", "place_then_move", "tempo"):
             if any(spec.get("movement") is not None for spec in players):
                 actions.append(
                     {

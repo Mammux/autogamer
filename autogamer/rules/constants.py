@@ -8,7 +8,7 @@ KO_RULES = ("simple", "superko", "none")
 PLACEMENTS = ("any", "adjacent_own", "adjacent_stones", "gravity")
 MOVEMENTS = ("step", "king", "slide", "queen", "any")
 CAPTURES = ("replacement", "custodian", "flip")
-MODES = ("place", "move", "both", "place_then_move", "pieces", "go")
+MODES = ("place", "move", "both", "place_then_move", "tempo", "pieces", "go")
 INITIALS = ("none", "corners", "checker")
 PATTERN_CAPTURES = ("any", "empty", "capture")
 

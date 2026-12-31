@@ -33,6 +33,9 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
     if int(setup.get("action_points", 1) or 1) > 1:
         score += 1
         features.append("action_points")
+    if mode == "tempo":
+        score += 1
+        features.append("tempo")
     if setup.get("phases"):
         score += min(2, len(setup.get("phases") or []))
         features.append(f"phases:{len(setup.get('phases') or [])}")

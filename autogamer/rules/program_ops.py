@@ -37,7 +37,7 @@ from .constants import (
     PLACEMENTS,
 )
 
-CLASSIC_MODES = ("place", "move", "both", "place_then_move")
+CLASSIC_MODES = ("place", "move", "both", "place_then_move", "tempo")
 CLASSIC_WINS = ("line", "group", "majority", "connect", "expr", "goal", "territory")
 PIECE_WINS = ("royal", "line", "group", "majority", "connect", "expr", "goal", "territory")
 GO_WINS = ("area", "line", "group", "majority")
@@ -453,6 +453,10 @@ def _op_mode(base, rng):
         setup["pie_rule"] = False
         if setup.get("initial", "none") == "none":
             setup["initial"] = "checker"
+    elif new_mode == "tempo":
+        if setup.get("phases") or int(setup.get("action_points", 1) or 1) > 1:
+            return None
+        setup["pie_rule"] = False
     if setup.get("initial", "none") != "none":
         setup["pie_rule"] = False
     return _finish(base)
@@ -1385,7 +1389,7 @@ def _op_phases(base, rng):
 def _op_action_points(base, rng):
     setup = base.get("setup") or {}
     mode = str(setup.get("mode", "place"))
-    if mode in ("go", "place_then_move"):
+    if mode in ("go", "place_then_move", "tempo"):
         return None
     if mode not in ("place", "move", "both", "pieces"):
         return None
@@ -1768,6 +1772,8 @@ def _random_classic_base(width, height, blocked, rng):
         else:
             spec["placement"] = spec.get("placement") or "any"
             spec["movement"] = spec.get("movement") or "step"
+        if mode == "tempo":
+            pie = False
         if initial != "none":
             pie = False
         if pie and (initial != "none" or mode == "move" or spec.get("placement") is None):
