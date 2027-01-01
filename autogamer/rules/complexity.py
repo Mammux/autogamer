@@ -23,6 +23,9 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
     if topology != "square":
         score += 1
         features.append(f"topology:{topology}")
+    if topology == "graph" and any(str(p.get("win_type", "")) == "line" for p in players):
+        score += 1
+        features.append("graph_line")
     if win_type == "territory":
         score += 1
         features.append("territory")

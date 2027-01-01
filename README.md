@@ -144,9 +144,9 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
 - **Graph** (`topology="graph"` with explicit `edges`): grid-indexed nodes with arbitrary undirected
   adjacency. Supports classic placement (`any`/`adjacent_own`/`adjacent_stones`), `step`/`king`/`any`
   movement, replacement capture (or none), group/goal/majority/territory/expr objectives, Go mode,
-  and connection with explicit per-player `connect_from` / `connect_to` terminal cell sets.
-  `line` objectives, sliding movement, custodian/flip capture, gravity, pieces and initial setups
-  are intentionally deferred on graphs.
+  `line` objectives as simple edge-paths of length 3–4 (directions ignored), initial corners/checker
+  setups, and connection with explicit per-player `connect_from` / `connect_to` terminal cell sets.
+  Sliding movement, custodian/flip capture, gravity and pieces remain deferred on graphs.
 - Both non-square topologies add two topology scalar features to the learner (after the existing
   rule-context and optional action-point/phase scalars); square feature shapes are unchanged.
   Programs are stored canonically without square symmetry reduction for non-square boards.

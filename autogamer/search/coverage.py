@@ -80,6 +80,10 @@ def record_features(record: dict[str, Any]) -> set[str]:
         pl.get("win_type") == "connect" for pl in (s0, s1)
     ):
         feats.add("connect:custom_terminals")
+    if topology == "graph" and any(
+        pl.get("win_type") == "line" for pl in (s0, s1)
+    ):
+        feats.add("graph_line")
     for pl in (s0, s1):
         wt = pl.get("win_type")
         if wt:

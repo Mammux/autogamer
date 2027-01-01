@@ -221,7 +221,10 @@ def program_summary(program: dict[str, Any]) -> str:
     if blocked:
         bits.append(f"{len(blocked)} blocked")
     if win_type == "line":
-        bits.append(f"{s0.get('k', 3)}-in-row[{'/'.join(s0.get('directions') or ())}]")
+        if topology == "graph":
+            bits.append(f"{s0.get('k', 3)}-path")
+        else:
+            bits.append(f"{s0.get('k', 3)}-in-row[{'/'.join(s0.get('directions') or ())}]")
     elif win_type == "group":
         bits.append(f"group>={s0.get('k', 3)}{'(8)' if s0.get('group_diagonal') else '(4)'}")
     elif win_type == "connect":

@@ -399,6 +399,26 @@ class BoardTopology:
         dirs = tuple(str(d) for d in (directions or ()))
         if self.topology == "square":
             return line_window_masks_wh(self.w, self.h, self.blocked, int(k), dirs)
+        if self.topology == "graph":
+            kk = int(k)
+            if kk < 2:
+                return ()
+            masks_g: set[int] = set()
+
+            def walk(cur: int, visited: int, depth: int) -> None:
+                if depth == kk:
+                    masks_g.add(visited)
+                    return
+                for nb in self.neighbors[cur]:
+                    nbit = 1 << nb
+                    if not (visited & nbit):
+                        walk(nb, visited | nbit, depth + 1)
+
+            for start in range(self.n):
+                if start in self.blocked:
+                    continue
+                walk(start, 1 << start, 1)
+            return tuple(sorted(masks_g))
         if self.topology != "hex":
             return ()
         masks: list[int] = []

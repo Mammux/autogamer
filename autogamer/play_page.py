@@ -1258,7 +1258,41 @@ PLAY_ENGINE_JS = r"""
     if (game.lineWindowsCache[key]) return game.lineWindowsCache[key];
     var out = [], seenMasks = {};
     var W = game.W, H = game.H;
-    if (game.topology === "graph") { game.lineWindowsCache[key] = out; return out; }
+    if (game.topology === "graph") {
+      var kk = Number(k);
+      if (kk >= 2) {
+        var path = [];
+        function walkGraph(cur, visited, depth) {
+          if (depth === kk) {
+            var cellsG = path.slice().sort(function (a, b) { return a - b; });
+            var mkG = cellsG.join(",");
+            if (!seenMasks[mkG]) { seenMasks[mkG] = true; out.push(cellsG); }
+            return;
+          }
+          var nbg = game.ortho[cur] || [];
+          for (var gi = 0; gi < nbg.length; gi++) {
+            var nbG = nbg[gi];
+            if (game.blocked[nbG]) continue;
+            if (visited[nbG]) continue;
+            visited[nbG] = true;
+            path.push(nbG);
+            walkGraph(nbG, visited, depth + 1);
+            path.pop();
+            visited[nbG] = false;
+          }
+        }
+        for (var sg = 0; sg < game.N; sg++) {
+          if (game.blocked[sg]) continue;
+          var vis = {};
+          vis[sg] = true;
+          path.push(sg);
+          walkGraph(sg, vis, 1);
+          path.pop();
+        }
+      }
+      game.lineWindowsCache[key] = out;
+      return out;
+    }
     for (var di = 0; di < directions.length; di++) {
       if (game.topology === "hex") {
         var axis = HEX_AXES[directions[di]];

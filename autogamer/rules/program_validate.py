@@ -106,10 +106,23 @@ def _objective_errors(
     unblocked = n - len(blocked)
     topo_name = getattr(topo, "topology", "square") if topo is not None else "square"
     if wt == "line":
-        if topo_name == "graph":
-            errs.append(f"{label}: line objective is not supported on graph boards")
-            return
         k = int(spec.get("k", 3))
+        if topo_name == "graph":
+            # Graph lines are simple paths along explicit edges (directions ignored).
+            if k < 3:
+                errs.append(f"{label}: line k must be >= 3")
+            if k > 4:
+                errs.append(f"{label}: graph line k must be <= 4")
+            if k > unblocked:
+                errs.append(f"{label}: line k larger than available cells")
+            masks = (
+                topo.line_window_masks(k, ())
+                if topo is not None and 3 <= k <= min(4, unblocked)
+                else ()
+            )
+            if 3 <= k <= min(4, unblocked) and not masks:
+                errs.append(f"{label}: no unblocked graph line path exists")
+            return
         dirs = tuple(spec.get("directions") or ())
         allowed = set(HEX_AXES) if topo_name == "hex" else set(DIRECTIONS)
         if not dirs:
@@ -366,8 +379,8 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
     if topology != "square":
         if mode == "pieces" or setup.get("pieces"):
             errs.append("piece mode is only supported on square boards")
-        if initial != "none":
-            errs.append("initial setups are only supported on square boards")
+        if initial != "none" and topology != "graph":
+            errs.append("initial setups are only supported on square/graph boards")
     s0 = _player_values(players, 0)
     s1 = _player_values(players, 1)
     if any(spec.get("win_type") == "territory" for spec in (s0, s1)) and not setup.get("regions"):

@@ -141,6 +141,28 @@ def _graph_connect_3x3() -> dict[str, Any]:
     )
 
 
+def _graph_race_3x3() -> dict[str, Any]:
+    edges = [
+        (0, 1), (1, 2), (0, 3), (3, 6), (6, 7), (7, 8), (2, 5), (5, 8),
+        (1, 4), (4, 7), (3, 4), (4, 5),
+    ]
+    return build_program(
+        width=3,
+        height=3,
+        topology="graph",
+        edges=edges,
+        win_type="line",
+        k=3,
+        directions=(),
+        mode="both",
+        placement="any",
+        movement="step",
+        capture="replacement",
+        initial="corners",
+        max_turns=32,
+    )
+
+
 BUILTINS: dict[str, dict[str, Any]] = {
     "tic_tac_toe": _classic(3, 3, k=3, max_turns=18),
     "misere_tic_tac_toe": _classic(3, 3, k=3, misere=True, max_turns=18),
@@ -231,6 +253,7 @@ BUILTINS: dict[str, dict[str, Any]] = {
         max_turns=50,
     ),
     "graph_connect_3x3": _graph_connect_3x3(),
+    "graph_race_3x3": _graph_race_3x3(),
     "simple_chess": _simple_chess(),
     "mini_go_7x7": _mini_go_7x7(),
 }

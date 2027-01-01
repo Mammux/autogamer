@@ -24,6 +24,7 @@ EXPECTED = {
     "flip_4x4": "c8206876962b1301",
     "four_in_row_5x5": "245fa763dc1b9fbf",
     "graph_connect_3x3": "0a68f8478c9ef241",
+    "graph_race_3x3": "9d0872bcb01b425a",
     "hex_connect_5x5": "2fee34b40a63cfa2",
     "hex_lines_4x4": "e4df22940a3443c6",
     "tempo_4x4": "d77ed5058800975f",

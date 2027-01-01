@@ -169,7 +169,7 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
         return _finish(base)
     if family == "pieces":
         return None
-    if setup.get("initial", "none") != "none":
+    if setup.get("initial", "none") != "none" and target != "graph":
         return None
     board["topology"] = target
     if target != "graph":
@@ -189,8 +189,8 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
             if wt == "line":
                 if unblocked < 3:
                     return None
-                spec["win_type"] = "group"
-                spec["k"] = max(3, min(int(spec.get("k", 3)), unblocked))
+                spec["win_type"] = "line"
+                spec["k"] = max(3, min(int(spec.get("k", 3)), 4, unblocked))
                 spec["directions"] = []
             if spec.get("movement") in ("slide", "queen"):
                 spec["movement"] = "step"
@@ -212,7 +212,8 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
                 dirs = [d for d in (po.get("directions") or []) if d in HEX_AXES]
                 po["directions"] = sorted(set(dirs)) if dirs else ["h"]
             elif target == "graph" and pwt == "line":
-                return None
+                po["k"] = max(3, min(int(po.get("k", 3)), 4, unblocked))
+                po["directions"] = []
             elif target == "graph" and pwt == "connect" and not po.get("connect_from"):
                 src, tgt = _boundary_terminals(board, pl_idx)
                 if not src or not tgt:
@@ -614,6 +615,8 @@ def _op_k(base, rng):
         return _op_win_type(base, rng)
     ctx = _board_ctx(base)
     hi = max(ctx.width, ctx.height) if wt == "line" else max(3, ctx.n_cells - len(ctx.blocked))
+    if wt == "line" and _board_topology(base.get("board") or {}) == "graph":
+        hi = min(hi, 4)
     current = int(specs[0].get("k", 3))
     choices = [k for k in range(3, hi + 1) if k != current]
     if not choices:
@@ -726,7 +729,7 @@ def _op_capture(base, rng):
 
 
 def _op_initial(base, rng):
-    if _board_topology(base.get("board") or {}) != "square":
+    if _board_topology(base.get("board") or {}) not in ("square", "graph"):
         return None
     setup = base["setup"]
     if setup.get("mode") == "place":
