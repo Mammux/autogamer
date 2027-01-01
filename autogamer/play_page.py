@@ -361,22 +361,48 @@ def _piece_rules_bullets(rs: Any) -> list[str]:
 def _go_rules_bullets(rs: Any) -> list[str]:
     spec = _player_view(rs, 0)
     wt = spec.win_type
+    misere = bool(getattr(spec, "misere", False))
     komi_txt = f"{rs.komi:g}"
     if wt == "area":
-        goal = (
-            "control more area than your opponent when the game ends — your stones plus empty "
-            f"points bordered only by your stones; O receives {komi_txt} komi"
-        )
+        if misere:
+            goal = (
+                "finish with LESS area than your opponent when the game ends (misère: lower "
+                f"area score wins); O receives {komi_txt} komi"
+            )
+        else:
+            goal = (
+                "control more area than your opponent when the game ends — your stones plus empty "
+                f"points bordered only by your stones; O receives {komi_txt} komi"
+            )
     elif wt in ("line", "group"):
         goal = (
             f"{_goal_text(spec)}; if the game ends without that pattern, area scoring (with "
             f"{komi_txt} komi to O) decides the winner"
         )
+        if misere:
+            goal += "; under misère, completing the pattern loses and a lower final score wins"
     elif wt == "majority":
-        goal = f"have more stones than your opponent when the game ends; O receives {komi_txt} komi"
+        if misere:
+            goal = (
+                "finish with FEWER stones than your opponent when the game ends (misère: lower "
+                f"stone total wins; X wins an equal stone count because O receives {komi_txt} komi)"
+            )
+        else:
+            goal = f"have more stones than your opponent when the game ends; O receives {komi_txt} komi"
+    elif wt == "territory" and misere:
+        goal = (
+            "control FEWER region cells than your opponent when the game ends (misère: lower "
+            f"territory score wins); O receives {komi_txt} komi"
+        )
     else:
         goal = _goal_text(spec)
     bullets = [f"<strong>Goal:</strong> {_esc(goal)}."]
+    if misere:
+        bullets.append(
+            "<strong>Misère:</strong> The winner is reversed — the player with the lower final "
+            "score wins. Passing is always legal, so repeatedly passing can force a low-score "
+            "outcome in misère Go variants."
+        )
     suicide = "Suicide is allowed (the resulting dead own group is removed)." if rs.allow_suicide else "Suicide is forbidden."
     ko = {
         "simple": "Simple ko: a move may not immediately recreate the previous board position.",
@@ -394,11 +420,15 @@ def _go_rules_bullets(rs: Any) -> list[str]:
         "line": "area scoring, since no line was completed",
         "group": "area scoring, since no group was completed",
     }
+    end_result_txt = (
+        "the lower final score wins (misère)"
+        if misere
+        else f"the higher final score wins ({end_map.get(wt, 'area scoring')}); ties are draws"
+    )
     bullets.append(
         f"<strong>How a game ends:</strong> {rs.passes_to_end} consecutive passes end the game; "
-        f"reaching the {rs.max_turns}-ply limit also ends it. The winner is decided by "
-        f"{end_map.get(wt, 'area scoring')}; ties are draws. Completing the objective immediately "
-        "wins (unless misère, where completing it loses)."
+        f"reaching the {rs.max_turns}-ply limit also ends it. At the end, {end_result_txt}. "
+        "Completing the objective immediately wins (unless misère, where completing it loses)."
     )
     return bullets
 

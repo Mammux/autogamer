@@ -643,6 +643,11 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append(f"unknown Go objective {s0.get('win_type')!r}")
         elif s0.get("win_type") in ("line", "group"):
             _objective_errors("Go", s0, w, h, blocked, errs, topo=topo, player=0)
+        if bool(s0.get("misere")) or bool(s1.get("misere")):
+            errs.append(
+                "misere Go objectives are not supported: passing is always legal, "
+                "so a player can force a degenerate low-score outcome without contending"
+            )
         return errs
 
     if mode == "pieces" or setup.get("pieces"):
