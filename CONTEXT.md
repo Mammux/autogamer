@@ -74,7 +74,7 @@ Supported rule features:
 - `autogamer/search/archive.py` — structural/behavior bins, Pareto front, continuous behavior vectors, novelty distance.
 - `autogamer/search/coverage.py` — feature taxonomy, `record_features`, `coverage_summary`, rarity scoring.
 - `autogamer/search/store.py` — program-native SQLite schema v2 (`programs`, `evaluations.program_hash`, `lineage`, `ratings.program_hash`, `meta`); legacy DB raises migration hint.
-- `autogamer/search/cache.py` - shared cache keyed by config fingerprint + program hash, schema version **16** (bumped for calibrated scoring/family-reliability/in-loop confirmation and frontier wave-2 reserve/chain mechanics).
+- `autogamer/search/cache.py` - shared cache keyed by config fingerprint + program hash, schema version **17** (bumped for the blocked-grid cache id-reuse fix; previous 16 for calibrated scoring/family-reliability/in-loop confirmation and frontier wave-2 reserve/chain mechanics).
 - `autogamer/search/verify.py`, `worker.py` - finalist verification (supports `hashes`/`families`/`min_score` candidate filters) and process workers; `run_search` auto-verifies top all-family finalists (`verify_top`) and high-scoring special-family finalists (`verify_special_top`) using held-out verify seeds.
 - SearchConfig supports: `islands`, `migration_*`, `island_selection`, novelty/coverage/crossover/module mutation probabilities, adaptive operator weights, complexity budget.
 

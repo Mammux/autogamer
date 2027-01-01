@@ -8,7 +8,10 @@ import numpy as np
 
 from autogamer.engine.game import CompiledRules, State
 
-_BLOCKED_CACHE: dict[int, np.ndarray] = {}
+# Keyed by board geometry/mask, never by id(compiled): Python reuses object ids
+# after CompiledRules instances are freed, which previously served a stale grid
+# from a differently sized/blocked board in long single-process evaluations.
+_BLOCKED_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
 _WIN_TYPE_FEATURES = ("line", "group", "majority", "royal", "area", "connect", "expr", "goal")
 CONTEXT_DIM = 17
 
@@ -47,7 +50,7 @@ def rule_context_features(compiled: CompiledRules) -> np.ndarray:
 
 
 def _blocked_grid(compiled: CompiledRules) -> np.ndarray:
-    key = id(compiled)
+    key = (int(compiled.w), int(compiled.h), int(compiled.blocked_mask))
     arr = _BLOCKED_CACHE.get(key)
     if arr is None:
         bits = np.array(compiled.cell_bits, dtype=np.uint64)

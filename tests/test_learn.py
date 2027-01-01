@@ -51,6 +51,34 @@ def test_piece_features_and_model_channels():
     assert q.shape == (2, c.action_space) and v.shape == (2,)
 
 
+def test_blocked_grid_cache_does_not_use_reused_object_ids():
+    from autogamer.learn import features
+
+    features._BLOCKED_CACHE.clear()
+    prog = build_program(
+        width=3,
+        height=4,
+        blocked=(0,),
+        win_type="line",
+        k=3,
+        directions=("h", "v"),
+        mode="place",
+        max_turns=24,
+    )
+    c = compile_rules(prog)
+    # Simulate a stale entry left behind by a freed CompiledRules whose id was
+    # reused: the buggy id(compiled) cache returned this wrong-shaped grid.
+    features._BLOCKED_CACHE[id(c)] = np.zeros((3, 4), dtype=np.float32)
+    x, _ = batch_features(c, [initial_state(c)])
+    assert x.shape == (1, 5, 4, 3)
+    # A same-shaped but wrong blocked mask under a reused id must be ignored too.
+    features._BLOCKED_CACHE[id(c)] = np.ones((4, 3), dtype=np.float32)
+    x2, _ = batch_features(c, [initial_state(c)])
+    assert x2.shape == (1, 5, 4, 3)
+    assert float(x2[0, 2].sum()) == 1.0
+    assert float(x2[0, 2, 0, 0]) == 1.0
+
+
 def test_rule_context_features_condition_the_network():
     ttt = compile_rules(BUILTINS["tic_tac_toe"])
     chess = compile_rules(BUILTINS["simple_chess"])
