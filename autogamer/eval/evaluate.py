@@ -42,14 +42,19 @@ from .diagnostics import (
 from .ratings import fit_elo, match_record
 from .solver import SolveResult, solve
 
-DEFAULT_WEIGHTS = {
-    "depth": 0.20,
-    "skill": 0.30,
-    "balance": 0.17,
-    "decisiveness": 0.10,
-    "tension": 0.11,
-    "diversity": 0.12,
-}
+from .calibration import (
+    CALIBRATION_VERSION,
+    DEFAULT_CONFIDENCE_Z,
+    DEFAULT_CRITERIA_WEIGHTS,
+    DEFAULT_FAMILY_RELIABILITY,
+    DEFAULT_INTERESTING_THRESHOLD,
+    DEFAULT_PLANNING_WEIGHT,
+    apply_family_reliability,
+    calibration_metadata,
+    family_reliability_factor,
+)
+
+DEFAULT_WEIGHTS = dict(DEFAULT_CRITERIA_WEIGHTS)
 
 
 @dataclass
@@ -70,12 +75,17 @@ class EvalConfig:
     search_eval_sims: int = 0
     search_eval_games: int = 8
     search_eval_c_puct: float = 1.5
-    search_eval_weight: float = 0.25
+    search_eval_weight: float = DEFAULT_PLANNING_WEIGHT
     # score reliability: overall score uses a confidence-adjusted lower bound
-    # (LCB) across seeds/arena samples when score_lcb is enabled (z=1.0)
-    confidence_z: float = 1.0
+    # (LCB) across seeds/arena samples when score_lcb is enabled
+    confidence_z: float = DEFAULT_CONFIDENCE_Z
     score_lcb: bool = True
-    interesting_threshold: float = 0.58
+    interesting_threshold: float = DEFAULT_INTERESTING_THRESHOLD
+    # reduced-profile families (piece/Go) are reliability-shrunk toward 0.5 so
+    # full scores are comparable with classic games and held-out verification
+    family_reliability: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_FAMILY_RELIABILITY)
+    )
     seed_base: int = 0
     device: str = "auto"  # auto, cpu, cuda[:N], mps, xpu, dml[:N] (or $AUTOGAMER_DEVICE)
     save_games_max: int = 4
@@ -118,7 +128,7 @@ def full_config(**overrides: Any) -> EvalConfig:
         playouts=16,
         search_eval_sims=2,
         search_eval_games=2,
-        search_eval_weight=0.25,
+        search_eval_weight=DEFAULT_PLANNING_WEIGHT,
         train_overrides={"games_per_round": 128, "updates_per_round": 24, "lr": 1e-3},
     )
     base.update(overrides)
@@ -139,7 +149,7 @@ def verify_config(**overrides: Any) -> EvalConfig:
         playouts=16,
         search_eval_sims=4,
         search_eval_games=4,
-        search_eval_weight=0.25,
+        search_eval_weight=DEFAULT_PLANNING_WEIGHT,
         train_overrides={
             "games_per_round": 128,
             "updates_per_round": 24,
@@ -184,7 +194,7 @@ def piece_config(fidelity: str = "full", **overrides: Any) -> EvalConfig:
             playouts=8,
             search_eval_sims=2,
             search_eval_games=2,
-            search_eval_weight=0.25,
+            search_eval_weight=DEFAULT_PLANNING_WEIGHT,
             train_overrides={"games_per_round": 32, "updates_per_round": 12, "lr": 1e-3},
         )
     base.update(overrides)
@@ -221,7 +231,7 @@ def go_config(fidelity: str = "full", **overrides: Any) -> EvalConfig:
             playouts=6,
             search_eval_sims=2,
             search_eval_games=2,
-            search_eval_weight=0.25,
+            search_eval_weight=DEFAULT_PLANNING_WEIGHT,
             train_overrides={"games_per_round": 32, "updates_per_round": 12, "lr": 1e-3},
         )
     base.update(overrides)
@@ -544,6 +554,7 @@ def _invalid_record(
             "errors": errors,
             "fidelity": cfg.fidelity,
             "score": 0.0,
+            "calibration_version": CALIBRATION_VERSION,
             "interesting": False,
             "criteria": {},
             "descriptors": {"random": stats},
@@ -1000,8 +1011,33 @@ def evaluate_program(
     raw_lower = _blend(criteria_lower)
     point_score = max(0.0, min(1.0, raw_point * utilization["multiplier"]))
     lower_score = max(0.0, min(1.0, raw_lower * utilization["multiplier"]))
+    family = "go" if go_mode else ("pieces" if piece_mode else "classic")
+    fam_factor = family_reliability_factor(
+        family,
+        cfg.fidelity,
+        getattr(cfg, "family_reliability", None),
+    )
+    point_before_family = point_score
+    lower_before_family = lower_score
+    raw_point_before_family = raw_point
+    raw_lower_before_family = raw_lower
+    if fam_factor != 1.0:
+        point_score = apply_family_reliability(point_score, fam_factor)
+        lower_score = apply_family_reliability(lower_score, fam_factor)
+        raw_point = apply_family_reliability(raw_point, fam_factor)
+        raw_lower = apply_family_reliability(raw_lower, fam_factor)
     score = lower_score if cfg.score_lcb else point_score
     raw_score = raw_lower if cfg.score_lcb else raw_point
+    calibration = calibration_metadata(
+        weights=cfg.weights,
+        planning_weight=planning_weight,
+        confidence_z=z,
+        interesting_threshold=cfg.interesting_threshold,
+        score_lcb=bool(cfg.score_lcb),
+        family=family,
+        fidelity=cfg.fidelity,
+        family_reliability=getattr(cfg, "family_reliability", None),
+    )
 
     last_train_stats = trained[-1].stats[-1] if trained and trained[-1].stats else {}
     board = prog["board"]
@@ -1022,6 +1058,17 @@ def evaluate_program(
             "lcb_enabled": bool(cfg.score_lcb),
             "point": point_score,
             "lower": lower_score,
+            "family": family,
+            "family_reliability": fam_factor,
+            "calibration_version": CALIBRATION_VERSION,
+        },
+        "calibration_version": CALIBRATION_VERSION,
+        "calibration": calibration,
+        "score_before_family_calibration": {
+            "point": point_before_family,
+            "lower": lower_before_family,
+            "raw_point": raw_point_before_family,
+            "raw_lower": raw_lower_before_family,
         },
         "score_before_utilization": raw_score,
         "score_point_before_utilization": raw_point,

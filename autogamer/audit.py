@@ -9,6 +9,10 @@ import statistics
 from collections import Counter, defaultdict
 from typing import Any
 
+from autogamer.eval.calibration import (
+    DEFAULT_INTERESTING_THRESHOLD,
+    DEFAULT_VERIFIED_GOOD_THRESHOLD,
+)
 from autogamer.search.archive import archive_key
 from autogamer.search.coverage import coverage_summary, record_features
 from autogamer.search.store import RunStore
@@ -139,7 +143,21 @@ def audit_run(run_dir: str) -> dict[str, Any]:
     effective_scores = [
         s for s in (effective_score(r) for r in full_valid) if s is not None
     ]
-    interesting = [r for r in full_valid if r.get("interesting") or float(r.get("score", 0.0)) >= 0.58]
+    def record_threshold(r: dict[str, Any]) -> float:
+        cal = r.get("calibration") or {}
+        if cal.get("interesting_threshold") is not None:
+            return float(cal["interesting_threshold"])
+        cfg = r.get("config") or {}
+        if cfg.get("interesting_threshold") is not None:
+            return float(cfg["interesting_threshold"])
+        return float(DEFAULT_INTERESTING_THRESHOLD)
+
+    interesting = [
+        r
+        for r in full_valid
+        if r.get("interesting")
+        or float(r.get("score", 0.0)) >= record_threshold(r)
+    ]
     confirm_status = Counter(
         str((r.get("confirmation") or {}).get("status", "none"))
         for r in full_valid
@@ -152,6 +170,20 @@ def audit_run(run_dir: str) -> dict[str, Any]:
                 (float(r.get("score", 0.0)), float(vrec.get("score", 0.0)))
             )
     confirm_deltas = [v - f for f, v in confirm_pairs]
+    verified_good_pairs: list[tuple[dict[str, Any], float, float]] = []
+    for r in full_valid:
+        vrec = verified_by_hash.get(str(r.get("program_hash") or ""))
+        if vrec is not None:
+            ver_s = float(vrec.get("score", 0.0))
+            if ver_s >= DEFAULT_VERIFIED_GOOD_THRESHOLD:
+                verified_good_pairs.append(
+                    (r, float(r.get("score", 0.0)), ver_s)
+                )
+    flagged_good = sum(
+        1
+        for r, full_s, _ver_s in verified_good_pairs
+        if r.get("interesting") or full_s >= record_threshold(r)
+    )
     confirmation = {
         "status_counts": dict(sorted(confirm_status.items())),
         "verified_pairs": len(confirm_pairs),
@@ -160,6 +192,14 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         ),
         "delta_min": round(min(confirm_deltas), 4) if confirm_deltas else None,
         "delta_max": round(max(confirm_deltas), 4) if confirm_deltas else None,
+        "verified_good_threshold": DEFAULT_VERIFIED_GOOD_THRESHOLD,
+        "verified_good_count": len(verified_good_pairs),
+        "verified_good_flagged": flagged_good,
+        "verified_good_recall": (
+            round(flagged_good / len(verified_good_pairs), 4)
+            if verified_good_pairs
+            else None
+        ),
     }
     criteria_means: dict[str, float | None] = {}
     for name in _CRITERIA:
@@ -499,6 +539,13 @@ def format_audit(report: dict[str, Any]) -> str:
                 f"; verified pairs={conf['verified_pairs']} "
                 f"delta_mean={conf.get('delta_mean', 0.0):+.3f} "
                 f"range=[{conf.get('delta_min', 0.0):+.3f},{conf.get('delta_max', 0.0):+.3f}]"
+            )
+        if conf.get("verified_good_count"):
+            delta_txt += (
+                f"; verified_good[>={conf.get('verified_good_threshold', 0.55):.2f}] "
+                f"flagged={conf.get('verified_good_flagged', 0)}/"
+                f"{conf.get('verified_good_count', 0)} "
+                f"(recall={conf.get('verified_good_recall', 0.0):.2f})"
             )
         lines.append(f"Confirmation: {status_txt}{delta_txt}")
     ps = q["proxy_scores"]

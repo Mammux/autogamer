@@ -16,6 +16,10 @@ from typing import Any, Callable
 
 import numpy as np
 
+from autogamer.eval.calibration import (
+    DEFAULT_CONFIRM_THRESHOLD,
+    DEFAULT_VERIFY_SPECIAL_THRESHOLD,
+)
 from autogamer.eval.evaluate import EvalConfig, go_config, piece_config, verify_config
 from autogamer.eval.evaluate import full_config as make_full_config
 from autogamer.eval.evaluate import proxy_config as make_proxy_config
@@ -118,7 +122,7 @@ class SearchConfig:
     topology_explore_boost: float = 2.0
     # optional post-search verification of the top special-family finalists
     verify_special_top: int = 0
-    verify_special_threshold: float = 0.75
+    verify_special_threshold: float = DEFAULT_VERIFY_SPECIAL_THRESHOLD
     verify_special_config: EvalConfig | None = None
     # held-out confirmation of the top full candidates (all families) after
     # the search loop; uses verify config with an independent seed offset
@@ -130,7 +134,7 @@ class SearchConfig:
     # before entering the archive / becoming parents (CLI enables this by
     # default; programmatic/tiny runs keep it opt-in)
     confirm_in_loop: bool = False
-    confirm_threshold: float = 0.58
+    confirm_threshold: float = DEFAULT_CONFIRM_THRESHOLD
     confirm_archive_top: int = 5
     confirm_config: EvalConfig | None = None
     max_complexity_score: int = 12
@@ -443,7 +447,12 @@ def run_search(
             ds = confirm_durations_by_family.get(family, [])
             if ds:
                 return max(cfg.min_full_seconds, float(np.mean(ds[-3:])))
-        return max(cfg.min_full_seconds, est_full(family) * 2.5)
+            if family in ("go", "pieces"):
+                # never trust a short tiny-profile sample; full verify runs on
+                # reduced-family rulesets are much heavier than their full eval
+                return max(cfg.min_full_seconds, max(25.0, est_full(family)) * 7.0)
+            return max(cfg.min_full_seconds, est_full(family) * 3.0)
+        return max(cfg.min_full_seconds, est_full(family) * 3.0)
 
     def get_confirm_config(family: str) -> EvalConfig:
         nonlocal default_confirm_cfg
@@ -506,6 +515,11 @@ def run_search(
     def _needs_confirmation(score_v: float, island: Island) -> bool:
         if score_v >= float(cfg.confirm_threshold):
             return True
+        # do not waste expensive confirmation on obviously weak results while
+        # the archive is still filling; top-archive candidates must clear the
+        # promotion floor
+        if score_v < float(cfg.promote_threshold):
+            return False
         top_n = max(1, int(cfg.confirm_archive_top))
         top = island.archive.top[:top_n]
         if len(top) < top_n:
@@ -558,7 +572,7 @@ def run_search(
                 score_v = float(rec.get("score", 0.0))
                 if cfg.confirm_in_loop:
                     needs = _needs_confirmation(score_v, island)
-                    if needs and remaining() >= est_confirm(fam) * 0.6:
+                    if needs and remaining() >= est_confirm(fam) * 1.15:
                         rec["confirmation"] = {
                             "status": "pending",
                             "full_score": score_v,

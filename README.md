@@ -436,12 +436,12 @@ Each evaluation trains `seeds` independent models for `rounds` rounds and plays 
 matches. Elo ratings are fitted jointly from checkpoint-vs-random, vs-greedy, checkpoint-vs-previous,
 and training-gap matches; the random anchor sits at Elo 0.
 
-1. **Depth** (`weight 0.20`) — count how many rounds set a new best rating at least `depth_min_gain`
+1. **Depth** (`weight 0.23`) — count how many rounds set a new best rating at least `depth_min_gain`
    (35) Elo above the previous best. With one seed this uses the mean curve; with multiple seeds a
    round only counts when the mean curve improves **and** at least half the seeds show a meaningful
    gain themselves (robust across seeds). Divide by `rounds - 1`. If the exact solver finishes the
    game, depth credit is multiplied by 0.25 (a solved small game is not deep).
-2. **Skill sensitivity** (`0.30`) — pairs `(hi, lo)` with `lo = hi // 2` for `hi` at 1/2, 3/4 and
+2. **Skill sensitivity** (`0.15`) — pairs `(hi, lo)` with `lo = hi // 2` for `hi` at 1/2, 3/4 and
    the final round. Stronger-trained wins / games is scored against the 70–90% target band with
    linear falloff outside; draws count against the win rate and are reported separately. The
    score is shrunk by a small-sample reliability factor and reported with a 95% Wilson interval
@@ -449,12 +449,12 @@ and training-gap matches; the random anchor sits at Elo 0.
 3. **Balance** (`0.17`) — final checkpoints from different seeds play both seats; score is
    `1 - |X wins - O wins| / decisive games`, with a seat-rate confidence interval. A
    solver-proven forced win caps this at 0.25.
-4. **Decisiveness** (`0.10`) — `1 - draw_rate` in strong-vs-strong play; halved if the solver proves
+4. **Decisiveness** (`0.20`) — `1 - draw_rate` in strong-vs-strong play; halved if the solver proves
    perfect play is a draw.
 5. **Tension** (`0.11`) — combines the learned value head's trace (games not already decided
    mid-game and value lead changes) with observed lead-change frequency, comeback rate and
    late-swing/early-decision rates from strong games.
-6. **Diversity** (`0.12`) — fraction of legal first moves that are optimal according to the solver
+6. **Diversity** (`0.14`) — fraction of legal first moves that are optimal according to the solver
    when solved, otherwise the fraction of first moves whose action score is within 0.1 of the best,
    blended with observed state-repetition diversity, opening diversity and initial decision
    margin.
@@ -463,9 +463,10 @@ and training-gap matches; the random anchor sits at Elo 0.
 (`search_eval_sims=2`, `search_eval_games=2` for full; `4`/`4` for verify) and record
 `descriptors.search_verification` (search skill, search-vs-raw lift, decision-change rate,
 opening entropy and search value tension). A seventh **planning** criterion blends search
-skill with search-vs-raw lift and contributes with `search_eval_weight` (default `0.25`).
-Proxy evaluation remains the fast raw-policy screen. The `planning` criterion is part of the
-score whenever search evaluation is enabled (including batch verification).
+skill with search-vs-raw lift and contributes with `search_eval_weight` (default `0.05` after
+Step-6 calibration; the criterion remains recorded for analysis). Proxy evaluation remains the
+fast raw-policy screen. The `planning` criterion is part of the score whenever search evaluation
+is enabled (including batch verification).
 
 The recorded `score` is a **confidence-adjusted lower bound** (`confidence_z=1.0`,
 `score_lcb=True`): depth is reduced by its standard error across seeds, skill uses a Wilson
@@ -473,35 +474,50 @@ lower bound on gap win rate, balance/decisiveness/tension/diversity are shrunk b
 uncertainty, and planning uses lower bounds on search skill and lift. The raw weighted score
 is stored as `score_point`; per-criterion point and lower values are in `criteria` and
 `criteria_lower`. This prevents small-sample lucky spikes from being promoted as top games.
-`interesting` is `score >= 0.58` (the unpenalized lower-bound weighted sum is stored as
-`score_before_utilization`). All thresholds and weights live in `EvalConfig` and can be changed.
+`interesting` is `score >= 0.56` (calibration v2; the unpenalized lower-bound weighted sum is
+stored as `score_before_utilization`). Reduced-profile piece/Go full scores are reliability-shrunk
+toward the neutral 0.5 anchor (`EvalConfig.family_reliability`, pieces/Go `0.80`, see calibration
+docs) so noisy reduced-profile outputs sit on the same scale as classic games; proxy screens and
+verified targets are never shrunk. Records store `calibration_version` and a `calibration`
+block (weights, planning weight, threshold, family reliability) so old runs stay interpretable.
+All thresholds and weights live in `EvalConfig` and can be changed.
 The exact solver is skipped for piece and Go rulesets (recorded as “not supported”); diversity
 falls back to the action-score opening measure and depth gets no solver discount.
 
 ### Calibration benchmark
 
-`autogamer benchmark --fidelity full` on the 12 builtins (about three minutes on the development
-laptop; scores move a little between runs because training is stochastic):
+`autogamer benchmark --fidelity full --include-pieces` on the 19 builtins (run in parallel on
+the development laptop; scores move a little between runs because training is stochastic),
+re-scored with calibration v2 (`interesting >= 0.56`):
 
 | rank | score | depth | skill W | balance | dec | tension | div | ruleset |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | 0.712 | 6.5 | 0.71 | 0.80 | 1.00 | 0.78 | 0.04 | 5x5 directional asymmetric (X horizontal 4, O vertical 4) |
-| 2 | 0.656 | 5.5 | 0.81 | 0.55 | 1.00 | 0.75 | 0.16 | 5x5 4-in-row, place-then-move king |
-| 3 | 0.615 | 4.5 | 0.66 | 0.70 | 1.00 | 0.92 | 0.06 | 4x4 place-or-move step, custodial capture |
-| 4 | 0.592 | 4.0 | 0.61 | 0.95 | 1.00 | 0.75 | 0.08 | 6x6 5-in-row |
-| 5 | 0.571 | 4.5 | 0.62 | 0.75 | 1.00 | 0.49 | 0.18 | 5x5 asymmetric line lengths (X 4, O 5) |
-| 6 | 0.558 | 3.5 | 0.74 | 0.70 | 0.50 | 0.66 | 1.00 | tic-tac-toe (solved draw) |
-| 7 | 0.549 | 5.0 | 0.58 | 0.70 | 1.00 | 0.93 | 0.06 | 4x4 3-in-row, flip capture |
-| 8 | 0.540 | 4.0 | 0.61 | 0.65 | 1.00 | 0.69 | 0.09 | 4x4 3-in-row, custodial capture |
-| 9 | 0.521 | 5.0 | 0.63 | 0.15 | 1.00 | 1.00 | 0.04 | 5x5 4-in-row |
-| 10 | 0.458 | 3.5 | 0.55 | 0.65 | 1.00 | 0.57 | 0.06 | 4x4 3-in-row |
-| 11 | 0.235 | 4.0 | 0.34 | 0.27 | 0.55 | 0.83 | 0.08 | checkerboard movement/replacement |
-| 12 | 0.195 | 4.0 | 0.44 | 0.33 | 0.45 | 0.67 | 0.11 | misère tic-tac-toe (solved draw) |
+| 1 | 0.627 | 7.0 | 0.73 | 0.75 | 1.00 | 0.75 | 0.34 | `directional_lines_5x5` — 5x5 4-in-row[h] asym X horizontal / O vertical |
+| 2 | 0.604 | 5.0 | 0.70 | 0.95 | 1.00 | 0.75 | 0.34 | `tempo_4x4` — 4x4 3-in-row, temp mode, flip capture |
+| 3 | 0.599 | 6.0 | 0.65 | 0.90 | 1.00 | 0.93 | 0.32 | `flip_4x4` — 4x4 3-in-row, flip capture |
+| 4 | 0.587 | 5.0 | 0.87 | 0.60 | 1.00 | 0.86 | 0.28 | `hex_connect_5x5` — 5x5 hex connect |
+| 5 | 0.580 | 3.0 | 0.74 | 0.80 | 1.00 | 0.67 | 0.33 | `hex_lines_4x4` — 4x4 hex 3-in-row |
+| 6 | 0.522 | 4.0 | 0.64 | 0.75 | 1.00 | 0.88 | 0.29 | `four_in_row_5x5` |
+| 7 | 0.502 | 3.0 | 0.77 | 0.95 | 0.47 | 0.68 | 0.92 | `tic_tac_toe` (solved draw) |
+| 8 | 0.493 | 5.0 | 0.70 | 0.53 | 0.75 | 0.91 | 0.28 | `connect_5x5` |
+| 9 | 0.474 | 2.0 | 0.71 | 0.55 | 1.00 | 0.41 | 0.28 | `unequal_lines_5x5` |
+| 10 | 0.473 | 3.0 | 0.57 | 0.45 | 1.00 | 0.86 | 0.35 | `custodian_4x4` |
+| 11 | 0.471 | 2.0 | 0.64 | 0.40 | 1.00 | 0.92 | 0.26 | `five_in_row_6x6` |
+| 12 | 0.432 | 1.0 | 0.61 | 0.50 | 1.00 | 0.58 | 0.35 | `place_or_move_4x4` |
+| 13 | 0.421 | 3.0 | 0.53 | 0.35 | 1.00 | 0.83 | 0.31 | `three_in_row_4x4` |
+| 14 | 0.387 | 6.0 | 0.75 | 0.50 | 0.10 | 0.65 | 0.92 | `graph_connect_3x3` |
+| 15 | 0.366 | 3.0 | 0.58 | 0.12 | 1.00 | 0.00 | 0.29 | `mini_go_7x7` (reduced Go profile, shrunk ×0.8) |
+| 16 | 0.335 | 3.0 | 0.17 | 0.00 | 0.81 | 0.71 | 0.41 | `simple_chess` (reduced piece profile, shrunk ×0.8) |
+| 17 | 0.326 | 3.0 | 0.38 | 0.58 | 0.78 | 0.71 | 0.30 | `checker_war_4x4` |
+| 18 | 0.302 | 4.0 | 0.66 | 1.00 | 1.00 | 1.00 | 0.29 | `race_5x5` |
+| 19 | 0.129 | 3.0 | 0.42 | 0.06 | 0.41 | 0.42 | 0.33 | `misere_tic_tac_toe` (solved draw) |
 
-The directional asymmetric game tops the table; tic-tac-toe stays below the 0.58 interesting
-threshold (solved, draw-dominated), and the replacement-movement and misère games score low. These
-are heuristic scores, not ground truth; the benchmark command exists so the criteria can be
-recalibrated if the learner changes.
+The top five are exactly the high-ceiling anchors (directional asymmetric, tempo, flip capture,
+hex connect, hex lines); tic-tac-toe and the lower-ceiling games stay below the 0.56 interesting
+threshold. The calibration fit and held-out metrics are in
+[`docs/calibration-step6.md`](docs/calibration-step6.md). These are heuristic scores, not ground
+truth; `autogamer benchmark --out DIR` writes both JSON and a Markdown table so the criteria can
+be recalibrated if the learner changes.
 
 ## Search loop
 
@@ -533,10 +549,19 @@ recalibrated if the learner changes.
 - **Cohort racing (successive halving)**: by default (`cohort_promotion=True`,
   `promote_batch=4`) proxies accumulate in cohorts and only the cohort's best LCB candidate
   advances to full evaluation (disable with `--no-cohort-promotion` for the old immediate
-  `>= promote_threshold` promotion). After the search loop, the top `--verify-top N` (CLI
-  default 1) full candidates across all families, plus top special finalists if
-  `--verify-special > 0`, are re-evaluated with `verify_config` using independent held-out
-  seeds; verified records and deltas are stored/reported.
+  `>= promote_threshold` promotion).
+- **In-loop held-out confirmation**: CLI search enables `confirm_in_loop` by default
+  (`--no-confirm-in-loop` disables; `--confirm-threshold`, default 0.62, and
+  `--confirm-archive-top`, default 5, tune the trigger). A valid full result that is
+  high-scoring or would enter the top archive is re-evaluated with the larger held-out
+  `verify_config` (`confirm_config`, seed offset `+2000`) before entering the archive or
+  becoming a parent. Pending/failed/unconfirmed records are never parent-eligible; the
+  confirmed score drives archive incumbents, parent selection, operator rewards and final
+  ranking, with lower confirmed scores demoting and failed confirmations evicting
+  incumbents. After the search loop, the top `--verify-top N` (CLI default 1) full candidates
+  across all families, plus top special finalists if `--verify-special > 0`, are
+  re-evaluated with `verify_config` using independent held-out seeds as a final reporting
+  pass; verified records and deltas are stored/reported.
 - **Parallel workers**: `--workers N` (CLI default: up to 4 CPU cores) evaluates proxy and full
   candidates concurrently in a process pool; the main process owns the archive, run store and cache.
   With `--workers 1` jobs run inline.
@@ -590,7 +615,7 @@ recalibrated if the learner changes.
   evaluated candidates from the reduced-profile `pieces`/`go` families is capped by
   `max_special_share` (default 0.30; CLI `--max-special-share`, negative disables) so classic
   search is not crowded out. After a CLI search, `--verify-special N` (default 1) auto-verifies
-  the top N piece/Go full results scoring at least `--verify-special-threshold` (default 0.75)
+  the top N piece/Go full results scoring at least `--verify-special-threshold` (default 0.45)
   with `verify_config`, storing verified records and reporting full→verified deltas.
 - **Complexity budget**: candidates whose rule-complexity score exceeds `max_complexity_score`
   (default 12) are skipped during proposal, keeping evolved expression objectives compact.
@@ -632,7 +657,9 @@ operator weight saturation and attempt entropy, and auto-verified special-family
 it motivated are in [`docs/audit-long.md`](docs/audit-long.md); the controlled LCB/search-eval/racing
 A/B is in [`docs/reliable-search-ab.md`](docs/reliable-search-ab.md); the follow-up
 dedup/diversity/topology A/B is in [`docs/diversity-step4-ab.md`](docs/diversity-step4-ab.md);
-the tempo + frontier-seeding A/B is in [`docs/frontier-step5-ab.md`](docs/frontier-step5-ab.md).
+the tempo + frontier-seeding A/B is in [`docs/frontier-step5-ab.md`](docs/frontier-step5-ab.md);
+in-loop confirmation and scoring recalibration are in
+[`docs/calibration-step6.md`](docs/calibration-step6.md).
 
 ### Human playtest feedback
 

@@ -8,6 +8,7 @@ import os
 from datetime import datetime
 from typing import Any
 
+from autogamer.eval.calibration import DEFAULT_INTERESTING_THRESHOLD
 from autogamer.eval.evaluate import DEFAULT_WEIGHTS
 from autogamer.search.store import RunStore
 
@@ -381,6 +382,17 @@ def _facts(rec: dict[str, Any], verified_rec: dict[str, Any] | None = None) -> s
                 f"rank {v.get('full_rank', '?')} → {v.get('verified_rank', '?')}",
             )
         )
+    cal = rec.get("calibration") or {}
+    if cal:
+        facts.append(
+            (
+                "Calibration",
+                f"v{cal.get('version', rec.get('calibration_version', '?'))} · "
+                f"{cal.get('family', 'classic')} reliability "
+                f"{float(cal.get('family_reliability', 1.0)):.2f} · "
+                f"planning weight {float(cal.get('planning_weight', 0.0)):.2f}",
+            )
+        )
     return "".join(
         f'<div class="fact"><span>{_esc(label)}</span><strong>{_esc(value)}</strong></div>'
         for label, value in facts
@@ -522,7 +534,9 @@ def render_report(
     generated_at = generated_at or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     first_cfg = (records[0].get("config") or {}) if records else {}
     weights = _weights_from_record(records[0] if records else None)
-    threshold = float(first_cfg.get("interesting_threshold", 0.58))
+    threshold = float(
+        first_cfg.get("interesting_threshold", DEFAULT_INTERESTING_THRESHOLD)
+    )
     depth_gain = float(first_cfg.get("depth_min_gain", 35.0))
     defs = _definitions(depth_gain)
 

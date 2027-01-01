@@ -84,6 +84,15 @@ def format_record(rec: dict[str, Any], detailed: bool = True) -> str:
         for e in rec.get("errors", []):
             lines.append(f"  invalid: {e}")
         return "\n".join(lines)
+    cal = rec.get("calibration") or {}
+    if cal:
+        lines.append(
+            f"calibration=v{cal.get('version', rec.get('calibration_version', '?'))} "
+            f"family={cal.get('family', 'classic')} "
+            f"reliability={float(cal.get('family_reliability', 1.0)):.2f} "
+            f"planning_weight={float(cal.get('planning_weight', 0.0)):.2f} "
+            f"threshold={float(cal.get('interesting_threshold', 0.0)):.3f}"
+        )
     c = rec["criteria"]
     d = rec["descriptors"]
     depth = c["depth"]
@@ -217,6 +226,44 @@ def format_show_table(
             f"{float(skill.get('win_rate', 0.0)):>6.2f} {float(bal.get('score', 0.0)):>7.2f} "
             f"{float(dec.get('score', 0.0)):>5.2f} {float(ten.get('score', 0.0)):>5.2f} "
             f"{float(div.get('score', 0.0)):>5.2f}{human} {h:<12} {rec.get('summary','')}"
+        )
+    return "\n".join(lines)
+
+
+def format_benchmark_markdown(records: list[dict[str, Any]]) -> str:
+    """Markdown benchmark table generated from evaluated records."""
+    lines = [
+        "| rank | score | depth | skill W | balance | dec | tension | div | ruleset |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for i, rec in enumerate(records, start=1):
+        c = rec.get("criteria") or {}
+        depth = c.get("depth") or {}
+        skill = c.get("skill") or {}
+        bal = c.get("balance") or {}
+        dec = c.get("decisiveness") or {}
+        ten = c.get("tension") or {}
+        div = c.get("diversity") or {}
+        name = rec.get("benchmark_name") or rec.get("summary") or rec.get("program_hash", "")
+        summary = rec.get("summary", "")
+        label = f"`{name}`" + (f" — {summary}" if name != summary and summary else "")
+        lines.append(
+            f"| {i} | {float(rec.get('score', 0.0)):.3f} | "
+            f"{float(depth.get('count', 0.0)):.1f} | "
+            f"{float(skill.get('win_rate', 0.0)):.2f} | "
+            f"{float(bal.get('score', 0.0)):.2f} | "
+            f"{float(dec.get('score', 0.0)):.2f} | "
+            f"{float(ten.get('score', 0.0)):.2f} | "
+            f"{float(div.get('score', 0.0)):.2f} | {label} |"
+        )
+    cal = (records[0].get("calibration") or {}) if records else {}
+    if cal:
+        lines.append("")
+        lines.append(
+            f"Calibration v{cal.get('version', '?')}: "
+            f"interesting threshold {float(cal.get('interesting_threshold', 0.0)):.3f}, "
+            f"planning weight {float(cal.get('planning_weight', 0.0)):.2f}, "
+            f"confidence z {float(cal.get('confidence_z', 0.0)):.2f}."
         )
     return "\n".join(lines)
 

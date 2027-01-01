@@ -192,6 +192,31 @@ def test_in_loop_confirmation_failure_evicts_and_blocks_parent(
     assert res["best"] is None
 
 
+def test_in_loop_confirmation_budget_guard_skips_expensive_special(tmp_path):
+    run_dir = str(tmp_path / "run-inloop-budget")
+    cfg = _tiny_search(
+        builtins=["mini_go_7x7"],
+        max_candidates=0,
+        confirm_in_loop=True,
+        confirm_threshold=0.0,
+        confirm_archive_top=1,
+        confirm_config=_tiny_verify_cfg(),
+        verify_top=0,
+        verify_special_top=0,
+    )
+    res = run_search(run_dir, cfg)
+    # a reduced-profile Go confirmation is estimated as very expensive relative
+    # to the remaining budget, so it must be deferred rather than run past budget
+    assert res["new_evaluations"]["confirm_queued"] == 0
+    assert res["new_evaluations"]["verified"] == 0
+    assert res["archive_bins"] == 0
+    assert res["best"] is None
+    store = RunStore(run_dir)
+    full = store.records(fidelity="full", valid_only=True)
+    assert full and full[0]["confirmation"]["status"] == "unconfirmed"
+    store.close()
+
+
 def test_shared_cache_and_parallel_workers(tmp_path):
     cache_path = str(tmp_path / "cache" / "evals.sqlite")
     d1 = str(tmp_path / "run1")
