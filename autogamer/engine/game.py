@@ -20,11 +20,13 @@ from typing import Any
 
 from autogamer.rules.geometry import (
     BoardTopology,
+    axial_to_hex,
     has_connection,
     has_connection_cells,
     has_group,
     has_group_adj,
     has_line,
+    hex_to_axial,
     line_window_masks_wh,
     ortho_neighbors,
     ray_cells,
@@ -396,13 +398,26 @@ class CompiledRules:
                             if disp not in ("none", "push", "swap"):
                                 disp = "none"
                             max_range = pat.get("max_range")
+                            is_hex = self.topology == "hex"
+                            q0, r0 = hex_to_axial(src, w, h) if is_hex else (0, 0)
                             for dx, dy in steps:
-                                nx, ny = x0 + dx, y0 + dy
-                                if 0 <= nx < w and 0 <= ny < h:
+                                if is_hex:
+                                    dst = axial_to_hex(q0 + dx, r0 + dy, w, h)
+                                    if dst is None or (self.blocked_mask & (1 << dst)):
+                                        continue
+                                    push_cell = None
+                                    if disp == "push":
+                                        pc_hex = axial_to_hex(q0 + 2 * dx, r0 + 2 * dy, w, h)
+                                        if pc_hex is not None and not (self.blocked_mask & (1 << pc_hex)):
+                                            push_cell = pc_hex
+                                else:
+                                    nx, ny = x0 + dx, y0 + dy
+                                    if not (0 <= nx < w and 0 <= ny < h):
+                                        continue
                                     dst = ny * w + nx
                                     if self.blocked_mask & (1 << dst):
                                         continue
-                                    push_cell: int | None = None
+                                    push_cell = None
                                     if disp == "push":
                                         sdx = 0 if dx == 0 else (1 if dx > 0 else -1)
                                         sdy = 0 if dy == 0 else (1 if dy > 0 else -1)
@@ -411,37 +426,53 @@ class CompiledRules:
                                             pc = py * w + px
                                             if not (self.blocked_mask & (1 << pc)):
                                                 push_cell = pc
-                                    key = (dst, disp, push_cell)
-                                    entry = leaper_map.setdefault(key, [False, False])
-                                    entry[0] = entry[0] or allow_empty
-                                    entry[1] = entry[1] or allow_capture
-                                    aid = n + src * n + dst
-                                    ekey = ti_piece * self.action_space + aid
-                                    if disp != "none" and ekey not in effects:
-                                        effects[ekey] = (disp, push_cell)
+                                key = (dst, disp, push_cell)
+                                entry = leaper_map.setdefault(key, [False, False])
+                                entry[0] = entry[0] or allow_empty
+                                entry[1] = entry[1] or allow_capture
+                                aid = n + src * n + dst
+                                ekey = ti_piece * self.action_space + aid
+                                if disp != "none" and ekey not in effects:
+                                    effects[ekey] = (disp, push_cell)
                             for dx, dy in rays:
                                 cells = []
                                 push_cells: list[int | None] = []
-                                nx, ny = x0 + dx, y0 + dy
                                 steps_taken = 0
-                                while 0 <= nx < w and 0 <= ny < h:
-                                    if max_range is not None and steps_taken >= int(max_range):
-                                        break
-                                    dst = ny * w + nx
-                                    if self.blocked_mask & (1 << dst):
-                                        break
-                                    cells.append(dst)
-                                    pc: int | None = None
-                                    if disp == "push":
-                                        px, py = nx + dx, ny + dy
-                                        if 0 <= px < w and 0 <= py < h:
-                                            cand_pc = py * w + px
-                                            if not (self.blocked_mask & (1 << cand_pc)):
+                                if is_hex:
+                                    while True:
+                                        if max_range is not None and steps_taken >= int(max_range):
+                                            break
+                                        dst = axial_to_hex(q0 + dx * (steps_taken + 1), r0 + dy * (steps_taken + 1), w, h)
+                                        if dst is None or (self.blocked_mask & (1 << dst)):
+                                            break
+                                        cells.append(dst)
+                                        pc = None
+                                        if disp == "push":
+                                            cand_pc = axial_to_hex(q0 + dx * (steps_taken + 2), r0 + dy * (steps_taken + 2), w, h)
+                                            if cand_pc is not None and not (self.blocked_mask & (1 << cand_pc)):
                                                 pc = cand_pc
-                                    push_cells.append(pc)
-                                    steps_taken += 1
-                                    nx += dx
-                                    ny += dy
+                                        push_cells.append(pc)
+                                        steps_taken += 1
+                                else:
+                                    nx, ny = x0 + dx, y0 + dy
+                                    while 0 <= nx < w and 0 <= ny < h:
+                                        if max_range is not None and steps_taken >= int(max_range):
+                                            break
+                                        dst = ny * w + nx
+                                        if self.blocked_mask & (1 << dst):
+                                            break
+                                        cells.append(dst)
+                                        pc = None
+                                        if disp == "push":
+                                            px, py = nx + dx, ny + dy
+                                            if 0 <= px < w and 0 <= py < h:
+                                                cand_pc = py * w + px
+                                                if not (self.blocked_mask & (1 << cand_pc)):
+                                                    pc = cand_pc
+                                        push_cells.append(pc)
+                                        steps_taken += 1
+                                        nx += dx
+                                        ny += dy
                                 if cells:
                                     aid_dummy = None
                                     for idx_c, dst_c in enumerate(cells):

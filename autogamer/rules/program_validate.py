@@ -378,7 +378,8 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
     topo = BoardTopology(w, h, blocked, topology, edges)
     if topology != "square":
         if mode == "pieces" or setup.get("pieces"):
-            errs.append("piece mode is only supported on square boards")
+            if topology != "hex":
+                errs.append("piece mode is only supported on square/hex boards")
         if initial != "none" and topology != "graph":
             errs.append("initial setups are only supported on square/graph boards")
     s0 = _player_values(players, 0)
@@ -636,7 +637,11 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 if disp == "push":
                     for dx, dy in list(steps) + list(rays):
                         ddx, ddy = int(dx), int(dy)
-                        if not (ddx == 0 or ddy == 0 or abs(ddx) == abs(ddy)):
+                        if topology == "hex":
+                            straight = ddx == 0 or ddy == 0 or ddx == -ddy
+                        else:
+                            straight = ddx == 0 or ddy == 0 or abs(ddx) == abs(ddy)
+                        if not straight:
                             errs.append(
                                 f"piece {pid!r}: push patterns need straight-line steps/rays"
                             )
@@ -646,6 +651,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 mr = pat.get("max_range")
                 if mr is not None and int(mr) < 1:
                     errs.append(f"piece {pid!r}: max_range must be >= 1")
+                hex_ray_dirs = {(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)}
                 for dx, dy in steps:
                     if int(dx) == 0 and int(dy) == 0:
                         errs.append(f"piece {pid!r}: zero step offset")
@@ -654,6 +660,11 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 for dx, dy in rays:
                     if int(dx) == 0 and int(dy) == 0:
                         errs.append(f"piece {pid!r}: zero ray direction")
+                    elif topology == "hex":
+                        if (int(dx), int(dy)) not in hex_ray_dirs:
+                            errs.append(
+                                f"piece {pid!r}: hex ray directions must be unit hex axes"
+                            )
                     elif abs(int(dx)) > 1 or abs(int(dy)) > 1:
                         errs.append(f"piece {pid!r}: ray directions must be unit vectors")
         if s0.get("win_type") == "royal" and not royal_ids:
@@ -719,7 +730,9 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         if not errs:
             if s0.get("win_type") == "line":
                 spec0 = _objective_proxy(s0)
-                masks = line_window_masks_wh(
+                masks = topo.line_window_masks(
+                    int(spec0["k"]), tuple(spec0["directions"])
+                ) if topology == "hex" else line_window_masks_wh(
                     w, h, blocked, int(spec0["k"]), tuple(spec0["directions"])
                 )
                 if has_line(init_masks[0], masks) or has_line(init_masks[1], masks):
@@ -727,10 +740,29 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             elif s0.get("win_type") == "group":
                 k = int(s0.get("k", 3))
                 diag = bool(s0.get("group_diagonal", False))
-                if has_group(init_masks[0], k, w, h, diag) or has_group(init_masks[1], k, w, h, diag):
+                if topology == "hex":
+                    win_group = (
+                        has_group_adj(init_masks[0], k, topo.neighbors)
+                        or has_group_adj(init_masks[1], k, topo.neighbors)
+                    )
+                else:
+                    win_group = (
+                        has_group(init_masks[0], k, w, h, diag)
+                        or has_group(init_masks[1], k, w, h, diag)
+                    )
+                if win_group:
                     errs.append("initial piece layout already contains a winning group")
             elif s0.get("win_type") == "connect":
-                if has_connection(init_masks[0], w, h, 0) or has_connection(init_masks[1], w, h, 1):
+                if topology == "hex":
+                    conn = False
+                    for pl_i, spec_i in ((0, s0), (1, s1)):
+                        src_i, tgt_i = topo.connection_sets(pl_i, spec_i)
+                        if has_connection_cells(init_masks[pl_i], src_i, tgt_i, topo.neighbors):
+                            conn = True
+                    win_conn = conn
+                else:
+                    win_conn = has_connection(init_masks[0], w, h, 0) or has_connection(init_masks[1], w, h, 1)
+                if win_conn:
                     errs.append("initial piece layout already connects the edges")
             elif s0.get("win_type") == "goal":
                 if _goal_met(s0, init_masks[0]) or _goal_met(s1, init_masks[1]):

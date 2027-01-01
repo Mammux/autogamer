@@ -140,7 +140,9 @@ The fields below are the base `board`/`setup`/`players` inputs expanded into tho
   six-neighbour adjacency. Line objectives use the three hex axes `h`, `d1`, `d2` (not `v`);
   placement, movement (`step`/`king` = neighbours, `slide`/`queen` = hex rays), custodian/flip
   capture, Go liberties/area, connection, goal/territory and group objectives all use the hex
-  geometry. Piece mode, gravity, diagonal-group flag and custom initial layouts are square-only.
+  geometry. Piece mode is supported on hex (piece steps/rays are axial hex deltas, with resources,
+  promotion, push/swap and royal check), while gravity, diagonal-group flag and classic custom
+  initial layouts are square-only.
 - **Graph** (`topology="graph"` with explicit `edges`): grid-indexed nodes with arbitrary undirected
   adjacency. Supports classic placement (`any`/`adjacent_own`/`adjacent_stones`), `step`/`king`/`any`
   movement, replacement capture (or none), group/goal/majority/territory/expr objectives, Go mode,

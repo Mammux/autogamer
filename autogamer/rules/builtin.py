@@ -115,6 +115,28 @@ def _classic(
     )
 
 
+def _hex_chess_4x4() -> dict[str, Any]:
+    hex_dirs = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1))
+    pieces = [
+        piece_def("K", (move_pattern(steps=hex_dirs),), royal=True),
+        piece_def("R", (move_pattern(rays=hex_dirs),)),
+    ]
+    return build_program(
+        width=4,
+        height=4,
+        topology="hex",
+        mode="pieces",
+        win_type="royal",
+        placement=None,
+        movement=None,
+        capture=None,
+        pieces=pieces,
+        initial_pieces=((0, 0, "K"), (0, 5, "R"), (1, 15, "K"), (1, 10, "R")),
+        max_turns=64,
+        repetition_limit=None,
+    )
+
+
 def _graph_connect_3x3() -> dict[str, Any]:
     edges = [
         (0, 1), (1, 2), (0, 3), (3, 6), (6, 7), (7, 8), (2, 5), (5, 8),
@@ -252,6 +274,7 @@ BUILTINS: dict[str, dict[str, Any]] = {
         placement="any",
         max_turns=50,
     ),
+    "hex_chess_4x4": _hex_chess_4x4(),
     "graph_connect_3x3": _graph_connect_3x3(),
     "graph_race_3x3": _graph_race_3x3(),
     "simple_chess": _simple_chess(),

@@ -268,6 +268,15 @@ def test_js_model_features_match_for_hex_and_graph(tmp_path):
         p0_rules=p0, p1_rules=p1, max_turns=18,
     )
     _parity_case(tmp_path, "graph", graph, [0, 3, 1])
+    hex_piece = BUILTINS["hex_chess_4x4"]
+    c_hp = compile_rules(hex_piece)
+    st_hp = initial_state(c_hp)
+    hp_seq = []
+    for _ in range(2):
+        legal_hp = sorted(legal_actions(c_hp, st_hp))
+        hp_seq.append(int(legal_hp[0]))
+        st_hp = step(c_hp, st_hp, hp_seq[-1])
+    _parity_case(tmp_path, "hex_piece", hex_piece, hp_seq)
     tempo = BUILTINS["tempo_4x4"]
     c_t = compile_rules(tempo)
     st_t = initial_state(c_t)

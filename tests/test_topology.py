@@ -197,6 +197,55 @@ def test_graph_line_race_and_capture_engine_js_parity():
     assert "graph_line" in record_features({"program": race})
 
 
+def test_hex_piece_mode_engine_js_and_mutations():
+    prog = BUILTINS["hex_chess_4x4"]
+    assert structural_program_errors(prog) == []
+    assert "topology=hex" in program_summary(prog)
+    c = compile_rules(prog)
+    assert c.topology == "hex" and c.piece_mode
+    st = initial_state(c)
+    assert st.result == -1
+    seq = []
+    for _ in range(4):
+        acts = legal_actions(c, st)
+        a = sorted(acts)[0]
+        seq.append(a)
+        st = step(c, st, a)
+    _assert_js_matches(c, _js_state(prog, seq), st)
+    # piece features retain channel layout and add the topology scalar pair
+    assert feature_shapes(c)[1] == 3 + 17 + 2
+    # hex line piece objective validates and detects a hex path
+    linep = build_program(
+        width=4, height=4, topology="hex", mode="pieces", win_type="line",
+        k=3, directions=("h", "d1", "d2"), placement=None, movement=None,
+        capture=None, pieces=(piece_def("K", (move_pattern(steps=((1, 0),)),), royal=True),),
+        initial_pieces=((0, 0, "K"), (1, 15, "K")), max_turns=64, repetition_limit=None,
+    )
+    assert structural_program_errors(linep) == []
+    # graph pieces remain unsupported
+    assert any(
+        "square/hex" in e
+        for e in structural_program_errors(
+            build_program(
+                width=3, height=3, topology="graph", edges=_edge_set(), mode="pieces",
+                win_type="royal", placement=None, movement=None, capture=None,
+                pieces=(piece_def("K", (move_pattern(steps=((1, 0),)),), royal=True),),
+                initial_pieces=((0, 0, "K"), (1, 8, "K")), max_turns=32,
+                repetition_limit=None,
+            )
+        )
+    )
+    # topology mutation converts piece programs between square and hex
+    for seed in range(20):
+        cand = _op_topology(_base_of(prog), np.random.default_rng(seed))
+        if cand is not None:
+            assert structural_program_errors(cand) == []
+            assert cand["board"].get("topology") in (None, "square", "hex")
+            break
+    else:
+        pytest.fail("expected a valid piece topology mutation")
+
+
 def test_graph_validation_restrictions():
     edges = _edge_set()
     # graph line objectives are simple paths along explicit edges

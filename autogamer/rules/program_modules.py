@@ -208,8 +208,13 @@ def program_summary(program: dict[str, Any]) -> str:
         res_text = f" resources=[{'/'.join(res_bits)}]" if res_bits else ""
         ap = int(setup.get("action_points", 1) or 1)
         ap_text = f" actions={ap}" if ap > 1 else ""
+        topo_bit = (
+            f" topology={str(board.get('topology', 'square'))}"
+            if str(board.get("topology", "square")) != "square"
+            else ""
+        )
         return (
-            f"{w}x{h} {obj} pieces=[{ids}] royals={royals} "
+            f"{w}x{h}{topo_bit} {obj} pieces=[{ids}] royals={royals} "
             f"start={len(setup.get('initial_pieces') or [])} mode=pieces{check}{promo_text}{res_text}{ap_text} max_turns={setup.get('max_turns', 2 * w * h)}"
         )
     bits = [f"{w}x{h}"]

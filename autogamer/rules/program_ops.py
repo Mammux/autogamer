@@ -168,7 +168,19 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
         board.pop("edges", None)
         return _finish(base)
     if family == "pieces":
-        return None
+        if target != "hex":
+            return None
+        board["topology"] = "hex"
+        board.pop("edges", None)
+        for spec in specs:
+            if spec.get("win_type") == "line":
+                spec["directions"] = ["h", "d1", "d2"]
+                spec["k"] = max(3, min(int(spec.get("k", 3)), 4))
+            for po in spec.get("phase_objectives") or []:
+                if isinstance(po, dict) and po.get("win_type") == "line":
+                    po["directions"] = ["h", "d1", "d2"]
+                    po["k"] = max(3, min(int(po.get("k", 3)), 4))
+        return _finish(base)
     if setup.get("initial", "none") != "none" and target != "graph":
         return None
     board["topology"] = target
@@ -232,9 +244,12 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
 
 def _op_topology(base, rng):
     board = base.get("board") or {}
-    if _family(base) == "pieces":
-        return None
     current = _board_topology(board)
+    if _family(base) == "pieces":
+        choices = [t for t in ("square", "hex") if t != current]
+        if not choices:
+            return None
+        return _topology_adjust(base, str(_pick(rng, choices)), rng)
     choices = [t for t in ("square", "hex", "graph", "hex", "graph") if t != current]
     target = _pick(rng, choices)
     return _topology_adjust(base, target, rng)

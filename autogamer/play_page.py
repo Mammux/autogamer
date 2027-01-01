@@ -1072,12 +1072,14 @@ PLAY_ENGINE_JS = r"""
         }
         return [far0, far1];
       });
+      var hexPiece = game.topology === "hex";
       for (var pl = 0; pl < 2; pl++) {
         var lepTypes = [], rayTypes = [], effMap = {};
         for (var ti = 0; ti < pieces.length; ti++) {
           var lepCells = [], rayCells = [];
           for (var src = 0; src < N; src++) {
             var sx = src % W, sy = Math.floor(src / W);
+            var sq = hexToAxial(src, W);
             var lepMap = {}, rays = [];
             var moves = pieces[ti].moves || [];
             for (var mi = 0; mi < moves.length; mi++) {
@@ -1089,11 +1091,19 @@ PLAY_ENGINE_JS = r"""
               var steps = pat.steps || [];
               for (var si = 0; si < steps.length; si++) {
                 var sd = [steps[si][0] * sgn, steps[si][1] * sgn];
-                var tx = sx + sd[0], ty = sy + sd[1];
-                if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
-                  var dst = ty * W + tx;
+                var dst = -1, pushDst = null;
+                if (hexPiece) {
+                  dst = hexFromAxial(sq[0] + sd[0], sq[1] + sd[1], W, H);
+                  if (dst < 0 || game.blocked[dst]) continue;
+                  if (disp === "push") {
+                    var pch = hexFromAxial(sq[0] + 2 * sd[0], sq[1] + 2 * sd[1], W, H);
+                    if (pch >= 0 && !game.blocked[pch]) pushDst = pch;
+                  }
+                } else {
+                  var tx = sx + sd[0], ty = sy + sd[1];
+                  if (!(tx >= 0 && tx < W && ty >= 0 && ty < H)) continue;
+                  dst = ty * W + tx;
                   if (game.blocked[dst]) continue;
-                  var pushDst = null;
                   if (disp === "push") {
                     var pdx = sd[0] === 0 ? 0 : (sd[0] > 0 ? 1 : -1);
                     var pdy = sd[1] === 0 ? 0 : (sd[1] > 0 ? 1 : -1);
@@ -1103,44 +1113,66 @@ PLAY_ENGINE_JS = r"""
                       if (!game.blocked[pc]) pushDst = pc;
                     }
                   }
-                  var lkey = dst + "|" + disp + "|" + (pushDst === null ? "x" : String(pushDst));
-                  if (!lepMap[lkey]) lepMap[lkey] = [dst, false, false, disp, pushDst];
-                  lepMap[lkey][1] = lepMap[lkey][1] || allowEmpty;
-                  lepMap[lkey][2] = lepMap[lkey][2] || allowCapture;
-                  var aidL = N + src * N + dst;
-                  if (disp !== "none") {
-                    var ekL = ti + ":" + aidL;
-                    if (!effMap[ekL]) effMap[ekL] = [disp, pushDst];
-                  }
+                }
+                var lkey = dst + "|" + disp + "|" + (pushDst === null ? "x" : String(pushDst));
+                if (!lepMap[lkey]) lepMap[lkey] = [dst, false, false, disp, pushDst];
+                lepMap[lkey][1] = lepMap[lkey][1] || allowEmpty;
+                lepMap[lkey][2] = lepMap[lkey][2] || allowCapture;
+                var aidL = N + src * N + dst;
+                if (disp !== "none") {
+                  var ekL = ti + ":" + aidL;
+                  if (!effMap[ekL]) effMap[ekL] = [disp, pushDst];
                 }
               }
               var rayDirs = pat.rays || [];
               for (var ri = 0; ri < rayDirs.length; ri++) {
                 var rd = [rayDirs[ri][0] * sgn, rayDirs[ri][1] * sgn];
                 var cells = [], pushCells = [];
-                var rx = sx + rd[0], ry = sy + rd[1], taken = 0;
-                while (rx >= 0 && rx < W && ry >= 0 && ry < H) {
-                  if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
-                  var rc = ry * W + rx;
-                  if (game.blocked[rc]) break;
-                  cells.push(rc);
-                  var rpc = null;
-                  if (disp === "push") {
-                    var qx = rx + rd[0], qy = ry + rd[1];
-                    if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
-                      var qc = qy * W + qx;
-                      if (!game.blocked[qc]) rpc = qc;
+                var taken = 0;
+                if (hexPiece) {
+                  while (true) {
+                    if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
+                    var rcH = hexFromAxial(sq[0] + rd[0] * (taken + 1), sq[1] + rd[1] * (taken + 1), W, H);
+                    if (rcH < 0 || game.blocked[rcH]) break;
+                    cells.push(rcH);
+                    var rpcH = null;
+                    if (disp === "push") {
+                      var qcH = hexFromAxial(sq[0] + rd[0] * (taken + 2), sq[1] + rd[1] * (taken + 2), W, H);
+                      if (qcH >= 0 && !game.blocked[qcH]) rpcH = qcH;
                     }
+                    pushCells.push(rpcH);
+                    var aidRH = N + src * N + rcH;
+                    if (disp !== "none") {
+                      var ekRH = ti + ":" + aidRH;
+                      if (!effMap[ekRH]) effMap[ekRH] = [disp, rpcH];
+                    }
+                    taken++;
                   }
-                  pushCells.push(rpc);
-                  var aidR = N + src * N + rc;
-                  if (disp !== "none") {
-                    var ekR = ti + ":" + aidR;
-                    if (!effMap[ekR]) effMap[ekR] = [disp, rpc];
+                } else {
+                  var rx = sx + rd[0], ry = sy + rd[1];
+                  while (rx >= 0 && rx < W && ry >= 0 && ry < H) {
+                    if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
+                    var rc = ry * W + rx;
+                    if (game.blocked[rc]) break;
+                    cells.push(rc);
+                    var rpc = null;
+                    if (disp === "push") {
+                      var qx = rx + rd[0], qy = ry + rd[1];
+                      if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
+                        var qc = qy * W + qx;
+                        if (!game.blocked[qc]) rpc = qc;
+                      }
+                    }
+                    pushCells.push(rpc);
+                    var aidR = N + src * N + rc;
+                    if (disp !== "none") {
+                      var ekR = ti + ":" + aidR;
+                      if (!effMap[ekR]) effMap[ekR] = [disp, rpc];
+                    }
+                    taken++;
+                    rx += rd[0];
+                    ry += rd[1];
                   }
-                  taken++;
-                  rx += rd[0];
-                  ry += rd[1];
                 }
                 if (cells.length) rays.push([cells, allowEmpty, allowCapture, disp, pushCells]);
               }
