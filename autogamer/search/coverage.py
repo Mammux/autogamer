@@ -50,6 +50,7 @@ EXPECTED_FEATURES = {
     "trigger_effects",
     "topology:hex",
     "topology:graph",
+    "reserve",
 }
 
 
@@ -112,6 +113,10 @@ def record_features(record: dict[str, Any]) -> set[str]:
         feats.add("regions")
     if int(setup.get("action_points", 1) or 1) > 1:
         feats.add("action_points")
+    if isinstance(setup.get("reserve"), dict):
+        feats.add("reserve")
+        if setup["reserve"].get("capture_to_reserve"):
+            feats.add("capture_to_reserve")
     if setup.get("phases"):
         feats.add("phases")
     if setup.get("royal_check"):

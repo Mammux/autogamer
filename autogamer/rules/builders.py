@@ -174,6 +174,7 @@ def build_program(
     action_points: int = 1,
     phases: list[dict[str, Any]] | None = None,
     phase_objectives: list[dict[str, Any]] | None = None,
+    reserve: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     shared = player_spec(
         win_type=win_type,
@@ -253,6 +254,8 @@ def build_program(
         )
     if int(action_points) > 1:
         setup["action_points"] = int(action_points)
+    if reserve is not None:
+        setup["reserve"] = deepcopy(reserve)
     if phases is not None:
         setup["phases"] = deepcopy(phases)
     if phase_objectives is not None:

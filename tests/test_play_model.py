@@ -277,6 +277,12 @@ def test_js_model_features_match_for_hex_and_graph(tmp_path):
         hp_seq.append(int(legal_hp[0]))
         st_hp = step(c_hp, st_hp, hp_seq[-1])
     _parity_case(tmp_path, "hex_piece", hex_piece, hp_seq)
+    reserve_prog = build_program(
+        width=4, height=4, win_type="majority", mode="both", placement=None,
+        movement="any", capture="replacement", initial="corners", max_turns=32,
+        reserve={"initial": [1, 1], "capture_to_reserve": True},
+    )
+    _parity_case(tmp_path, "reserve", reserve_prog, [4, 11])
     tempo = BUILTINS["tempo_4x4"]
     c_t = compile_rules(tempo)
     st_t = initial_state(c_t)

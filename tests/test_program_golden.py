@@ -20,6 +20,7 @@ EXPECTED = {
     "connect_5x5": "0b3a811d17d5f3da",
     "custodian_4x4": "0d0c51ddc929f24e",
     "directional_lines_5x5": "1c62badcd78ca28d",
+    "drop_duel_4x4": "0b4f65be02826888",
     "five_in_row_6x6": "aedcfcf29fcef531",
     "flip_4x4": "c8206876962b1301",
     "four_in_row_5x5": "245fa763dc1b9fbf",

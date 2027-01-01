@@ -206,6 +206,12 @@ def program_summary(program: dict[str, Any]) -> str:
             if parts:
                 res_bits.append(f"{piece.get('id')}({','.join(parts)})")
         res_text = f" resources=[{'/'.join(res_bits)}]" if res_bits else ""
+        if isinstance(setup.get("reserve"), dict):
+            rinit = (setup["reserve"] or {}).get("initial") or [0, 0]
+            rbits = [f"reserve={int(rinit[0])}/{int(rinit[1])}"]
+            if setup["reserve"].get("capture_to_reserve"):
+                rbits.append("capture->reserve")
+            res_text += " " + " ".join(rbits)
         ap = int(setup.get("action_points", 1) or 1)
         ap_text = f" actions={ap}" if ap > 1 else ""
         topo_bit = (
@@ -268,6 +274,11 @@ def program_summary(program: dict[str, Any]) -> str:
     bits.append(f"max_turns={setup.get('max_turns', 2 * w * h)}")
     if setup.get("phases"):
         bits.append(f"phases={len(setup.get('phases') or [])}")
+    if isinstance(setup.get("reserve"), dict):
+        rinit = (setup["reserve"] or {}).get("initial") or [0, 0]
+        bits.append(f"reserve={int(rinit[0])}/{int(rinit[1])}")
+        if setup["reserve"].get("capture_to_reserve"):
+            bits.append("capture->reserve")
     if s0 != s1:
         diffs = []
         if obj_label(s0) != obj_label(s1):
@@ -343,6 +354,8 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
         )
     elif mode == "pieces":
         actions.append({"kind": "move", "source": "own_piece", "target": "move_pattern"})
+        if isinstance(setup.get("reserve"), dict):
+            actions.append({"kind": "drop"})
         triggers.append(
             {
                 "id": "piece_capture",
@@ -418,6 +431,8 @@ def sync_program_modules(program: dict[str, Any]) -> dict[str, Any]:
                         ),
                     }
                 )
+        if isinstance(setup.get("reserve"), dict):
+            actions.append({"kind": "drop"})
         if bool(setup.get("pie_rule", False)):
             actions.append({"kind": "swap", "condition": "pie_rule"})
             triggers.append(

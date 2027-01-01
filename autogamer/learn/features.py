@@ -62,6 +62,7 @@ def _scalar_dim(compiled: CompiledRules) -> int:
     extra = 1 if int(getattr(compiled, "action_points", 1) or 1) > 1 else 0
     extra += 2 if int(getattr(compiled, "phase_count", 1) or 1) > 1 else 0
     extra += 1 if str(getattr(compiled, "mode", "")) == "tempo" else 0
+    extra += 2 if bool(getattr(compiled, "reserve_enabled", False)) else 0
     extra += 2 if str(getattr(compiled, "topology", "square")) != "square" else 0
     return 3 + CONTEXT_DIM + extra
 
@@ -186,6 +187,14 @@ def batch_features(
         if str(getattr(compiled, "mode", "")) == "tempo":
             scalars[i, extra_idx] = float(getattr(st, "tempo_stage", 0) or 0)
             extra_idx += 1
+        if bool(getattr(compiled, "reserve_enabled", False)):
+            ri = getattr(compiled, "reserve_initial", (0, 0))
+            denom = max(1.0, float(max(ri[0], ri[1], 4)))
+            own_r = int(getattr(st, "reserve0", 0) if st.turn == 0 else getattr(st, "reserve1", 0))
+            opp_r = int(getattr(st, "reserve1", 0) if st.turn == 0 else getattr(st, "reserve0", 0))
+            scalars[i, extra_idx] = own_r / denom
+            scalars[i, extra_idx + 1] = opp_r / denom
+            extra_idx += 2
         topology = str(getattr(compiled, "topology", "square"))
         if topology != "square":
             scalars[i, extra_idx] = 1.0 if topology == "hex" else 0.0

@@ -42,6 +42,12 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
     if setup.get("phases"):
         score += min(2, len(setup.get("phases") or []))
         features.append(f"phases:{len(setup.get('phases') or [])}")
+    if isinstance(setup.get("reserve"), dict):
+        score += 1
+        features.append("reserve")
+        if setup["reserve"].get("capture_to_reserve"):
+            score += 1
+            features.append("capture_to_reserve")
     if blocked:
         score += 1
         features.append("blocked")

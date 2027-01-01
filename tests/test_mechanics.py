@@ -77,7 +77,8 @@ def _js_state(program, actions):
         + "print(JSON.stringify({board: state.board, pieceType: state.pieceType, "
         + "result: state.result, legal: AutogamerPlay.legalActions(game, state), "
         + "actionsLeft: state.actionsLeft, phase: state.phase, phasePlies: state.phasePlies, "
-        + "uses0: state.uses0, uses1: state.uses1, cooldown0: state.cooldown0, cooldown1: state.cooldown1}));\n"
+        + "uses0: state.uses0, uses1: state.uses1, cooldown0: state.cooldown0, cooldown1: state.cooldown1, "
+        + "reserve0: state.reserve0, reserve1: state.reserve1}));\n"
     )
     path = Path(tempfile.gettempdir()) / f"autogamer_mechanics_parity_{os.getpid()}.js"
     path.write_text(script, encoding="utf-8")
@@ -118,6 +119,13 @@ def _assert_js_matches(compiled, java_script_state, py_state):
         assert int(java_script_state["actionsLeft"]) == int(getattr(py_state, "actions_left", 0))
     assert int(java_script_state.get("phase") or 0) == int(getattr(py_state, "phase", 0))
     assert int(java_script_state.get("phasePlies") or 0) == int(getattr(py_state, "phase_plies", 0))
+    if getattr(compiled, "reserve_enabled", False):
+        assert int(java_script_state.get("reserve0") or 0) == int(
+            getattr(py_state, "reserve0", 0)
+        )
+        assert int(java_script_state.get("reserve1") or 0) == int(
+            getattr(py_state, "reserve1", 0)
+        )
     if compiled.has_piece_resources:
         for pl, key_u, key_c, res_attr in (
             (0, "uses0", "cooldown0", "resources0"),

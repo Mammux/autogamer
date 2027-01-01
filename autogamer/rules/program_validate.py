@@ -535,7 +535,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 if not isinstance(val, int) or not (1 <= val <= 10):
                     errs.append(f"trigger {tid!r}: passes_to_end out of range")
     actions = p.get("actions") or []
-    allowed_action_kinds = {"place", "move", "swap", "pass"}
+    allowed_action_kinds = {"place", "move", "swap", "pass", "drop"}
     for i, a in enumerate(actions):
         if not isinstance(a, dict):
             errs.append(f"actions[{i}]: must be an object")
@@ -561,6 +561,54 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append(f"termination: unknown key {k!r}")
         elif val not in allowed_term[k]:
             errs.append(f"termination: invalid value {val!r} for {k!r}")
+    if isinstance(setup.get("reserve"), dict):
+        res = setup["reserve"]
+        if set(res) - {"initial", "capture_to_reserve", "piece"}:
+            errs.append("reserve has unknown fields")
+        rinit = res.get("initial")
+        rvals: list[int] = []
+        if not isinstance(rinit, list) or len(rinit) != 2:
+            errs.append("reserve.initial must be a two-element integer list")
+        else:
+            for rv in rinit:
+                try:
+                    ival = int(rv)
+                except (TypeError, ValueError):
+                    errs.append("reserve.initial counts must be integers")
+                    continue
+                if not (0 <= ival <= 20):
+                    errs.append("reserve.initial counts must be between 0 and 20")
+                rvals.append(ival)
+        if not isinstance(res.get("capture_to_reserve", False), bool):
+            errs.append("reserve.capture_to_reserve must be a boolean")
+        if mode == "go":
+            errs.append("reserve is not supported in Go mode")
+        elif mode == "pieces":
+            rp = res.get("piece")
+            piece_ids_early = {str(pc.get("id", "")) for pc in (setup.get("pieces") or [])}
+            if rp is None or str(rp) not in piece_ids_early:
+                errs.append("piece reserve needs reserve.piece matching a defined piece id")
+            if action_points > 1:
+                errs.append("reserve is not supported with piece action_points")
+            if setup.get("royal_check"):
+                errs.append("royal_check is not supported with reserve")
+        else:
+            if mode not in ("move", "both"):
+                errs.append("classic reserve requires mode=move or mode=both")
+            if any(spec.get("placement") is not None for spec in (s0_pre, s1_pre)):
+                errs.append("classic reserve requires placement=None")
+            if any(spec.get("movement") is None for spec in (s0_pre, s1_pre)):
+                errs.append("classic reserve requires a movement rule")
+            if initial == "none":
+                errs.append("classic reserve requires an initial setup")
+            if action_points > 1:
+                errs.append("reserve is not supported with action_points")
+            if setup.get("pie_rule"):
+                errs.append("reserve is not supported with pie_rule")
+            if phases:
+                errs.append("reserve is not supported with phases")
+    elif "reserve" in setup:
+        errs.append("reserve must be an object")
     if errs:
         return errs
 

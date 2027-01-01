@@ -760,6 +760,65 @@ def _op_initial(base, rng):
     return _finish(base)
 
 
+def _op_reserve(base, rng):
+    family = _family(base)
+    if family == "go":
+        return None
+    setup = base["setup"]
+    specs = base["players"]
+    has = isinstance(setup.get("reserve"), dict)
+    if has:
+        res = dict(setup["reserve"])
+        action = int(rng.integers(4))
+        if action == 0:
+            setup.pop("reserve", None)
+            return _finish(base)
+        if action == 1:
+            res["capture_to_reserve"] = not bool(res.get("capture_to_reserve", False))
+            setup["reserve"] = res
+            return _finish(base)
+        counts = list(res.get("initial") or [0, 0])
+        while len(counts) < 2:
+            counts.append(0)
+        if action == 2:
+            idx = int(rng.integers(2))
+            choices = [v for v in range(0, 5) if v != int(counts[idx])]
+            if choices:
+                counts[idx] = int(_pick(rng, choices))
+            res["initial"] = [int(counts[0]), int(counts[1])]
+            setup["reserve"] = res
+            return _finish(base)
+        setup.pop("reserve", None)
+        return _finish(base)
+    if family == "pieces":
+        pieces = setup.get("pieces") or []
+        if not pieces:
+            return None
+        if int(setup.get("action_points", 1) or 1) > 1 or setup.get("royal_check"):
+            return None
+        setup["reserve"] = {
+            "initial": [int(rng.integers(1, 3)), int(rng.integers(1, 3))],
+            "capture_to_reserve": bool(rng.integers(2)),
+            "piece": str(_pick(rng, [str(p.get("id", "")) for p in pieces])),
+        }
+        return _finish(base)
+    if setup.get("mode") not in ("move", "both"):
+        return None
+    if any(s.get("placement") is not None for s in specs):
+        return None
+    if any(s.get("movement") is None for s in specs):
+        return None
+    if setup.get("initial", "none") == "none":
+        return None
+    if int(setup.get("action_points", 1) or 1) > 1 or setup.get("pie_rule") or setup.get("phases"):
+        return None
+    setup["reserve"] = {
+        "initial": [int(rng.integers(1, 3)), int(rng.integers(1, 3))],
+        "capture_to_reserve": bool(rng.integers(2)),
+    }
+    return _finish(base)
+
+
 def _op_pie(base, rng):
     setup = base["setup"]
     if setup.get("pie_rule"):
@@ -2164,6 +2223,7 @@ def _operators_for(program):
             ("objective_expr", 0.8, _op_piece_expr),
             ("asymmetric", 0.6, _op_asymmetric),
             ("check_toggle", 0.8, _op_check_toggle),
+            ("reserve", 0.7, _op_reserve),
             ("macro_pieces", 0.35, _op_macro_pieces),
         ]
     else:
@@ -2181,6 +2241,7 @@ def _operators_for(program):
             ("group_diagonal", 0.4, _op_group_diagonal),
             ("asymmetric", 1.4, _op_asymmetric),
             ("objective_expr", 1.0, _op_objective_expr),
+            ("reserve", 0.5, _op_reserve),
             ("check_toggle", 0.0, _op_check_toggle),
             ("macro_classic", 0.35, _op_macro_classic),
         ]

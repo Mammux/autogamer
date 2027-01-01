@@ -177,6 +177,13 @@ Additional objective/gameplay modules:
 - **Action points** (`setup.action_points`): classic/piece turns can contain up to N place/move
   actions; `End turn` reuses the pie swap action slot (pie rule is therefore disallowed with action
   points).
+- **Reserve / drop** (`setup.reserve = {"initial": [x, o], "capture_to_reserve": bool, "piece": id}`):
+  classic stone games (`mode=move|both`, `placement=None`, non-empty initial setup) and piece games
+  (single configured reserve piece type) can hold reserve stones/pieces and drop them onto any empty
+  cell using action ids `< N` (the existing placement slot; model policy heads need no change).
+  Captures can add removed opponent stones/pieces to the capturer's reserve. Reserve counts are
+  part of position keys, learner scalar features and JS/play-page state; reserve is incompatible
+  with Go, pie rule, action points, classic phases and piece royal_check.
 - **Phased objectives** (`setup.phases` + per-player `phase_objectives`): each phase has its own
   immediate objective; phases advance after a number of actions, after a capture, or via a trigger
   expression. Phased programs are supported in classic and piece modes.
