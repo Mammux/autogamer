@@ -63,6 +63,7 @@ def _scalar_dim(compiled: CompiledRules) -> int:
     extra += 2 if int(getattr(compiled, "phase_count", 1) or 1) > 1 else 0
     extra += 1 if str(getattr(compiled, "mode", "")) == "tempo" else 0
     extra += 2 if bool(getattr(compiled, "reserve_enabled", False)) else 0
+    extra += 1 if bool(getattr(compiled, "chain_capture", False)) else 0
     extra += 2 if str(getattr(compiled, "topology", "square")) != "square" else 0
     return 3 + CONTEXT_DIM + extra
 
@@ -195,6 +196,11 @@ def batch_features(
             scalars[i, extra_idx] = own_r / denom
             scalars[i, extra_idx + 1] = opp_r / denom
             extra_idx += 2
+        if bool(getattr(compiled, "chain_capture", False)):
+            scalars[i, extra_idx] = (
+                1.0 if int(getattr(st, "chain_cell", -1)) >= 0 else 0.0
+            )
+            extra_idx += 1
         topology = str(getattr(compiled, "topology", "square"))
         if topology != "square":
             scalars[i, extra_idx] = 1.0 if topology == "hex" else 0.0

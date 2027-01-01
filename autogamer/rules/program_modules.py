@@ -279,6 +279,8 @@ def program_summary(program: dict[str, Any]) -> str:
         bits.append(f"reserve={int(rinit[0])}/{int(rinit[1])}")
         if setup["reserve"].get("capture_to_reserve"):
             bits.append("capture->reserve")
+    if setup.get("chain_capture"):
+        bits.append("chain-capture")
     if s0 != s1:
         diffs = []
         if obj_label(s0) != obj_label(s1):

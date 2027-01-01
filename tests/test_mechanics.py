@@ -78,7 +78,7 @@ def _js_state(program, actions):
         + "result: state.result, legal: AutogamerPlay.legalActions(game, state), "
         + "actionsLeft: state.actionsLeft, phase: state.phase, phasePlies: state.phasePlies, "
         + "uses0: state.uses0, uses1: state.uses1, cooldown0: state.cooldown0, cooldown1: state.cooldown1, "
-        + "reserve0: state.reserve0, reserve1: state.reserve1}));\n"
+        + "reserve0: state.reserve0, reserve1: state.reserve1, chainCell: state.chainCell}));\n"
     )
     path = Path(tempfile.gettempdir()) / f"autogamer_mechanics_parity_{os.getpid()}.js"
     path.write_text(script, encoding="utf-8")
@@ -119,6 +119,10 @@ def _assert_js_matches(compiled, java_script_state, py_state):
         assert int(java_script_state["actionsLeft"]) == int(getattr(py_state, "actions_left", 0))
     assert int(java_script_state.get("phase") or 0) == int(getattr(py_state, "phase", 0))
     assert int(java_script_state.get("phasePlies") or 0) == int(getattr(py_state, "phase_plies", 0))
+    if getattr(compiled, "chain_capture", False):
+        assert int(java_script_state.get("chainCell") if java_script_state.get("chainCell") is not None else -1) == int(
+            getattr(py_state, "chain_cell", -1)
+        )
     if getattr(compiled, "reserve_enabled", False):
         assert int(java_script_state.get("reserve0") or 0) == int(
             getattr(py_state, "reserve0", 0)

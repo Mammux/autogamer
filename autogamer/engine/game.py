@@ -88,6 +88,8 @@ class State:
     # reserve/drop pools per player (0 unless setup.reserve is enabled)
     reserve0: int = 0
     reserve1: int = 0
+    # forced multi-capture source cell (-1 unless setup.chain_capture is active)
+    chain_cell: int = -1
 
 
 class CompiledRules:
@@ -160,6 +162,7 @@ class CompiledRules:
         "reserve_initial",
         "reserve_capture",
         "reserve_piece_type",
+        "chain_capture",
     )
 
     def __init__(self, program: dict[str, Any]):
@@ -252,6 +255,7 @@ class CompiledRules:
             self.reserve_initial = (0, 0)
             self.reserve_capture = False
             self.reserve_piece_type = -1
+        self.chain_capture = bool(setup.get("chain_capture", False))
         self.piece_promotions: dict[int, tuple[int, tuple[int, int]]] = {}
         if self.piece_mode:
             id_to_idx = {pid: i for i, pid in enumerate(self.piece_ids)}
@@ -578,6 +582,7 @@ def position_key(
     tempo_stage: int = 0,
     reserve0: int = 0,
     reserve1: int = 0,
+    chain_cell: int = -1,
 ) -> int:
     n = compiled.n
     key = p0 | (p1 << n) | (turn << (2 * n))
@@ -597,6 +602,9 @@ def position_key(
         key |= (int(reserve0) & 0x3F) << shift
         shift += 6
         key |= (int(reserve1) & 0x3F) << shift
+        shift += 6
+    if bool(getattr(compiled, "chain_capture", False)):
+        key |= (int(chain_cell) + 1 & 0x7F) << shift
     return key
 
 
@@ -612,6 +620,7 @@ def position_key_state(compiled: CompiledRules, state: State) -> int:
         int(getattr(state, "tempo_stage", 0) or 0),
         int(getattr(state, "reserve0", 0) or 0),
         int(getattr(state, "reserve1", 0) or 0),
+        int(getattr(state, "chain_cell", -1)),
     )
 
 
@@ -1095,6 +1104,18 @@ def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
                 if not ((occupied | compiled.blocked_mask) & (1 << c))
             ]
             actions = drops + actions
+    if bool(getattr(compiled, "chain_capture", False)):
+        chain_src = int(getattr(state, "chain_cell", -1))
+        if chain_src >= 0:
+            filtered_chain: list[int] = []
+            for a in actions:
+                if compiled.n <= a < compiled.swap_action:
+                    q_c = a - compiled.n
+                    if q_c // compiled.n == chain_src and _classic_move_is_capture(
+                        compiled, state, a
+                    ):
+                        filtered_chain.append(a)
+            actions = filtered_chain
     if (
         "swap" in kinds
         and compiled.plan_pie_swap
@@ -1178,6 +1199,18 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
     else:
         p1, p0 = own, opp
     return p0, p1, mover, dest, captured
+
+
+def _classic_move_is_capture(
+    compiled: CompiledRules, state: State, action: int
+) -> bool:
+    if action < compiled.n or action >= compiled.swap_action:
+        return False
+    try:
+        _p0, _p1, _mover, _dest, captured = apply_action(compiled, state, action)
+    except Exception:
+        return False
+    return captured > 0
 
 
 def _apply_piece_move(
@@ -1498,6 +1531,7 @@ def _make_result(
     tempo_stage: int = 0,
     reserve0: int = 0,
     reserve1: int = 0,
+    chain_cell: int = -1,
 ) -> int:
     if immediate_winner is not None:
         return immediate_winner
@@ -1516,6 +1550,7 @@ def _make_result(
         tempo_stage,
         reserve0,
         reserve1,
+        chain_cell,
     )
     rep_limit = compiled.repetition_limit
     rep = rep_limit is not None and history_new.count(key) >= int(rep_limit)
@@ -1540,6 +1575,7 @@ def _make_result(
         tempo_stage=tempo_stage,
         reserve0=reserve0,
         reserve1=reserve1,
+        chain_cell=chain_cell,
     )
     if not _compute_actions(compiled, probe):
         rule = term.get("no_actions", "full_draw_else_mover_wins")
@@ -1988,8 +2024,9 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                 raise ValueError("no reserve stones left")
             reserve1 -= 1
             p0, p1 = state.p0, state.p1 | bit
+        captured_action = 0
     else:
-        p0, p1, mover, _dest, captured_action = apply_action(compiled, state, action)
+        p0, p1, mover, dest, captured_action = apply_action(compiled, state, action)
         if (
             bool(getattr(compiled, "reserve_enabled", False))
             and bool(getattr(compiled, "reserve_capture", False))
@@ -2001,6 +2038,26 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
             else:
                 reserve1 += captured_action
     ply_new = state.ply + 1
+    chain_new = -1
+    if (
+        bool(getattr(compiled, "chain_capture", False))
+        and not is_reserve_drop
+        and compiled.n <= action < compiled.swap_action
+        and captured_action > 0
+    ):
+        probe_chain = State(
+            p0,
+            p1,
+            mover,
+            ply_new,
+            (),
+            ONGOING,
+            reserve0=reserve0,
+            reserve1=reserve1,
+            chain_cell=dest,
+        )
+        if _compute_actions(compiled, probe_chain):
+            chain_new = dest
     if compiled.mode == "tempo":
         m_spec = compiled.specs[mover]
         kinds = getattr(compiled, "action_kinds", {"place", "move"})
@@ -2092,9 +2149,12 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
     else:
         next_turn = 1 - mover
         actions_new = 0
+    if chain_new >= 0:
+        next_turn = mover
+        actions_new = 0
     key = position_key(
         compiled, p0, p1, next_turn, actions_new,
-        reserve0=reserve0, reserve1=reserve1,
+        reserve0=reserve0, reserve1=reserve1, chain_cell=chain_new,
     )
     history_new = state.history + (key,)
 
@@ -2126,6 +2186,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         phase_plies=int(getattr(state, "phase_plies", 0) or 0),
         reserve0=reserve0,
         reserve1=reserve1,
+        chain_cell=chain_new,
     )
     before_opp_stones = (
         state.p1.bit_count() if mover == 0 else state.p0.bit_count()
@@ -2157,8 +2218,11 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                 phase_plies_new,
                 reserve0=reserve0,
                 reserve1=reserve1,
+                chain_cell=chain_new,
             ),
         )
+    if result != ONGOING:
+        chain_new = -1
     return State(
         p0,
         p1,
@@ -2171,6 +2235,7 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         phase_plies=phase_plies_new,
         reserve0=reserve0,
         reserve1=reserve1,
+        chain_cell=chain_new,
     )
 
 

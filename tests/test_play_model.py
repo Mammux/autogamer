@@ -283,6 +283,12 @@ def test_js_model_features_match_for_hex_and_graph(tmp_path):
         reserve={"initial": [1, 1], "capture_to_reserve": True},
     )
     _parity_case(tmp_path, "reserve", reserve_prog, [4, 11])
+    chain_prog = build_program(
+        width=4, height=4, win_type="line", k=3, directions=("h", "v"),
+        mode="move", placement=None, movement="king", capture="replacement",
+        initial="checker", max_turns=64, chain_capture=True,
+    )
+    _parity_case(tmp_path, "chain", chain_prog, [17, 36])
     tempo = BUILTINS["tempo_4x4"]
     c_t = compile_rules(tempo)
     st_t = initial_state(c_t)

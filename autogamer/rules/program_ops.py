@@ -819,6 +819,26 @@ def _op_reserve(base, rng):
     return _finish(base)
 
 
+def _op_chain_capture(base, rng):
+    if _family(base) != "classic":
+        return None
+    setup = base["setup"]
+    if setup.get("chain_capture"):
+        setup.pop("chain_capture", None)
+        return _finish(base)
+    specs = base["players"]
+    if setup.get("mode") not in ("move", "both"):
+        return None
+    if any(s.get("movement") is None or s.get("capture") is None for s in specs):
+        return None
+    if int(setup.get("action_points", 1) or 1) > 1:
+        return None
+    if setup.get("pie_rule") or setup.get("phases") or isinstance(setup.get("reserve"), dict):
+        return None
+    setup["chain_capture"] = True
+    return _finish(base)
+
+
 def _op_pie(base, rng):
     setup = base["setup"]
     if setup.get("pie_rule"):
@@ -2242,6 +2262,7 @@ def _operators_for(program):
             ("asymmetric", 1.4, _op_asymmetric),
             ("objective_expr", 1.0, _op_objective_expr),
             ("reserve", 0.5, _op_reserve),
+            ("chain_capture", 0.45, _op_chain_capture),
             ("check_toggle", 0.0, _op_check_toggle),
             ("macro_classic", 0.35, _op_macro_classic),
         ]

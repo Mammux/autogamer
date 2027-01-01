@@ -51,6 +51,7 @@ EXPECTED_FEATURES = {
     "topology:hex",
     "topology:graph",
     "reserve",
+    "chain_capture",
 }
 
 
@@ -117,6 +118,8 @@ def record_features(record: dict[str, Any]) -> set[str]:
         feats.add("reserve")
         if setup["reserve"].get("capture_to_reserve"):
             feats.add("capture_to_reserve")
+    if setup.get("chain_capture"):
+        feats.add("chain_capture")
     if setup.get("phases"):
         feats.add("phases")
     if setup.get("royal_check"):

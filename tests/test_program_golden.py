@@ -16,6 +16,7 @@ from autogamer.rules import BUILTINS
 from autogamer.rules.program_canonical import canonicalize_program
 
 EXPECTED = {
+    "chain_capture_4x4": "5a4f811a1b5a04a4",
     "checker_war_4x4": "0d4f3870d0691a41",
     "connect_5x5": "0b3a811d17d5f3da",
     "custodian_4x4": "0d0c51ddc929f24e",

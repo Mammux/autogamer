@@ -76,7 +76,7 @@ class SearchConfig:
     # frontier builtins seeded in addition to the classic defaults when
     # `builtins` is not explicitly given
     frontier_builtins: list[str] | None = field(
-        default_factory=lambda: ["simple_chess", "mini_go_7x7"]
+        default_factory=lambda: ["simple_chess", "mini_go_7x7", "hex_chess_4x4"]
     )
     max_candidates: int | None = None
     min_full_seconds: float = 6.0

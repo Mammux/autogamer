@@ -482,6 +482,8 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
             sorted({int(c) for c in (region or [])})
             for region in setup["regions"]
         )
+    if "chain_capture" in setup:
+        setup["chain_capture"] = bool(setup.get("chain_capture"))
     if isinstance(setup.get("reserve"), dict):
         res = dict(setup["reserve"])
         init = list(res.get("initial") or [0, 0])

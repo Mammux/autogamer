@@ -26,7 +26,7 @@ from autogamer.engine.game import (
 from autogamer.rules.expr import primitive_names
 from autogamer.rules.program import piece_royal_attacked, piece_royal_count
 
-TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie", "promotion", "displacement", "resources", "reserve", "goal", "territory")
+TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie", "promotion", "displacement", "resources", "reserve", "chain_capture", "goal", "territory")
 
 
 def declared_mechanisms(compiled: CompiledRules) -> list[str]:
@@ -75,6 +75,8 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
         mechs.append("capture")
     if getattr(compiled, "reserve_enabled", False):
         mechs.append("reserve")
+    if getattr(compiled, "chain_capture", False):
+        mechs.append("chain_capture")
     if compiled.pie_rule:
         mechs.append("pie")
     if any(spec.win_type == "goal" for spec in compiled.specs):
@@ -162,6 +164,7 @@ def analyze_utilization(
         "displacement": 0,
         "resources": 0,
         "reserve": 0,
+        "chain_capture": 0,
         "goal": 0,
         "territory": 0,
     }
@@ -351,6 +354,12 @@ def analyze_utilization(
                 or getattr(st, "reserve1", 0) != getattr(nxt, "reserve1", 0)
             ) and not (int(a) < compiled.n):
                 exercised_counts["reserve"] += 1
+            if getattr(compiled, "chain_capture", False):
+                if int(getattr(nxt, "chain_cell", -1)) >= 0:
+                    reachable["chain_capture"] = True
+                    exercised_counts["chain_capture"] += 1
+                elif int(getattr(st, "chain_cell", -1)) >= 0:
+                    exercised_counts["chain_capture"] += 1
             st = nxt
         if error:
             break

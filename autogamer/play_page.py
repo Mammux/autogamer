@@ -949,6 +949,7 @@ PLAY_ENGINE_JS = r"""
       pieces: setup.pieces || [],
       initial_pieces: setup.initial_pieces || [],
       reserve: setup.reserve || null,
+      chain_capture: !!setup.chain_capture,
       komi: Number(setup.komi || 0),
       ko_rule: mech ? mech.ko_rule : (setup.ko_rule || "simple"),
       allow_suicide: mech ? !!mech.allow_suicide : !!setup.allow_suicide,
@@ -1057,6 +1058,7 @@ PLAY_ENGINE_JS = r"""
       : [0, 0];
     game.reserveCapture = !!(reserveCfg && reserveCfg.capture_to_reserve);
     game.reservePieceType = -1;
+    game.chainCapture = !!rs.chain_capture;
     if (game.pieceMode) {
       var pieces = rs.pieces || [];
       game.pieceIds = pieces.map(function (p) { return p.id; });
@@ -1215,13 +1217,14 @@ PLAY_ENGINE_JS = r"""
     return "ABCDEF"[cell % game.W] + String(Math.floor(cell / game.W) + 1);
   }
 
-  function positionKey(board, turn, actionsLeft, tempoStage, reserve0, reserve1) {
+  function positionKey(board, turn, actionsLeft, tempoStage, reserve0, reserve1, chainCell) {
     var key = board.join("") + "|" + turn;
     if (actionsLeft !== undefined && actionsLeft !== null) key += "|" + actionsLeft;
     if (tempoStage !== undefined && tempoStage !== null) key += "|t" + tempoStage;
     if (reserve0 !== undefined && reserve0 !== null) {
       key += "|r" + Number(reserve0) + "," + Number(reserve1 || 0);
     }
+    if (chainCell !== undefined && chainCell !== null) key += "|c" + Number(chainCell);
     return key;
   }
 
@@ -2272,6 +2275,35 @@ PLAY_ENGINE_JS = r"""
     return "draw";
   }
 
+  function classicMoveCaptures(game, state, action) {
+    var N = game.N;
+    if (action < N || action >= game.swapAction) return false;
+    var q = action - N, src = Math.floor(q / N), dst = q % N;
+    var mover = state.turn, mine = mover + 1, oppStone = 2 - mover;
+    var b = state.board;
+    if (b[src] !== mine) return false;
+    var spec = game.specs[mover], cap = spec ? spec.capture : null;
+    if (cap !== "replacement" && cap !== "custodian" && cap !== "flip") return false;
+    if (cap === "replacement") return b[dst] === oppStone;
+    if (b[dst] !== 0) return false;
+    var bb = b.slice();
+    bb[src] = 0;
+    bb[dst] = mine;
+    var rays = game.axisRays[dst] || [];
+    for (var d = 0; d < rays.length; d++) {
+      var run = 0;
+      for (var ri = 0; ri < rays[d].length; ri++) {
+        var cc = rays[d][ri];
+        if (bb[cc] === oppStone) run++;
+        else {
+          if (bb[cc] === mine && run > 0) return true;
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
   function legalActions(game, state) {
     if (state.result !== null) return [];
     if (game.pieceMode) {
@@ -2318,6 +2350,18 @@ PLAY_ENGINE_JS = r"""
         }
         acts = dropActs.concat(acts);
       }
+    }
+    if (game.chainCapture && state.chainCell !== undefined && state.chainCell !== null && state.chainCell >= 0) {
+      var chainNow = Number(state.chainCell);
+      var filteredChain = [];
+      for (var fci = 0; fci < acts.length; fci++) {
+        var ca = acts[fci];
+        if (ca >= game.N && ca < game.swapAction) {
+          var cs = Math.floor((ca - game.N) / game.N);
+          if (cs === chainNow && classicMoveCaptures(game, state, ca)) filteredChain.push(ca);
+        }
+      }
+      acts = filteredChain;
     }
     if (game.actionPoints > 1 && (state.actionsLeft || 0) < game.actionPoints) {
       acts = acts.concat([game.swapAction]);
@@ -2392,13 +2436,15 @@ PLAY_ENGINE_JS = r"""
     var board = initialBoard(game);
     var cr0 = game.reserveEnabled ? game.reserveInitial[0] : 0;
     var cr1 = game.reserveEnabled ? game.reserveInitial[1] : 0;
+    var initHistoryKey = game.chainCapture ? positionKey(board, 0, null, null, null, null, -1)
+      : (game.reserveEnabled ? positionKey(board, 0, null, null, cr0, cr1)
+      : (game.rs.mode === "tempo" ? positionKey(board, 0, null, 0)
+      : (game.actionPoints > 1 ? positionKey(board, 0, game.actionPoints) : positionKey(board, 0))));
     var state = {
       board: board, turn: 0, ply: 0, result: null,
-      history: [game.reserveEnabled ? positionKey(board, 0, null, null, cr0, cr1)
-        : (game.rs.mode === "tempo" ? positionKey(board, 0, null, 0)
-        : (game.actionPoints > 1 ? positionKey(board, 0, game.actionPoints) : positionKey(board, 0)))],
+      history: [initHistoryKey],
       passes: 0, actionsLeft: game.actionPoints > 1 ? game.actionPoints : 0,
-      phase: 0, phasePlies: 0, tempoStage: 0, reserve0: cr0, reserve1: cr1,
+      phase: 0, phasePlies: 0, tempoStage: 0, reserve0: cr0, reserve1: cr1, chainCell: -1,
       lastMove: null, lastAction: null, lastAffected: [],
       lastFlips: 0, lastRemoved: 0, winningCells: []
     };
@@ -2855,10 +2901,29 @@ PLAY_ENGINE_JS = r"""
         nextActionsLeft = game.actionPoints;
       }
     }
+    var oppCountAfterC = 0;
+    for (var oac = 0; oac < N; oac++) if (b[oac] === oppStone) oppCountAfterC++;
+    var nextChain = -1;
+    if (
+      game.chainCapture && action >= N && action < game.swapAction &&
+      oppCountAfterC < oppCountBeforeC
+    ) {
+      var chainProbe = {
+        board: b, turn: mover, ply: ply, result: null, history: [], passes: 0,
+        actionsLeft: nextActionsLeft, reserve0: reserve0, reserve1: reserve1,
+        chainCell: dest
+      };
+      if (legalActions(game, chainProbe).length > 0) {
+        nextTurn = mover;
+        nextActionsLeft = 0;
+        nextChain = dest;
+      }
+    }
     var history = state.history.concat([
-      game.reserveEnabled ? positionKey(b, nextTurn, null, null, reserve0, reserve1)
+      game.chainCapture ? positionKey(b, nextTurn, null, null, null, null, nextChain)
+        : (game.reserveEnabled ? positionKey(b, nextTurn, null, null, reserve0, reserve1)
         : (game.rs.mode === "tempo" ? positionKey(b, nextTurn, null, nextTempoStage)
-        : (game.actionPoints > 1 ? positionKey(b, nextTurn, nextActionsLeft) : positionKey(b, nextTurn)))
+        : (game.actionPoints > 1 ? positionKey(b, nextTurn, nextActionsLeft) : positionKey(b, nextTurn))))
     ]);
     var result = null;
     var winCells = [];
@@ -2873,7 +2938,7 @@ PLAY_ENGINE_JS = r"""
       var key = history[history.length - 1];
       var rep = countOccurrences(history, key) >= 3;
       if (isScoreWinType(game.rs.win_type)) {
-        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage, reserve0: reserve0, reserve1: reserve1 };
+        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage, reserve0: reserve0, reserve1: reserve1, chainCell: nextChain };
         if (full || ply >= game.maxTurns || rep || legalActions(game, probeM).length === 0) {
           result = majorityWinner(game, b);
         }
@@ -2881,7 +2946,7 @@ PLAY_ENGINE_JS = r"""
         if (ply >= game.maxTurns || rep) {
           result = "draw";
         } else {
-          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage, reserve0: reserve0, reserve1: reserve1 };
+          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage, reserve0: reserve0, reserve1: reserve1, chainCell: nextChain };
           if (legalActions(game, probe).length === 0) {
             if (full && !game.hasMovement) result = "draw";
             else result = mover;
@@ -2889,15 +2954,13 @@ PLAY_ENGINE_JS = r"""
         }
       }
     }
-    var oppCountAfterC = 0;
-    for (var oac = 0; oac < N; oac++) if (b[oac] === oppStone) oppCountAfterC++;
     var outC = {
       board: b, turn: nextTurn, ply: ply, result: result, history: history,
       passes: state.passes || 0,
       actionsLeft: result === null ? (game.actionPoints > 1 ? nextActionsLeft : 0) : 0,
       phase: state.phase || 0, phasePlies: state.phasePlies || 0,
       tempoStage: result === null ? nextTempoStage : 0,
-      reserve0: reserve0, reserve1: reserve1,
+      reserve0: reserve0, reserve1: reserve1, chainCell: result === null ? nextChain : -1,
       lastMove: action === game.swapAction ? null : dest,
       lastAction: action, lastAffected: affected,
       lastFlips: flips, lastRemoved: removed,
@@ -3176,6 +3239,9 @@ PLAY_MODEL_JS = r"""
       var oppR = turn === 0 ? Number(state.reserve1 || 0) : Number(state.reserve0 || 0);
       scalars[idx++] = ownR / rDenom;
       scalars[idx++] = oppR / rDenom;
+    }
+    if (info.chain_capture) {
+      scalars[idx++] = Number(state.chainCell || -1) >= 0 ? 1 : 0;
     }
     if (info.topology && info.topology !== "square") {
       scalars[idx++] = info.topology === "hex" ? 1 : 0;

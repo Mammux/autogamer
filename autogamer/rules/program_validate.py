@@ -609,6 +609,24 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 errs.append("reserve is not supported with phases")
     elif "reserve" in setup:
         errs.append("reserve must be an object")
+    if "chain_capture" in setup:
+        if not isinstance(setup.get("chain_capture"), bool):
+            errs.append("chain_capture must be a boolean")
+        elif setup.get("chain_capture"):
+            if mode not in ("move", "both"):
+                errs.append("chain_capture requires classic mode=move or mode=both")
+            if mode in ("go", "pieces"):
+                errs.append("chain_capture is only supported in classic mode")
+            if any(spec.get("movement") is None or spec.get("capture") is None for spec in (s0_pre, s1_pre)):
+                errs.append("chain_capture requires movement and capture for both players")
+            if action_points > 1:
+                errs.append("chain_capture is not supported with action_points")
+            if setup.get("pie_rule"):
+                errs.append("chain_capture is not supported with pie_rule")
+            if isinstance(setup.get("reserve"), dict):
+                errs.append("chain_capture is not supported with reserve")
+            if phases:
+                errs.append("chain_capture is not supported with phases")
     if errs:
         return errs
 

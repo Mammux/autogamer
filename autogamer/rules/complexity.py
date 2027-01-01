@@ -48,6 +48,9 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
         if setup["reserve"].get("capture_to_reserve"):
             score += 1
             features.append("capture_to_reserve")
+    if setup.get("chain_capture"):
+        score += 1
+        features.append("chain_capture")
     if blocked:
         score += 1
         features.append("blocked")

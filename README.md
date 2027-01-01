@@ -184,6 +184,13 @@ Additional objective/gameplay modules:
   Captures can add removed opponent stones/pieces to the capturer's reserve. Reserve counts are
   part of position keys, learner scalar features and JS/play-page state; reserve is incompatible
   with Go, pie rule, action points, classic phases and piece royal_check.
+- **Multi-capture chains** (`setup.chain_capture = true`): classic move/both games with movement
+  and capture for both players force continuation after a capturing move. If the moved stone has
+  another legal capture from its destination, the mover keeps the turn and legal actions are
+  restricted to those capturing continuations (`State.chain_cell`); when no continuation exists the
+  turn passes normally. Chain state is part of position keys and learner scalar features, mirrored
+  in JS/play page, and incompatible with Go/pieces, action points, pie rule, reserve, phases and
+  tempo.
 - **Phased objectives** (`setup.phases` + per-player `phase_objectives`): each phase has its own
   immediate objective; phases advance after a number of actions, after a capture, or via a trigger
   expression. Phased programs are supported in classic and piece modes.
@@ -259,13 +266,14 @@ Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_
 `place_or_move_4x4`, `race_5x5`, `checker_war_4x4`, `unequal_lines_5x5` (X needs 4, O needs 5),
 `directional_lines_5x5` (X needs horizontal, O vertical), `connect_5x5` (connection game: X links
 top-bottom, O links left-right), `tempo_4x4` (per-turn place-then-move tempo), `hex_lines_4x4`,
-`hex_connect_5x5`, `graph_connect_3x3` (hex/graph frontier builtins), `simple_chess` (fixed
-piece-mode variant), and `mini_go_7x7` (fixed Go-mode variant). The last two are excluded from
-`default_builtin_names()` and from the default benchmark (`benchmark --include-pieces` includes
-special-rule builtins), but default search seeds them via `SearchConfig.frontier_builtins`
-(alongside the new hex/graph/tempo builtins) so Go/piece/hex/graph frontier mechanics are
-explored from the start; search mutations can also convert classic rulesets into piece/Go
-families and topology variants.
+`hex_connect_5x5`, `graph_connect_3x3`, `graph_race_3x3`, `drop_duel_4x4`,
+`chain_capture_4x4` (frontier wave-2 classic seeds), `hex_chess_4x4` (hex piece-mode variant),
+`simple_chess` (fixed piece-mode variant), and `mini_go_7x7` (fixed Go-mode variant). The piece/Go
+builtins are excluded from `default_builtin_names()` and from the default benchmark
+(`benchmark --include-pieces` includes special-rule builtins), but default search seeds them via
+`SearchConfig.frontier_builtins` (alongside the new hex/graph/tempo/drop/chain classic seeds) so
+Go/piece/hex/graph/frontier mechanics are explored from the start; search mutations can also
+convert classic rulesets into piece/Go families and topology variants.
 
 ### Rule program, native engine and bytecode VM
 
