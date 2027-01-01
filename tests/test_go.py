@@ -60,6 +60,37 @@ def test_mini_go_ruleset_schema_and_validation():
     assert validate_program_playable(prog, playouts=3, seed=0)[0] is True
 
 
+def test_misere_go_is_rejected_and_misere_is_visible_in_summary_and_rules():
+    prog = _go(
+        4, 3, win_type="majority", misere=True, komi=0.5,
+        passes_to_end=3, max_turns=24,
+    )
+    errs = structural_program_errors(prog)
+    assert any("misere Go objectives are not supported" in e for e in errs)
+    assert validate_program_playable(prog, playouts=2, seed=0)[0] is False
+    # the same Go majority setup without misere remains valid
+    normal = _go(
+        4, 3, win_type="majority", misere=False, komi=0.5,
+        passes_to_end=3, max_turns=24,
+    )
+    assert structural_program_errors(normal) == []
+    # summary and play-page rules make misere visible without opening the program
+    from autogamer.play_page import render_play_page
+
+    summary = program_summary(prog)
+    assert "misere" in summary.lower()
+    rec = {
+        "program_hash": program_hash(prog),
+        "program": prog,
+        "summary": summary,
+        "valid": True,
+    }
+    text = render_play_page(rec, run_name="demo")
+    assert "FEWER stones" in text
+    assert "Misère:" in text
+    assert "lower final score wins" in text
+
+
 def test_go_capture_groups_and_suicide():
     c = compile_rules(BUILTINS["mini_go_7x7"])
     # 7x7: single white stone at 24 is surrounded by black at 17,23,31; black plays 25

@@ -174,6 +174,8 @@ def program_summary(program: dict[str, Any]) -> str:
 
     if mode == "go":
         obj_bits = "" if win_type == "area" else f" objective={win_type}"
+        if bool(s0.get("misere", False)):
+            obj_bits += " misere"
         topo_bit = (
             f" topology={str(board.get('topology', 'square'))}"
             if str(board.get("topology", "square")) != "square"

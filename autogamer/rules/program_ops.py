@@ -676,6 +676,8 @@ def _op_group_diagonal(base, rng):
 
 
 def _op_misere(base, rng):
+    if _family(base) == "go":
+        return None
     specs = base["players"]
     wt = specs[0].get("win_type")
     if wt in ("connect", "expr", "royal", "area"):
@@ -989,7 +991,7 @@ def _go_objective_fields(rs: BoardCtx, wt: str, rng: np.random.Generator) -> dic
             "k": k,
             "directions": sorted(set(dirs)),
             "group_diagonal": False,
-            "misere": bool(rng.random() < 0.15),
+            "misere": False,
             "placement": None,
             "movement": None,
             "capture": None,
@@ -1003,7 +1005,7 @@ def _go_objective_fields(rs: BoardCtx, wt: str, rng: np.random.Generator) -> dic
             "k": k,
             "directions": [],
             "group_diagonal": bool(rng.integers(2)),
-            "misere": bool(rng.random() < 0.15),
+            "misere": False,
             "placement": None,
             "movement": None,
             "capture": None,
@@ -1014,7 +1016,7 @@ def _go_objective_fields(rs: BoardCtx, wt: str, rng: np.random.Generator) -> dic
             "k": 0,
             "directions": [],
             "group_diagonal": False,
-            "misere": bool(rng.random() < 0.2),
+            "misere": False,
             "placement": None,
             "movement": None,
             "capture": None,
