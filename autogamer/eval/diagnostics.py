@@ -26,7 +26,7 @@ from autogamer.engine.game import (
 from autogamer.rules.expr import primitive_names
 from autogamer.rules.program import piece_royal_attacked, piece_royal_count
 
-TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie", "promotion", "displacement", "resources", "goal", "territory")
+TRACKED_MECHANISMS = ("placement", "movement", "capture", "pie", "promotion", "displacement", "resources", "reserve", "chain_capture", "goal", "territory")
 
 
 def declared_mechanisms(compiled: CompiledRules) -> list[str]:
@@ -59,6 +59,8 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
             mechs.append("displacement")
         if any(piece.get("cooldown") or piece.get("max_uses") for piece in pieces):
             mechs.append("resources")
+        if getattr(compiled, "reserve_enabled", False):
+            mechs.append("reserve")
         if any(spec.win_type == "goal" for spec in compiled.specs):
             mechs.append("goal")
         if any(spec.win_type == "territory" for spec in compiled.specs):
@@ -71,6 +73,10 @@ def declared_mechanisms(compiled: CompiledRules) -> list[str]:
         mechs.append("movement")
     if any(spec.capture is not None for spec in specs):
         mechs.append("capture")
+    if getattr(compiled, "reserve_enabled", False):
+        mechs.append("reserve")
+    if getattr(compiled, "chain_capture", False):
+        mechs.append("chain_capture")
     if compiled.pie_rule:
         mechs.append("pie")
     if any(spec.win_type == "goal" for spec in compiled.specs):
@@ -157,6 +163,8 @@ def analyze_utilization(
         "promotion": 0,
         "displacement": 0,
         "resources": 0,
+        "reserve": 0,
+        "chain_capture": 0,
         "goal": 0,
         "territory": 0,
     }
@@ -213,6 +221,10 @@ def analyze_utilization(
                     reachable["movement"] = True
                 if "swap" in kinds:
                     reachable["pie"] = True
+                if getattr(compiled, "reserve_enabled", False) and any(
+                    int(x) < compiled.n for x in legal
+                ):
+                    reachable["reserve"] = True
                 if (
                     "capture" in declared
                     and not reachable["capture"]
@@ -243,7 +255,9 @@ def analyze_utilization(
             except Exception as exc:  # defensive: count sequence up to failure
                 error = f"{type(exc).__name__}: {exc}"
                 break
-            if kind == "place":
+            if getattr(compiled, "reserve_enabled", False) and int(a) < compiled.n:
+                exercised_counts["reserve"] += 1
+            elif kind == "place":
                 exercised_counts["placement"] += 1
             elif kind == "move":
                 exercised_counts["movement"] += 1
@@ -335,6 +349,17 @@ def analyze_utilization(
                 or getattr(st, "resources1", ()) != getattr(nxt, "resources1", ())
             ):
                 exercised_counts["resources"] += 1
+            if getattr(compiled, "reserve_enabled", False) and (
+                getattr(st, "reserve0", 0) != getattr(nxt, "reserve0", 0)
+                or getattr(st, "reserve1", 0) != getattr(nxt, "reserve1", 0)
+            ) and not (int(a) < compiled.n):
+                exercised_counts["reserve"] += 1
+            if getattr(compiled, "chain_capture", False):
+                if int(getattr(nxt, "chain_cell", -1)) >= 0:
+                    reachable["chain_capture"] = True
+                    exercised_counts["chain_capture"] += 1
+                elif int(getattr(st, "chain_cell", -1)) >= 0:
+                    exercised_counts["chain_capture"] += 1
             st = nxt
         if error:
             break

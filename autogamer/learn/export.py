@@ -84,6 +84,9 @@ def play_model_features(program: dict[str, Any]) -> dict[str, Any]:
         "action_points": int(getattr(compiled, "action_points", 1) or 1),
         "phase_count": int(getattr(compiled, "phase_count", 1) or 1),
         "tempo_mode": str(getattr(compiled, "mode", "")) == "tempo",
+        "reserve": bool(getattr(compiled, "reserve_enabled", False)),
+        "reserve_initial": [int(v) for v in getattr(compiled, "reserve_initial", (0, 0))],
+        "chain_capture": bool(getattr(compiled, "chain_capture", False)),
         "max_turns": int(compiled.max_turns),
     }
 

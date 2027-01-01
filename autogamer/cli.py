@@ -15,6 +15,10 @@ import torch
 from autogamer import __version__
 from autogamer.audit import audit_run, format_audit
 from autogamer.engine import compile_rules
+from autogamer.eval.calibration import (
+    DEFAULT_CONFIRM_THRESHOLD,
+    DEFAULT_VERIFY_SPECIAL_THRESHOLD,
+)
 from autogamer.eval.evaluate import (
     EvalConfig,
     evaluate_program,
@@ -29,6 +33,7 @@ from autogamer.human_ratings import calibrate_weights
 from autogamer.learn.device import describe_device, device_rows, resolve_device
 from autogamer.play_page import generate_play_page
 from autogamer.report import (
+    format_benchmark_markdown,
     format_game,
     format_record,
     format_show_table,
@@ -256,9 +261,12 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     if args.out:
         os.makedirs(args.out, exist_ok=True)
         path = os.path.join(args.out, f"benchmark-{args.fidelity}.json")
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(records, f)
-        print(f"saved benchmark: {path}", file=sys.stderr)
+        md_path = os.path.join(args.out, f"benchmark-{args.fidelity}.md")
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write(format_benchmark_markdown(records) + "\n")
+        print(f"saved benchmark: {path} and {md_path}", file=sys.stderr)
     return 0
 
 
@@ -310,6 +318,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
     cfg.go_full_config = go_config("full", seed_base=full_seed)
     cfg.piece_proxy_config = piece_config("proxy", seed_base=args.seed)
     cfg.piece_full_config = piece_config("full", seed_base=full_seed)
+    confirm_seed = int(args.seed) + 2000
+    cfg.confirm_config = verify_config(seed_base=confirm_seed)
     for profile in (
         cfg.proxy_config,
         cfg.full_config,
@@ -317,6 +327,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.go_full_config,
         cfg.piece_proxy_config,
         cfg.piece_full_config,
+        cfg.confirm_config,
     ):
         _apply_training_options(profile, args)
         _apply_model_options(profile, args)
@@ -361,6 +372,11 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.verify_top = max(0, int(args.verify_top))
     if getattr(args, "verify_top_threshold", None) is not None:
         cfg.verify_top_threshold = float(args.verify_top_threshold)
+    cfg.confirm_in_loop = not bool(getattr(args, "no_confirm_in_loop", False))
+    if getattr(args, "confirm_threshold", None) is not None:
+        cfg.confirm_threshold = float(args.confirm_threshold)
+    if getattr(args, "confirm_archive_top", None) is not None:
+        cfg.confirm_archive_top = max(1, int(args.confirm_archive_top))
     if getattr(args, "promote_batch", None) is not None:
         cfg.promote_batch = max(1, int(args.promote_batch))
     if getattr(args, "no_cohort_promotion", False):
@@ -393,8 +409,22 @@ def _cmd_search(args: argparse.Namespace) -> int:
           f"{result['new_evaluations'].get('cache_hits', 0)} cache hits, "
           f"archive bins={result['archive_bins']}")
     store = RunStore(out_dir)
-    top = store.top(args.top, fidelity="full")
-    print(format_show_table(top))
+    verified_map = {
+        r["program_hash"]: r
+        for r in store.records(fidelity="verified", valid_only=True)
+    }
+    ranked = []
+    for r in store.records(fidelity="full", valid_only=True):
+        h_r = str(r.get("program_hash") or "")
+        if h_r in verified_map:
+            ranked.append(verified_map[h_r])
+            continue
+        status = str((r.get("confirmation") or {}).get("status", ""))
+        if status in ("pending", "failed", "unconfirmed"):
+            continue
+        ranked.append(r)
+    ranked.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
+    print(format_show_table(ranked[: args.top], verified=verified_map or None))
     store.close()
     auto_verified = result.get("auto_verified") or []
     if auto_verified:
@@ -819,8 +849,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="auto-verify this many top high-scoring piece/Go full results after search (default 1; 0 disables)",
     )
     sp.add_argument(
-        "--verify-special-threshold", type=float, default=0.75,
-        help="minimum full score for auto-verification of special-family finalists (default 0.75)",
+        "--verify-special-threshold", type=float, default=DEFAULT_VERIFY_SPECIAL_THRESHOLD,
+        help=f"minimum full score for auto-verification of special-family finalists (default {DEFAULT_VERIFY_SPECIAL_THRESHOLD})",
     )
     sp.add_argument(
         "--verify-top", type=int, default=1,
@@ -829,6 +859,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--verify-top-threshold", type=float, default=0.0,
         help="minimum full score for top-result auto-verification (default 0.0)",
+    )
+    sp.add_argument(
+        "--no-confirm-in-loop", action="store_true",
+        help="disable in-loop held-out confirmation of high/top-archive full results",
+    )
+    sp.add_argument(
+        "--confirm-threshold", type=float, default=None,
+        help=f"minimum full score that triggers in-loop confirmation (default {DEFAULT_CONFIRM_THRESHOLD})",
+    )
+    sp.add_argument(
+        "--confirm-archive-top", type=int, default=None,
+        help="full results that would enter this top archive rank are confirmed (default 5)",
     )
     sp.add_argument(
         "--promote-batch", type=int, default=None,

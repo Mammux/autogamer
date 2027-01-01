@@ -482,6 +482,18 @@ def canonical_program(program: dict[str, Any]) -> dict[str, Any]:
             sorted({int(c) for c in (region or [])})
             for region in setup["regions"]
         )
+    if "chain_capture" in setup:
+        setup["chain_capture"] = bool(setup.get("chain_capture"))
+    if isinstance(setup.get("reserve"), dict):
+        res = dict(setup["reserve"])
+        init = list(res.get("initial") or [0, 0])
+        while len(init) < 2:
+            init.append(0)
+        res["initial"] = [int(init[0]), int(init[1])]
+        res["capture_to_reserve"] = bool(res.get("capture_to_reserve", False))
+        if res.get("piece") is not None:
+            res["piece"] = str(res["piece"])
+        setup["reserve"] = res
     p["setup"] = setup
     players = p.get("players") or []
     for spec in players:

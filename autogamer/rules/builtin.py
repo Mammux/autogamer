@@ -115,6 +115,28 @@ def _classic(
     )
 
 
+def _hex_chess_4x4() -> dict[str, Any]:
+    hex_dirs = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1))
+    pieces = [
+        piece_def("K", (move_pattern(steps=hex_dirs),), royal=True),
+        piece_def("R", (move_pattern(rays=hex_dirs),)),
+    ]
+    return build_program(
+        width=4,
+        height=4,
+        topology="hex",
+        mode="pieces",
+        win_type="royal",
+        placement=None,
+        movement=None,
+        capture=None,
+        pieces=pieces,
+        initial_pieces=((0, 0, "K"), (0, 5, "R"), (1, 15, "K"), (1, 10, "R")),
+        max_turns=64,
+        repetition_limit=None,
+    )
+
+
 def _graph_connect_3x3() -> dict[str, Any]:
     edges = [
         (0, 1), (1, 2), (0, 3), (3, 6), (6, 7), (7, 8), (2, 5), (5, 8),
@@ -138,6 +160,28 @@ def _graph_connect_3x3() -> dict[str, Any]:
             win_type="connect", placement="any",
             connect_from=(0, 3, 6), connect_to=(2, 5, 8),
         ),
+    )
+
+
+def _graph_race_3x3() -> dict[str, Any]:
+    edges = [
+        (0, 1), (1, 2), (0, 3), (3, 6), (6, 7), (7, 8), (2, 5), (5, 8),
+        (1, 4), (4, 7), (3, 4), (4, 5),
+    ]
+    return build_program(
+        width=3,
+        height=3,
+        topology="graph",
+        edges=edges,
+        win_type="line",
+        k=3,
+        directions=(),
+        mode="both",
+        placement="any",
+        movement="step",
+        capture="replacement",
+        initial="corners",
+        max_turns=32,
     )
 
 
@@ -214,6 +258,34 @@ BUILTINS: dict[str, dict[str, Any]] = {
         capture="flip",
         max_turns=64,
     ),
+    "chain_capture_4x4": build_program(
+        width=4,
+        height=4,
+        win_type="line",
+        k=4,
+        directions=("h", "v"),
+        mode="move",
+        placement=None,
+        movement="king",
+        capture="replacement",
+        initial="checker",
+        max_turns=64,
+        chain_capture=True,
+    ),
+    "drop_duel_4x4": build_program(
+        width=4,
+        height=4,
+        win_type="line",
+        k=3,
+        directions=DIRECTIONS,
+        mode="both",
+        placement=None,
+        movement="step",
+        capture="replacement",
+        initial="corners",
+        max_turns=64,
+        reserve={"initial": [2, 2], "capture_to_reserve": True},
+    ),
     "hex_lines_4x4": _classic(
         4,
         4,
@@ -230,7 +302,9 @@ BUILTINS: dict[str, dict[str, Any]] = {
         placement="any",
         max_turns=50,
     ),
+    "hex_chess_4x4": _hex_chess_4x4(),
     "graph_connect_3x3": _graph_connect_3x3(),
+    "graph_race_3x3": _graph_race_3x3(),
     "simple_chess": _simple_chess(),
     "mini_go_7x7": _mini_go_7x7(),
 }

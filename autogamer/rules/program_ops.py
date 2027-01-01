@@ -168,8 +168,20 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
         board.pop("edges", None)
         return _finish(base)
     if family == "pieces":
-        return None
-    if setup.get("initial", "none") != "none":
+        if target != "hex":
+            return None
+        board["topology"] = "hex"
+        board.pop("edges", None)
+        for spec in specs:
+            if spec.get("win_type") == "line":
+                spec["directions"] = ["h", "d1", "d2"]
+                spec["k"] = max(3, min(int(spec.get("k", 3)), 4))
+            for po in spec.get("phase_objectives") or []:
+                if isinstance(po, dict) and po.get("win_type") == "line":
+                    po["directions"] = ["h", "d1", "d2"]
+                    po["k"] = max(3, min(int(po.get("k", 3)), 4))
+        return _finish(base)
+    if setup.get("initial", "none") != "none" and target != "graph":
         return None
     board["topology"] = target
     if target != "graph":
@@ -189,8 +201,8 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
             if wt == "line":
                 if unblocked < 3:
                     return None
-                spec["win_type"] = "group"
-                spec["k"] = max(3, min(int(spec.get("k", 3)), unblocked))
+                spec["win_type"] = "line"
+                spec["k"] = max(3, min(int(spec.get("k", 3)), 4, unblocked))
                 spec["directions"] = []
             if spec.get("movement") in ("slide", "queen"):
                 spec["movement"] = "step"
@@ -212,7 +224,8 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
                 dirs = [d for d in (po.get("directions") or []) if d in HEX_AXES]
                 po["directions"] = sorted(set(dirs)) if dirs else ["h"]
             elif target == "graph" and pwt == "line":
-                return None
+                po["k"] = max(3, min(int(po.get("k", 3)), 4, unblocked))
+                po["directions"] = []
             elif target == "graph" and pwt == "connect" and not po.get("connect_from"):
                 src, tgt = _boundary_terminals(board, pl_idx)
                 if not src or not tgt:
@@ -231,9 +244,12 @@ def _topology_adjust(base: dict[str, Any], target: str, rng: np.random.Generator
 
 def _op_topology(base, rng):
     board = base.get("board") or {}
-    if _family(base) == "pieces":
-        return None
     current = _board_topology(board)
+    if _family(base) == "pieces":
+        choices = [t for t in ("square", "hex") if t != current]
+        if not choices:
+            return None
+        return _topology_adjust(base, str(_pick(rng, choices)), rng)
     choices = [t for t in ("square", "hex", "graph", "hex", "graph") if t != current]
     target = _pick(rng, choices)
     return _topology_adjust(base, target, rng)
@@ -614,6 +630,8 @@ def _op_k(base, rng):
         return _op_win_type(base, rng)
     ctx = _board_ctx(base)
     hi = max(ctx.width, ctx.height) if wt == "line" else max(3, ctx.n_cells - len(ctx.blocked))
+    if wt == "line" and _board_topology(base.get("board") or {}) == "graph":
+        hi = min(hi, 4)
     current = int(specs[0].get("k", 3))
     choices = [k for k in range(3, hi + 1) if k != current]
     if not choices:
@@ -726,7 +744,7 @@ def _op_capture(base, rng):
 
 
 def _op_initial(base, rng):
-    if _board_topology(base.get("board") or {}) != "square":
+    if _board_topology(base.get("board") or {}) not in ("square", "graph"):
         return None
     setup = base["setup"]
     if setup.get("mode") == "place":
@@ -739,6 +757,85 @@ def _op_initial(base, rng):
     setup["initial"] = init
     if init != "none":
         setup["pie_rule"] = False
+    return _finish(base)
+
+
+def _op_reserve(base, rng):
+    family = _family(base)
+    if family == "go":
+        return None
+    setup = base["setup"]
+    specs = base["players"]
+    has = isinstance(setup.get("reserve"), dict)
+    if has:
+        res = dict(setup["reserve"])
+        action = int(rng.integers(4))
+        if action == 0:
+            setup.pop("reserve", None)
+            return _finish(base)
+        if action == 1:
+            res["capture_to_reserve"] = not bool(res.get("capture_to_reserve", False))
+            setup["reserve"] = res
+            return _finish(base)
+        counts = list(res.get("initial") or [0, 0])
+        while len(counts) < 2:
+            counts.append(0)
+        if action == 2:
+            idx = int(rng.integers(2))
+            choices = [v for v in range(0, 5) if v != int(counts[idx])]
+            if choices:
+                counts[idx] = int(_pick(rng, choices))
+            res["initial"] = [int(counts[0]), int(counts[1])]
+            setup["reserve"] = res
+            return _finish(base)
+        setup.pop("reserve", None)
+        return _finish(base)
+    if family == "pieces":
+        pieces = setup.get("pieces") or []
+        if not pieces:
+            return None
+        if int(setup.get("action_points", 1) or 1) > 1 or setup.get("royal_check"):
+            return None
+        setup["reserve"] = {
+            "initial": [int(rng.integers(1, 3)), int(rng.integers(1, 3))],
+            "capture_to_reserve": bool(rng.integers(2)),
+            "piece": str(_pick(rng, [str(p.get("id", "")) for p in pieces])),
+        }
+        return _finish(base)
+    if setup.get("mode") not in ("move", "both"):
+        return None
+    if any(s.get("placement") is not None for s in specs):
+        return None
+    if any(s.get("movement") is None for s in specs):
+        return None
+    if setup.get("initial", "none") == "none":
+        return None
+    if int(setup.get("action_points", 1) or 1) > 1 or setup.get("pie_rule") or setup.get("phases"):
+        return None
+    setup["reserve"] = {
+        "initial": [int(rng.integers(1, 3)), int(rng.integers(1, 3))],
+        "capture_to_reserve": bool(rng.integers(2)),
+    }
+    return _finish(base)
+
+
+def _op_chain_capture(base, rng):
+    if _family(base) != "classic":
+        return None
+    setup = base["setup"]
+    if setup.get("chain_capture"):
+        setup.pop("chain_capture", None)
+        return _finish(base)
+    specs = base["players"]
+    if setup.get("mode") not in ("move", "both"):
+        return None
+    if any(s.get("movement") is None or s.get("capture") is None for s in specs):
+        return None
+    if int(setup.get("action_points", 1) or 1) > 1:
+        return None
+    if setup.get("pie_rule") or setup.get("phases") or isinstance(setup.get("reserve"), dict):
+        return None
+    setup["chain_capture"] = True
     return _finish(base)
 
 
@@ -2146,6 +2243,7 @@ def _operators_for(program):
             ("objective_expr", 0.8, _op_piece_expr),
             ("asymmetric", 0.6, _op_asymmetric),
             ("check_toggle", 0.8, _op_check_toggle),
+            ("reserve", 0.7, _op_reserve),
             ("macro_pieces", 0.35, _op_macro_pieces),
         ]
     else:
@@ -2163,6 +2261,8 @@ def _operators_for(program):
             ("group_diagonal", 0.4, _op_group_diagonal),
             ("asymmetric", 1.4, _op_asymmetric),
             ("objective_expr", 1.0, _op_objective_expr),
+            ("reserve", 0.5, _op_reserve),
+            ("chain_capture", 0.45, _op_chain_capture),
             ("check_toggle", 0.0, _op_check_toggle),
             ("macro_classic", 0.35, _op_macro_classic),
         ]

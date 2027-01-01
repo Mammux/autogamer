@@ -163,20 +163,115 @@ def test_graph_engine_connect_group_go_and_js_parity():
     assert list(s[0, -2:]) == [0.0, 1.0]
 
 
+def test_graph_line_race_and_capture_engine_js_parity():
+    gl = build_program(
+        width=3, height=3, topology="graph", edges=_edge_set(), win_type="line",
+        k=3, directions=(), mode="place", max_turns=18,
+    )
+    c = compile_rules(gl)
+    st = initial_state(c)
+    # X builds the graph path 0-1-4 while O plays elsewhere
+    for a in (0, 3, 1, 6, 4):
+        st = step(c, st, a)
+    assert st.result == 0
+    _assert_js_matches(c, _js_state(gl, [0, 3, 1, 6, 4]), st)
+
+    race = BUILTINS["graph_race_3x3"]
+    assert structural_program_errors(race) == []
+    cr = compile_rules(race)
+    str0 = initial_state(cr)
+    assert str0.p0 & (1 << 0) and str0.p1 & (1 << 8)
+    acts = legal_actions(cr, str0)
+    assert 0 in acts or 1 in acts  # placement / drop-style place actions
+    assert 9 + 0 * 9 + 1 in acts and 9 + 0 * 9 + 3 in acts  # initial corner moves
+    seq = [9 + 0 * 9 + 1, 9 + 8 * 9 + 5, 9 + 1 * 9 + 4, 9 + 5 * 9 + 4]
+    st = str0
+    for a in seq:
+        assert a in legal_actions(cr, st)
+        st = step(cr, st, a)
+    # O's replacement capture removed X's stone on cell 4
+    assert st.p1 & (1 << 4)
+    assert not (st.p0 & (1 << 4))
+    _assert_js_matches(cr, _js_state(race, seq), st)
+    assert "3-path" in program_summary(race)
+    assert "graph_line" in record_features({"program": race})
+
+
+def test_hex_piece_mode_engine_js_and_mutations():
+    prog = BUILTINS["hex_chess_4x4"]
+    assert structural_program_errors(prog) == []
+    assert "topology=hex" in program_summary(prog)
+    c = compile_rules(prog)
+    assert c.topology == "hex" and c.piece_mode
+    st = initial_state(c)
+    assert st.result == -1
+    seq = []
+    for _ in range(4):
+        acts = legal_actions(c, st)
+        a = sorted(acts)[0]
+        seq.append(a)
+        st = step(c, st, a)
+    _assert_js_matches(c, _js_state(prog, seq), st)
+    # piece features retain channel layout and add the topology scalar pair
+    assert feature_shapes(c)[1] == 3 + 17 + 2
+    # hex line piece objective validates and detects a hex path
+    linep = build_program(
+        width=4, height=4, topology="hex", mode="pieces", win_type="line",
+        k=3, directions=("h", "d1", "d2"), placement=None, movement=None,
+        capture=None, pieces=(piece_def("K", (move_pattern(steps=((1, 0),)),), royal=True),),
+        initial_pieces=((0, 0, "K"), (1, 15, "K")), max_turns=64, repetition_limit=None,
+    )
+    assert structural_program_errors(linep) == []
+    # graph pieces remain unsupported
+    assert any(
+        "square/hex" in e
+        for e in structural_program_errors(
+            build_program(
+                width=3, height=3, topology="graph", edges=_edge_set(), mode="pieces",
+                win_type="royal", placement=None, movement=None, capture=None,
+                pieces=(piece_def("K", (move_pattern(steps=((1, 0),)),), royal=True),),
+                initial_pieces=((0, 0, "K"), (1, 8, "K")), max_turns=32,
+                repetition_limit=None,
+            )
+        )
+    )
+    # topology mutation converts piece programs between square and hex
+    for seed in range(20):
+        cand = _op_topology(_base_of(prog), np.random.default_rng(seed))
+        if cand is not None:
+            assert structural_program_errors(cand) == []
+            assert cand["board"].get("topology") in (None, "square", "hex")
+            break
+    else:
+        pytest.fail("expected a valid piece topology mutation")
+
+
 def test_graph_validation_restrictions():
     edges = _edge_set()
-    # line objective deferred on graph
+    # graph line objectives are simple paths along explicit edges
+    gl = build_program(
+        width=3, height=3, topology="graph", edges=edges, win_type="line",
+        k=3, directions=(), mode="place", max_turns=18,
+    )
+    assert structural_program_errors(gl) == []
     assert any(
-        "line objective is not supported on graph" in e
+        "graph line k must be <= 4" in e
         for e in structural_program_errors(
             build_program(width=3, height=3, topology="graph", edges=edges,
-                          win_type="line", k=3, directions=("h",), mode="place", max_turns=18)
+                          win_type="line", k=5, directions=(), mode="place", max_turns=18)
         )
     )
     assert structural_program_errors(
         build_program(width=3, height=3, topology="graph", edges=edges, win_type="majority",
                       mode="move", movement="slide", initial="none", max_turns=18)
     )
+    # graph initial setups and step/replacement movement are supported
+    race = build_program(
+        width=3, height=3, topology="graph", edges=edges, win_type="line", k=3,
+        directions=(), mode="move", placement=None, movement="step",
+        capture="replacement", initial="corners", max_turns=32,
+    )
+    assert structural_program_errors(race) == []
     assert structural_program_errors(
         build_program(width=3, height=3, topology="graph", edges=edges, win_type="majority",
                       mode="place", placement="gravity", max_turns=18)

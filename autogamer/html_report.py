@@ -8,6 +8,7 @@ import os
 from datetime import datetime
 from typing import Any
 
+from autogamer.eval.calibration import DEFAULT_INTERESTING_THRESHOLD
 from autogamer.eval.evaluate import DEFAULT_WEIGHTS
 from autogamer.search.store import RunStore
 
@@ -381,6 +382,17 @@ def _facts(rec: dict[str, Any], verified_rec: dict[str, Any] | None = None) -> s
                 f"rank {v.get('full_rank', '?')} → {v.get('verified_rank', '?')}",
             )
         )
+    cal = rec.get("calibration") or {}
+    if cal:
+        facts.append(
+            (
+                "Calibration",
+                f"v{cal.get('version', rec.get('calibration_version', '?'))} · "
+                f"{cal.get('family', 'classic')} reliability "
+                f"{float(cal.get('family_reliability', 1.0)):.2f} · "
+                f"planning weight {float(cal.get('planning_weight', 0.0)):.2f}",
+            )
+        )
     return "".join(
         f'<div class="fact"><span>{_esc(label)}</span><strong>{_esc(value)}</strong></div>'
         for label, value in facts
@@ -522,7 +534,9 @@ def render_report(
     generated_at = generated_at or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     first_cfg = (records[0].get("config") or {}) if records else {}
     weights = _weights_from_record(records[0] if records else None)
-    threshold = float(first_cfg.get("interesting_threshold", 0.58))
+    threshold = float(
+        first_cfg.get("interesting_threshold", DEFAULT_INTERESTING_THRESHOLD)
+    )
     depth_gain = float(first_cfg.get("depth_min_gain", 35.0))
     defs = _definitions(depth_gain)
 
@@ -667,12 +681,24 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
     store = RunStore(run_dir)
     try:
         full_valid = store.records(fidelity="full", valid_only=True)
-        full_valid.sort(
+        verified_records = store.records(fidelity="verified", valid_only=True)
+        verified_map = {r.get("program_hash", ""): r for r in verified_records}
+        effective: list[dict[str, Any]] = []
+        for r in full_valid:
+            h = str(r.get("program_hash", ""))
+            if h in verified_map:
+                effective.append(verified_map[h])
+                continue
+            status = str((r.get("confirmation") or {}).get("status", ""))
+            if status in ("pending", "failed", "unconfirmed"):
+                continue
+            effective.append(r)
+        effective.sort(
             key=lambda r: (float(r.get("score", 0.0)), str(r.get("program_hash", ""))),
             reverse=True,
         )
-        if full_valid:
-            source = full_valid
+        if effective:
+            source = effective
             showing_proxy = False
         else:
             proxy_valid = store.records(fidelity="proxy", valid_only=True)
@@ -688,13 +714,11 @@ def generate_report(run_dir: str, out_path: str | None = None, top: int = 10) ->
             "proxy": store.count("proxy"),
             "full": store.count("full"),
             "valid_full": len(full_valid),
-            "interesting": sum(1 for r in full_valid if r.get("interesting")),
+            "interesting": sum(1 for r in effective if r.get("interesting")),
             "top_score": float(records[0].get("score", 0.0)) if records else 0.0,
             "showing_proxy": showing_proxy and bool(records),
         }
         lineages = {r.get("program_hash", ""): store.lineage(r.get("program_hash", "")) for r in records}
-        verified_records = store.records(fidelity="verified", valid_only=True)
-        verified_map = {r.get("program_hash", ""): r for r in verified_records}
         verification_meta = store.get_meta("verification")
     finally:
         store.close()

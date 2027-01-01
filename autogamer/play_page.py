@@ -948,6 +948,8 @@ PLAY_ENGINE_JS = r"""
       max_turns: setup.max_turns,
       pieces: setup.pieces || [],
       initial_pieces: setup.initial_pieces || [],
+      reserve: setup.reserve || null,
+      chain_capture: !!setup.chain_capture,
       komi: Number(setup.komi || 0),
       ko_rule: mech ? mech.ko_rule : (setup.ko_rule || "simple"),
       allow_suicide: mech ? !!mech.allow_suicide : !!setup.allow_suicide,
@@ -1049,9 +1051,20 @@ PLAY_ENGINE_JS = r"""
     game.regionCells = Object.keys(regionSet).map(Number).sort(function (a, b2) { return a - b2; });
     game.hasMovement = game.pieceMode || !!(game.specs[0].movement || game.specs[1].movement);
     if (game.goMode) game.passAction = game.swapAction;
+    var reserveCfg = rs.reserve || null;
+    game.reserveEnabled = !!reserveCfg;
+    game.reserveInitial = reserveCfg && reserveCfg.initial
+      ? [Number(reserveCfg.initial[0] || 0), Number(reserveCfg.initial[1] || 0)]
+      : [0, 0];
+    game.reserveCapture = !!(reserveCfg && reserveCfg.capture_to_reserve);
+    game.reservePieceType = -1;
+    game.chainCapture = !!rs.chain_capture;
     if (game.pieceMode) {
       var pieces = rs.pieces || [];
       game.pieceIds = pieces.map(function (p) { return p.id; });
+      if (reserveCfg && reserveCfg.piece !== undefined && reserveCfg.piece !== null) {
+        game.reservePieceType = game.pieceIds.indexOf(String(reserveCfg.piece));
+      }
       game.pieceRoyal = pieces.map(function (p) { return !!p.royal; });
       game.pieceCooldown = pieces.map(function (p) { return Number(p.cooldown || 0); });
       game.pieceMaxUses = pieces.map(function (p) { return Number(p.max_uses || 0); });
@@ -1072,12 +1085,14 @@ PLAY_ENGINE_JS = r"""
         }
         return [far0, far1];
       });
+      var hexPiece = game.topology === "hex";
       for (var pl = 0; pl < 2; pl++) {
         var lepTypes = [], rayTypes = [], effMap = {};
         for (var ti = 0; ti < pieces.length; ti++) {
           var lepCells = [], rayCells = [];
           for (var src = 0; src < N; src++) {
             var sx = src % W, sy = Math.floor(src / W);
+            var sq = hexToAxial(src, W);
             var lepMap = {}, rays = [];
             var moves = pieces[ti].moves || [];
             for (var mi = 0; mi < moves.length; mi++) {
@@ -1089,11 +1104,19 @@ PLAY_ENGINE_JS = r"""
               var steps = pat.steps || [];
               for (var si = 0; si < steps.length; si++) {
                 var sd = [steps[si][0] * sgn, steps[si][1] * sgn];
-                var tx = sx + sd[0], ty = sy + sd[1];
-                if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
-                  var dst = ty * W + tx;
+                var dst = -1, pushDst = null;
+                if (hexPiece) {
+                  dst = hexFromAxial(sq[0] + sd[0], sq[1] + sd[1], W, H);
+                  if (dst < 0 || game.blocked[dst]) continue;
+                  if (disp === "push") {
+                    var pch = hexFromAxial(sq[0] + 2 * sd[0], sq[1] + 2 * sd[1], W, H);
+                    if (pch >= 0 && !game.blocked[pch]) pushDst = pch;
+                  }
+                } else {
+                  var tx = sx + sd[0], ty = sy + sd[1];
+                  if (!(tx >= 0 && tx < W && ty >= 0 && ty < H)) continue;
+                  dst = ty * W + tx;
                   if (game.blocked[dst]) continue;
-                  var pushDst = null;
                   if (disp === "push") {
                     var pdx = sd[0] === 0 ? 0 : (sd[0] > 0 ? 1 : -1);
                     var pdy = sd[1] === 0 ? 0 : (sd[1] > 0 ? 1 : -1);
@@ -1103,44 +1126,66 @@ PLAY_ENGINE_JS = r"""
                       if (!game.blocked[pc]) pushDst = pc;
                     }
                   }
-                  var lkey = dst + "|" + disp + "|" + (pushDst === null ? "x" : String(pushDst));
-                  if (!lepMap[lkey]) lepMap[lkey] = [dst, false, false, disp, pushDst];
-                  lepMap[lkey][1] = lepMap[lkey][1] || allowEmpty;
-                  lepMap[lkey][2] = lepMap[lkey][2] || allowCapture;
-                  var aidL = N + src * N + dst;
-                  if (disp !== "none") {
-                    var ekL = ti + ":" + aidL;
-                    if (!effMap[ekL]) effMap[ekL] = [disp, pushDst];
-                  }
+                }
+                var lkey = dst + "|" + disp + "|" + (pushDst === null ? "x" : String(pushDst));
+                if (!lepMap[lkey]) lepMap[lkey] = [dst, false, false, disp, pushDst];
+                lepMap[lkey][1] = lepMap[lkey][1] || allowEmpty;
+                lepMap[lkey][2] = lepMap[lkey][2] || allowCapture;
+                var aidL = N + src * N + dst;
+                if (disp !== "none") {
+                  var ekL = ti + ":" + aidL;
+                  if (!effMap[ekL]) effMap[ekL] = [disp, pushDst];
                 }
               }
               var rayDirs = pat.rays || [];
               for (var ri = 0; ri < rayDirs.length; ri++) {
                 var rd = [rayDirs[ri][0] * sgn, rayDirs[ri][1] * sgn];
                 var cells = [], pushCells = [];
-                var rx = sx + rd[0], ry = sy + rd[1], taken = 0;
-                while (rx >= 0 && rx < W && ry >= 0 && ry < H) {
-                  if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
-                  var rc = ry * W + rx;
-                  if (game.blocked[rc]) break;
-                  cells.push(rc);
-                  var rpc = null;
-                  if (disp === "push") {
-                    var qx = rx + rd[0], qy = ry + rd[1];
-                    if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
-                      var qc = qy * W + qx;
-                      if (!game.blocked[qc]) rpc = qc;
+                var taken = 0;
+                if (hexPiece) {
+                  while (true) {
+                    if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
+                    var rcH = hexFromAxial(sq[0] + rd[0] * (taken + 1), sq[1] + rd[1] * (taken + 1), W, H);
+                    if (rcH < 0 || game.blocked[rcH]) break;
+                    cells.push(rcH);
+                    var rpcH = null;
+                    if (disp === "push") {
+                      var qcH = hexFromAxial(sq[0] + rd[0] * (taken + 2), sq[1] + rd[1] * (taken + 2), W, H);
+                      if (qcH >= 0 && !game.blocked[qcH]) rpcH = qcH;
                     }
+                    pushCells.push(rpcH);
+                    var aidRH = N + src * N + rcH;
+                    if (disp !== "none") {
+                      var ekRH = ti + ":" + aidRH;
+                      if (!effMap[ekRH]) effMap[ekRH] = [disp, rpcH];
+                    }
+                    taken++;
                   }
-                  pushCells.push(rpc);
-                  var aidR = N + src * N + rc;
-                  if (disp !== "none") {
-                    var ekR = ti + ":" + aidR;
-                    if (!effMap[ekR]) effMap[ekR] = [disp, rpc];
+                } else {
+                  var rx = sx + rd[0], ry = sy + rd[1];
+                  while (rx >= 0 && rx < W && ry >= 0 && ry < H) {
+                    if (pat.max_range !== null && pat.max_range !== undefined && taken >= pat.max_range) break;
+                    var rc = ry * W + rx;
+                    if (game.blocked[rc]) break;
+                    cells.push(rc);
+                    var rpc = null;
+                    if (disp === "push") {
+                      var qx = rx + rd[0], qy = ry + rd[1];
+                      if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
+                        var qc = qy * W + qx;
+                        if (!game.blocked[qc]) rpc = qc;
+                      }
+                    }
+                    pushCells.push(rpc);
+                    var aidR = N + src * N + rc;
+                    if (disp !== "none") {
+                      var ekR = ti + ":" + aidR;
+                      if (!effMap[ekR]) effMap[ekR] = [disp, rpc];
+                    }
+                    taken++;
+                    rx += rd[0];
+                    ry += rd[1];
                   }
-                  taken++;
-                  rx += rd[0];
-                  ry += rd[1];
                 }
                 if (cells.length) rays.push([cells, allowEmpty, allowCapture, disp, pushCells]);
               }
@@ -1172,10 +1217,14 @@ PLAY_ENGINE_JS = r"""
     return "ABCDEF"[cell % game.W] + String(Math.floor(cell / game.W) + 1);
   }
 
-  function positionKey(board, turn, actionsLeft, tempoStage) {
+  function positionKey(board, turn, actionsLeft, tempoStage, reserve0, reserve1, chainCell) {
     var key = board.join("") + "|" + turn;
     if (actionsLeft !== undefined && actionsLeft !== null) key += "|" + actionsLeft;
     if (tempoStage !== undefined && tempoStage !== null) key += "|t" + tempoStage;
+    if (reserve0 !== undefined && reserve0 !== null) {
+      key += "|r" + Number(reserve0) + "," + Number(reserve1 || 0);
+    }
+    if (chainCell !== undefined && chainCell !== null) key += "|c" + Number(chainCell);
     return key;
   }
 
@@ -1258,7 +1307,41 @@ PLAY_ENGINE_JS = r"""
     if (game.lineWindowsCache[key]) return game.lineWindowsCache[key];
     var out = [], seenMasks = {};
     var W = game.W, H = game.H;
-    if (game.topology === "graph") { game.lineWindowsCache[key] = out; return out; }
+    if (game.topology === "graph") {
+      var kk = Number(k);
+      if (kk >= 2) {
+        var path = [];
+        function walkGraph(cur, visited, depth) {
+          if (depth === kk) {
+            var cellsG = path.slice().sort(function (a, b) { return a - b; });
+            var mkG = cellsG.join(",");
+            if (!seenMasks[mkG]) { seenMasks[mkG] = true; out.push(cellsG); }
+            return;
+          }
+          var nbg = game.ortho[cur] || [];
+          for (var gi = 0; gi < nbg.length; gi++) {
+            var nbG = nbg[gi];
+            if (game.blocked[nbG]) continue;
+            if (visited[nbG]) continue;
+            visited[nbG] = true;
+            path.push(nbG);
+            walkGraph(nbG, visited, depth + 1);
+            path.pop();
+            visited[nbG] = false;
+          }
+        }
+        for (var sg = 0; sg < game.N; sg++) {
+          if (game.blocked[sg]) continue;
+          var vis = {};
+          vis[sg] = true;
+          path.push(sg);
+          walkGraph(sg, vis, 1);
+          path.pop();
+        }
+      }
+      game.lineWindowsCache[key] = out;
+      return out;
+    }
     for (var di = 0; di < directions.length; di++) {
       if (game.topology === "hex") {
         var axis = HEX_AXES[directions[di]];
@@ -2052,6 +2135,14 @@ PLAY_ENGINE_JS = r"""
       filteredActs.push(fa);
     }
     acts = filteredActs;
+    if (game.reserveEnabled) {
+      var resNow = mover === 0 ? (state.reserve0 || 0) : (state.reserve1 || 0);
+      if (resNow > 0) {
+        for (var dc = 0; dc < game.N; dc++) {
+          if (b[dc] === 0 && !game.blocked[dc]) acts.push(dc);
+        }
+      }
+    }
     if (game.royalCheck) {
       var safe = [];
       for (var ai = 0; ai < acts.length; ai++) {
@@ -2184,6 +2275,35 @@ PLAY_ENGINE_JS = r"""
     return "draw";
   }
 
+  function classicMoveCaptures(game, state, action) {
+    var N = game.N;
+    if (action < N || action >= game.swapAction) return false;
+    var q = action - N, src = Math.floor(q / N), dst = q % N;
+    var mover = state.turn, mine = mover + 1, oppStone = 2 - mover;
+    var b = state.board;
+    if (b[src] !== mine) return false;
+    var spec = game.specs[mover], cap = spec ? spec.capture : null;
+    if (cap !== "replacement" && cap !== "custodian" && cap !== "flip") return false;
+    if (cap === "replacement") return b[dst] === oppStone;
+    if (b[dst] !== 0) return false;
+    var bb = b.slice();
+    bb[src] = 0;
+    bb[dst] = mine;
+    var rays = game.axisRays[dst] || [];
+    for (var d = 0; d < rays.length; d++) {
+      var run = 0;
+      for (var ri = 0; ri < rays[d].length; ri++) {
+        var cc = rays[d][ri];
+        if (bb[cc] === oppStone) run++;
+        else {
+          if (bb[cc] === mine && run > 0) return true;
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
   function legalActions(game, state) {
     if (state.result !== null) return [];
     if (game.pieceMode) {
@@ -2220,6 +2340,28 @@ PLAY_ENGINE_JS = r"""
       var stones = 0;
       for (var c = 0; c < game.N; c++) if (state.board[c] !== 0) stones++;
       if (stones === 1) acts = acts.concat([game.swapAction]);
+    }
+    if (game.reserveEnabled) {
+      var resNowC = state.turn === 0 ? (state.reserve0 || 0) : (state.reserve1 || 0);
+      if (resNowC > 0) {
+        var dropActs = [];
+        for (var rc = 0; rc < game.N; rc++) {
+          if (state.board[rc] === 0 && !game.blocked[rc]) dropActs.push(rc);
+        }
+        acts = dropActs.concat(acts);
+      }
+    }
+    if (game.chainCapture && state.chainCell !== undefined && state.chainCell !== null && state.chainCell >= 0) {
+      var chainNow = Number(state.chainCell);
+      var filteredChain = [];
+      for (var fci = 0; fci < acts.length; fci++) {
+        var ca = acts[fci];
+        if (ca >= game.N && ca < game.swapAction) {
+          var cs = Math.floor((ca - game.N) / game.N);
+          if (cs === chainNow && classicMoveCaptures(game, state, ca)) filteredChain.push(ca);
+        }
+      }
+      acts = filteredChain;
     }
     if (game.actionPoints > 1 && (state.actionsLeft || 0) < game.actionPoints) {
       acts = acts.concat([game.swapAction]);
@@ -2269,11 +2411,14 @@ PLAY_ENGINE_JS = r"""
           else { uses1[icell] = uval; cd1[icell] = 0; }
         }
       }
+      var pr0 = game.reserveEnabled ? game.reserveInitial[0] : 0;
+      var pr1 = game.reserveEnabled ? game.reserveInitial[1] : 0;
       var pst = {
         board: pb, pieceType: pt, turn: 0, ply: 0, result: null,
-        history: [game.actionPoints > 1 ? positionKey(pb, 0, game.actionPoints) : positionKey(pb, 0)],
+        history: [game.reserveEnabled ? positionKey(pb, 0, null, null, pr0, pr1)
+          : (game.actionPoints > 1 ? positionKey(pb, 0, game.actionPoints) : positionKey(pb, 0))],
         passes: 0, actionsLeft: game.actionPoints > 1 ? game.actionPoints : 0,
-        phase: 0, phasePlies: 0,
+        phase: 0, phasePlies: 0, reserve0: pr0, reserve1: pr1,
         uses0: uses0, uses1: uses1, cooldown0: cd0, cooldown1: cd1,
         lastMove: null, lastAction: null, lastAffected: [],
         lastFlips: 0, lastRemoved: 0, winningCells: []
@@ -2289,12 +2434,17 @@ PLAY_ENGINE_JS = r"""
       return pst;
     }
     var board = initialBoard(game);
+    var cr0 = game.reserveEnabled ? game.reserveInitial[0] : 0;
+    var cr1 = game.reserveEnabled ? game.reserveInitial[1] : 0;
+    var initHistoryKey = game.chainCapture ? positionKey(board, 0, null, null, null, null, -1)
+      : (game.reserveEnabled ? positionKey(board, 0, null, null, cr0, cr1)
+      : (game.rs.mode === "tempo" ? positionKey(board, 0, null, 0)
+      : (game.actionPoints > 1 ? positionKey(board, 0, game.actionPoints) : positionKey(board, 0))));
     var state = {
       board: board, turn: 0, ply: 0, result: null,
-      history: [game.rs.mode === "tempo" ? positionKey(board, 0, null, 0)
-        : (game.actionPoints > 1 ? positionKey(board, 0, game.actionPoints) : positionKey(board, 0))],
+      history: [initHistoryKey],
       passes: 0, actionsLeft: game.actionPoints > 1 ? game.actionPoints : 0,
-      phase: 0, phasePlies: 0, tempoStage: 0,
+      phase: 0, phasePlies: 0, tempoStage: 0, reserve0: cr0, reserve1: cr1, chainCell: -1,
       lastMove: null, lastAction: null, lastAffected: [],
       lastFlips: 0, lastRemoved: 0, winningCells: []
     };
@@ -2315,9 +2465,97 @@ PLAY_ENGINE_JS = r"""
     return state;
   }
 
+  function applyPieceDropAction(game, state, action) {
+    var N = game.N, dst = action, mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
+    if (dst < 0 || dst >= N || game.blocked[dst] || state.board[dst] !== 0) {
+      throw new Error("illegal reserve drop destination");
+    }
+    var t = game.reservePieceType;
+    if (t < 0 || t >= game.pieceIds.length) throw new Error("no reserve drop piece type");
+    var b = state.board.slice(), pt = state.pieceType.slice();
+    var reserve0 = state.reserve0 || 0, reserve1 = state.reserve1 || 0;
+    if (mover === 0) {
+      if (reserve0 <= 0) throw new Error("no reserve pieces left");
+      reserve0--;
+    } else {
+      if (reserve1 <= 0) throw new Error("no reserve pieces left");
+      reserve1--;
+    }
+    var uses0 = state.uses0 ? state.uses0.slice() : new Array(N).fill(-1);
+    var uses1 = state.uses1 ? state.uses1.slice() : new Array(N).fill(-1);
+    var cd0 = state.cooldown0 ? state.cooldown0.slice() : new Array(N).fill(0);
+    var cd1 = state.cooldown1 ? state.cooldown1.slice() : new Array(N).fill(0);
+    var moverUses = mover === 0 ? uses0 : uses1;
+    var moverCd = mover === 0 ? cd0 : cd1;
+    var mu = Number(game.pieceMaxUses[t] || 0);
+    var cdCfg = Number(game.pieceCooldown[t] || 0);
+    if (mu > 0 || cdCfg > 0) {
+      moverUses[dst] = mu > 0 ? mu : -1;
+      moverCd[dst] = 0;
+    }
+    b[dst] = mine;
+    pt[dst] = t;
+    var ply = state.ply + 1, nextTurn = 1 - mover, nextActionsLeft = 0;
+    if (game.actionPoints > 1) {
+      var curLeftD = (state.actionsLeft || 0) > 0 ? state.actionsLeft : game.actionPoints;
+      var leftAfterD = curLeftD - 1;
+      if (leftAfterD > 0) { nextTurn = mover; nextActionsLeft = leftAfterD; }
+      else { nextTurn = 1 - mover; nextActionsLeft = game.actionPoints; }
+    }
+    if (nextTurn !== mover) {
+      var decCdD = nextTurn === 0 ? cd0 : cd1;
+      for (var dciD = 0; dciD < decCdD.length; dciD++) {
+        if (decCdD[dciD] > 0) decCdD[dciD] = Math.max(0, decCdD[dciD] - 1);
+      }
+    }
+    var historyD = state.history;
+    if (game.actionPoints > 1) {
+      historyD = state.history.concat([positionKey(b, nextTurn, nextActionsLeft, null, reserve0, reserve1)]);
+    }
+    var specD = game.specs[mover];
+    var resultD = null, winCellsD = [];
+    if (isObjectiveWinType(specD.win_type)) {
+      if (hasWin(game, b, mover, pt, mover, ply, { board: b, pieceType: pt, phase: state.phase || 0, phasePlies: state.phasePlies || 0 })) {
+        resultD = specD.misere ? opp : mover;
+        winCellsD = winningCells(game, b, mover);
+      }
+    }
+    if (resultD === null) {
+      var fullD = isFull(game, b);
+      if (isScoreWinType(game.rs.win_type)) {
+        var probeMD = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: historyD, actionsLeft: nextActionsLeft, passes: 0, reserve0: reserve0, reserve1: reserve1 };
+        if (ply >= game.maxTurns || fullD) resultD = majorityWinner(game, b);
+        else if (legalActions(game, probeMD).length === 0) {
+          if (game.royalCheck) resultD = ruleRoyalAttacked(game, b, pt, nextTurn) ? mover : "draw";
+          else resultD = majorityWinner(game, b);
+        }
+      } else if (ply >= game.maxTurns) {
+        resultD = "draw";
+      } else {
+        var probeD = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: historyD, actionsLeft: nextActionsLeft, passes: 0, reserve0: reserve0, reserve1: reserve1 };
+        if (legalActions(game, probeD).length === 0) {
+          if (game.royalCheck) resultD = ruleRoyalAttacked(game, b, pt, nextTurn) ? mover : "draw";
+          else resultD = mover;
+        }
+      }
+    }
+    var outD = {
+      board: b, pieceType: pt, turn: nextTurn, ply: ply, result: resultD, history: historyD,
+      passes: state.passes || 0,
+      actionsLeft: resultD === null ? (game.actionPoints > 1 ? nextActionsLeft : 0) : 0,
+      phase: state.phase || 0, phasePlies: state.phasePlies || 0,
+      reserve0: reserve0, reserve1: reserve1,
+      uses0: uses0, uses1: uses1, cooldown0: cd0, cooldown1: cd1,
+      lastMove: dst, lastAction: action, lastAffected: [dst],
+      lastFlips: 0, lastRemoved: 0, winningCells: winCellsD
+    };
+    return applyPhaseAfter(game, outD, mover, false);
+  }
+
   function applyPieceAction(game, state, action) {
     var N = game.N;
-    if (action < N || action >= game.swapAction) throw new Error("piece programs only support move actions");
+    if (game.reserveEnabled && action < N) return applyPieceDropAction(game, state, action);
+    if (action < N || action >= game.swapAction) throw new Error("piece programs only support move or drop actions");
     var q = action - N, src = Math.floor(q / N), dst = q % N;
     var mover = state.turn, mine = mover + 1, opp = 1 - mover, oppStone = opp + 1;
     var b = state.board.slice(), pt = state.pieceType.slice();
@@ -2329,6 +2567,7 @@ PLAY_ENGINE_JS = r"""
     var uses1 = state.uses1 ? state.uses1.slice() : new Array(N).fill(-1);
     var cd0 = state.cooldown0 ? state.cooldown0.slice() : new Array(N).fill(0);
     var cd1 = state.cooldown1 ? state.cooldown1.slice() : new Array(N).fill(0);
+    var reserve0 = state.reserve0 || 0, reserve1 = state.reserve1 || 0;
     var moverUses = mover === 0 ? uses0 : uses1;
     var moverCd = mover === 0 ? cd0 : cd1;
     var oppUses = mover === 0 ? uses1 : uses0;
@@ -2404,6 +2643,13 @@ PLAY_ENGINE_JS = r"""
         affected.push(dst);
       }
     }
+    var oppCountAfter = 0;
+    for (var oa = 0; oa < N; oa++) if (b[oa] === oppStone) oppCountAfter++;
+    if (game.reserveEnabled && game.reserveCapture && oppCountAfter < oppCountBefore) {
+      var gainedPieces = oppCountBefore - oppCountAfter;
+      if (mover === 0) reserve0 += gainedPieces;
+      else reserve1 += gainedPieces;
+    }
     var ply = state.ply + 1;
     var nextTurn = 1 - mover;
     var nextActionsLeft = 0;
@@ -2440,7 +2686,7 @@ PLAY_ENGINE_JS = r"""
     if (result === null) {
       var full = isFull(game, b);
       if (isScoreWinType(game.rs.win_type)) {
-        var probeM = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
+        var probeM = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, reserve0: reserve0, reserve1: reserve1 };
         if (ply >= game.maxTurns || full) {
           result = majorityWinner(game, b);
         } else if (legalActions(game, probeM).length === 0) {
@@ -2450,18 +2696,17 @@ PLAY_ENGINE_JS = r"""
       } else if (ply >= game.maxTurns) {
         result = "draw";
       } else {
-        var probe = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0 };
+        var probe = { board: b, pieceType: pt, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, reserve0: reserve0, reserve1: reserve1 };
         if (legalActions(game, probe).length === 0) {
           if (game.royalCheck) result = ruleRoyalAttacked(game, b, pt, nextTurn) ? mover : "draw";
           else result = mover;
         }
       }
     }
-    var oppCountAfter = 0;
-    for (var oa = 0; oa < N; oa++) if (b[oa] === oppStone) oppCountAfter++;
     var outState = {
       board: b, pieceType: pt, turn: nextTurn, ply: ply, result: result, history: history,
       passes: state.passes || 0,
+      reserve0: reserve0, reserve1: reserve1,
       actionsLeft: result === null ? (game.actionPoints > 1 ? nextActionsLeft : 0) : 0,
       phase: state.phase || 0, phasePlies: state.phasePlies || 0,
       uses0: uses0, uses1: uses1, cooldown0: cd0, cooldown1: cd1,
@@ -2559,6 +2804,8 @@ PLAY_ENGINE_JS = r"""
     var oppCountBeforeC = 0;
     for (var obc = 0; obc < N; obc++) if (state.board[obc] === oppStone) oppCountBeforeC++;
     var affected = [], flips = 0, removed = 0, dest = -1;
+    var reserve0 = state.reserve0 || 0, reserve1 = state.reserve1 || 0;
+    var isDrop = !!game.reserveEnabled && action !== game.swapAction && action < N;
     if (action === game.swapAction) {
       for (var s = 0; s < N; s++) {
         if (b[s] === 1) b[s] = 2;
@@ -2566,10 +2813,22 @@ PLAY_ENGINE_JS = r"""
       }
     } else if (action < N) {
       dest = action;
-      if (b[dest] !== 0 && !(b[dest] === oppStone && spec.capture === "replacement")) {
-        throw new Error("illegal placement");
+      if (isDrop) {
+        if (b[dest] !== 0 || game.blocked[dest]) throw new Error("illegal reserve drop");
+        if (mover === 0) {
+          if (reserve0 <= 0) throw new Error("no reserve stones left");
+          reserve0--;
+        } else {
+          if (reserve1 <= 0) throw new Error("no reserve stones left");
+          reserve1--;
+        }
+        b[dest] = mine;
+      } else {
+        if (b[dest] !== 0 && !(b[dest] === oppStone && spec.capture === "replacement")) {
+          throw new Error("illegal placement");
+        }
+        b[dest] = mine;
       }
-      b[dest] = mine;
     } else {
       var q = action - N;
       var src = Math.floor(q / N), dst = q % N;
@@ -2581,7 +2840,7 @@ PLAY_ENGINE_JS = r"""
       b[dst] = mine;
       dest = dst;
     }
-    if (action !== game.swapAction && (spec.capture === "custodian" || spec.capture === "flip")) {
+    if (!isDrop && action !== game.swapAction && (spec.capture === "custodian" || spec.capture === "flip")) {
       var captured = [];
       var capRays = game.axisRays[dest] || [];
       for (var d = 0; d < capRays.length; d++) {
@@ -2603,6 +2862,15 @@ PLAY_ENGINE_JS = r"""
         if (spec.capture === "flip") { b[cell] = mine; flips++; }
         else { b[cell] = 0; removed++; }
         affected.push(cell);
+      }
+    }
+    if (game.reserveEnabled && game.reserveCapture && !isDrop && action !== game.swapAction && spec.capture !== "flip") {
+      var oppAfterCapture = 0;
+      for (var oac0 = 0; oac0 < N; oac0++) if (b[oac0] === oppStone) oppAfterCapture++;
+      var gainedRes = Math.max(0, oppCountBeforeC - oppAfterCapture);
+      if (gainedRes > 0) {
+        if (mover === 0) reserve0 += gainedRes;
+        else reserve1 += gainedRes;
       }
     }
 
@@ -2633,9 +2901,29 @@ PLAY_ENGINE_JS = r"""
         nextActionsLeft = game.actionPoints;
       }
     }
+    var oppCountAfterC = 0;
+    for (var oac = 0; oac < N; oac++) if (b[oac] === oppStone) oppCountAfterC++;
+    var nextChain = -1;
+    if (
+      game.chainCapture && action >= N && action < game.swapAction &&
+      oppCountAfterC < oppCountBeforeC
+    ) {
+      var chainProbe = {
+        board: b, turn: mover, ply: ply, result: null, history: [], passes: 0,
+        actionsLeft: nextActionsLeft, reserve0: reserve0, reserve1: reserve1,
+        chainCell: dest
+      };
+      if (legalActions(game, chainProbe).length > 0) {
+        nextTurn = mover;
+        nextActionsLeft = 0;
+        nextChain = dest;
+      }
+    }
     var history = state.history.concat([
-      game.rs.mode === "tempo" ? positionKey(b, nextTurn, null, nextTempoStage)
-        : (game.actionPoints > 1 ? positionKey(b, nextTurn, nextActionsLeft) : positionKey(b, nextTurn))
+      game.chainCapture ? positionKey(b, nextTurn, null, null, null, null, nextChain)
+        : (game.reserveEnabled ? positionKey(b, nextTurn, null, null, reserve0, reserve1)
+        : (game.rs.mode === "tempo" ? positionKey(b, nextTurn, null, nextTempoStage)
+        : (game.actionPoints > 1 ? positionKey(b, nextTurn, nextActionsLeft) : positionKey(b, nextTurn))))
     ]);
     var result = null;
     var winCells = [];
@@ -2650,7 +2938,7 @@ PLAY_ENGINE_JS = r"""
       var key = history[history.length - 1];
       var rep = countOccurrences(history, key) >= 3;
       if (isScoreWinType(game.rs.win_type)) {
-        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage };
+        var probeM = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage, reserve0: reserve0, reserve1: reserve1, chainCell: nextChain };
         if (full || ply >= game.maxTurns || rep || legalActions(game, probeM).length === 0) {
           result = majorityWinner(game, b);
         }
@@ -2658,7 +2946,7 @@ PLAY_ENGINE_JS = r"""
         if (ply >= game.maxTurns || rep) {
           result = "draw";
         } else {
-          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage };
+          var probe = { board: b, turn: nextTurn, ply: ply, result: null, history: history, actionsLeft: nextActionsLeft, passes: 0, tempoStage: nextTempoStage, reserve0: reserve0, reserve1: reserve1, chainCell: nextChain };
           if (legalActions(game, probe).length === 0) {
             if (full && !game.hasMovement) result = "draw";
             else result = mover;
@@ -2666,14 +2954,13 @@ PLAY_ENGINE_JS = r"""
         }
       }
     }
-    var oppCountAfterC = 0;
-    for (var oac = 0; oac < N; oac++) if (b[oac] === oppStone) oppCountAfterC++;
     var outC = {
       board: b, turn: nextTurn, ply: ply, result: result, history: history,
       passes: state.passes || 0,
       actionsLeft: result === null ? (game.actionPoints > 1 ? nextActionsLeft : 0) : 0,
       phase: state.phase || 0, phasePlies: state.phasePlies || 0,
       tempoStage: result === null ? nextTempoStage : 0,
+      reserve0: reserve0, reserve1: reserve1, chainCell: result === null ? nextChain : -1,
       lastMove: action === game.swapAction ? null : dest,
       lastAction: action, lastAffected: affected,
       lastFlips: flips, lastRemoved: removed,
@@ -2944,6 +3231,17 @@ PLAY_MODEL_JS = r"""
     }
     if (info.tempo_mode) {
       scalars[idx++] = Number(state.tempoStage || 0);
+    }
+    if (info.reserve) {
+      var ri = info.reserve_initial || [0, 0];
+      var rDenom = Math.max(1, Number(ri[0] || 0), Number(ri[1] || 0), 4);
+      var ownR = turn === 0 ? Number(state.reserve0 || 0) : Number(state.reserve1 || 0);
+      var oppR = turn === 0 ? Number(state.reserve1 || 0) : Number(state.reserve0 || 0);
+      scalars[idx++] = ownR / rDenom;
+      scalars[idx++] = oppR / rDenom;
+    }
+    if (info.chain_capture) {
+      scalars[idx++] = Number(state.chainCell || -1) >= 0 ? 1 : 0;
     }
     if (info.topology && info.topology !== "square") {
       scalars[idx++] = info.topology === "hex" ? 1 : 0;

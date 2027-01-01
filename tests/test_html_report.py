@@ -139,7 +139,7 @@ def test_report_renders_top_ten_with_criteria_and_security(tmp_path):
     for name in ("Depth", "Skill sensitivity", "Balance", "Decisiveness", "Tension", "Diversity"):
         assert name in text
     assert f"{round(DEFAULT_WEIGHTS['depth'] * 100)}% weight" in text
-    assert "30% weight" in text
+    assert f"{round(DEFAULT_WEIGHTS['skill'] * 100)}% weight" in text
     # per-result details: chart, facts, lineage, metric explanations
     assert text.count("<svg") == 10
     assert "parent00" in text

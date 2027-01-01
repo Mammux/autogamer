@@ -23,6 +23,9 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
     if topology != "square":
         score += 1
         features.append(f"topology:{topology}")
+    if topology == "graph" and any(str(p.get("win_type", "")) == "line" for p in players):
+        score += 1
+        features.append("graph_line")
     if win_type == "territory":
         score += 1
         features.append("territory")
@@ -39,6 +42,15 @@ def program_complexity(program: dict[str, Any]) -> dict[str, Any]:
     if setup.get("phases"):
         score += min(2, len(setup.get("phases") or []))
         features.append(f"phases:{len(setup.get('phases') or [])}")
+    if isinstance(setup.get("reserve"), dict):
+        score += 1
+        features.append("reserve")
+        if setup["reserve"].get("capture_to_reserve"):
+            score += 1
+            features.append("capture_to_reserve")
+    if setup.get("chain_capture"):
+        score += 1
+        features.append("chain_capture")
     if blocked:
         score += 1
         features.append("blocked")

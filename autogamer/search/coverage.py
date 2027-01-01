@@ -50,6 +50,8 @@ EXPECTED_FEATURES = {
     "trigger_effects",
     "topology:hex",
     "topology:graph",
+    "reserve",
+    "chain_capture",
 }
 
 
@@ -80,6 +82,10 @@ def record_features(record: dict[str, Any]) -> set[str]:
         pl.get("win_type") == "connect" for pl in (s0, s1)
     ):
         feats.add("connect:custom_terminals")
+    if topology == "graph" and any(
+        pl.get("win_type") == "line" for pl in (s0, s1)
+    ):
+        feats.add("graph_line")
     for pl in (s0, s1):
         wt = pl.get("win_type")
         if wt:
@@ -108,6 +114,12 @@ def record_features(record: dict[str, Any]) -> set[str]:
         feats.add("regions")
     if int(setup.get("action_points", 1) or 1) > 1:
         feats.add("action_points")
+    if isinstance(setup.get("reserve"), dict):
+        feats.add("reserve")
+        if setup["reserve"].get("capture_to_reserve"):
+            feats.add("capture_to_reserve")
+    if setup.get("chain_capture"):
+        feats.add("chain_capture")
     if setup.get("phases"):
         feats.add("phases")
     if setup.get("royal_check"):

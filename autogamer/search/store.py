@@ -133,6 +133,33 @@ class RunStore:
             )
         self.conn.commit()
 
+    def update_record(
+        self,
+        program_hash: str,
+        fidelity: str,
+        patch: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Merge ``patch`` into the latest stored record for a hash/fidelity.
+
+        Used to annotate in-loop confirmation state on the original full record
+        without adding another evaluation row (which would inflate counts).
+        """
+        row = self.conn.execute(
+            "SELECT id, record_json FROM evaluations "
+            "WHERE program_hash=? AND fidelity=? ORDER BY id DESC LIMIT 1",
+            (program_hash, fidelity),
+        ).fetchone()
+        if row is None:
+            return None
+        rec = json.loads(row["record_json"])
+        rec.update(patch)
+        self.conn.execute(
+            "UPDATE evaluations SET record_json=? WHERE id=?",
+            (json.dumps(rec), row["id"]),
+        )
+        self.conn.commit()
+        return rec
+
     def has(self, program_hash: str, fidelity: str) -> bool:
         row = self.conn.execute(
             "SELECT 1 FROM evaluations WHERE program_hash=? AND fidelity=? LIMIT 1",

@@ -20,11 +20,13 @@ from typing import Any
 
 from autogamer.rules.geometry import (
     BoardTopology,
+    axial_to_hex,
     has_connection,
     has_connection_cells,
     has_group,
     has_group_adj,
     has_line,
+    hex_to_axial,
     line_window_masks_wh,
     ortho_neighbors,
     ray_cells,
@@ -83,6 +85,11 @@ class State:
     phase_plies: int = 0
     # per-turn tempo: 0 = placement step, 1 = movement step (mode="tempo")
     tempo_stage: int = 0
+    # reserve/drop pools per player (0 unless setup.reserve is enabled)
+    reserve0: int = 0
+    reserve1: int = 0
+    # forced multi-capture source cell (-1 unless setup.chain_capture is active)
+    chain_cell: int = -1
 
 
 class CompiledRules:
@@ -151,6 +158,11 @@ class CompiledRules:
         "has_piece_resources",
         "phase_count",
         "phase_transitions",
+        "reserve_enabled",
+        "reserve_initial",
+        "reserve_capture",
+        "reserve_piece_type",
+        "chain_capture",
     )
 
     def __init__(self, program: dict[str, Any]):
@@ -226,6 +238,24 @@ class CompiledRules:
             and any(c > 0 for c in self.piece_cooldowns)
             or (self.piece_mode and any(u > 0 for u in self.piece_max_uses))
         )
+        res_cfg = setup.get("reserve")
+        res_cfg = res_cfg if isinstance(res_cfg, dict) else None
+        self.reserve_enabled = bool(res_cfg is not None)
+        if res_cfg is not None:
+            init_r = list(res_cfg.get("initial") or [0, 0])
+            self.reserve_initial = (int(init_r[0]), int(init_r[1]))
+            self.reserve_capture = bool(res_cfg.get("capture_to_reserve", False))
+            rid = res_cfg.get("piece")
+            self.reserve_piece_type = (
+                self.piece_ids.index(str(rid))
+                if self.piece_mode and rid is not None and str(rid) in self.piece_ids
+                else -1
+            )
+        else:
+            self.reserve_initial = (0, 0)
+            self.reserve_capture = False
+            self.reserve_piece_type = -1
+        self.chain_capture = bool(setup.get("chain_capture", False))
         self.piece_promotions: dict[int, tuple[int, tuple[int, int]]] = {}
         if self.piece_mode:
             id_to_idx = {pid: i for i, pid in enumerate(self.piece_ids)}
@@ -396,13 +426,26 @@ class CompiledRules:
                             if disp not in ("none", "push", "swap"):
                                 disp = "none"
                             max_range = pat.get("max_range")
+                            is_hex = self.topology == "hex"
+                            q0, r0 = hex_to_axial(src, w, h) if is_hex else (0, 0)
                             for dx, dy in steps:
-                                nx, ny = x0 + dx, y0 + dy
-                                if 0 <= nx < w and 0 <= ny < h:
+                                if is_hex:
+                                    dst = axial_to_hex(q0 + dx, r0 + dy, w, h)
+                                    if dst is None or (self.blocked_mask & (1 << dst)):
+                                        continue
+                                    push_cell = None
+                                    if disp == "push":
+                                        pc_hex = axial_to_hex(q0 + 2 * dx, r0 + 2 * dy, w, h)
+                                        if pc_hex is not None and not (self.blocked_mask & (1 << pc_hex)):
+                                            push_cell = pc_hex
+                                else:
+                                    nx, ny = x0 + dx, y0 + dy
+                                    if not (0 <= nx < w and 0 <= ny < h):
+                                        continue
                                     dst = ny * w + nx
                                     if self.blocked_mask & (1 << dst):
                                         continue
-                                    push_cell: int | None = None
+                                    push_cell = None
                                     if disp == "push":
                                         sdx = 0 if dx == 0 else (1 if dx > 0 else -1)
                                         sdy = 0 if dy == 0 else (1 if dy > 0 else -1)
@@ -411,37 +454,53 @@ class CompiledRules:
                                             pc = py * w + px
                                             if not (self.blocked_mask & (1 << pc)):
                                                 push_cell = pc
-                                    key = (dst, disp, push_cell)
-                                    entry = leaper_map.setdefault(key, [False, False])
-                                    entry[0] = entry[0] or allow_empty
-                                    entry[1] = entry[1] or allow_capture
-                                    aid = n + src * n + dst
-                                    ekey = ti_piece * self.action_space + aid
-                                    if disp != "none" and ekey not in effects:
-                                        effects[ekey] = (disp, push_cell)
+                                key = (dst, disp, push_cell)
+                                entry = leaper_map.setdefault(key, [False, False])
+                                entry[0] = entry[0] or allow_empty
+                                entry[1] = entry[1] or allow_capture
+                                aid = n + src * n + dst
+                                ekey = ti_piece * self.action_space + aid
+                                if disp != "none" and ekey not in effects:
+                                    effects[ekey] = (disp, push_cell)
                             for dx, dy in rays:
                                 cells = []
                                 push_cells: list[int | None] = []
-                                nx, ny = x0 + dx, y0 + dy
                                 steps_taken = 0
-                                while 0 <= nx < w and 0 <= ny < h:
-                                    if max_range is not None and steps_taken >= int(max_range):
-                                        break
-                                    dst = ny * w + nx
-                                    if self.blocked_mask & (1 << dst):
-                                        break
-                                    cells.append(dst)
-                                    pc: int | None = None
-                                    if disp == "push":
-                                        px, py = nx + dx, ny + dy
-                                        if 0 <= px < w and 0 <= py < h:
-                                            cand_pc = py * w + px
-                                            if not (self.blocked_mask & (1 << cand_pc)):
+                                if is_hex:
+                                    while True:
+                                        if max_range is not None and steps_taken >= int(max_range):
+                                            break
+                                        dst = axial_to_hex(q0 + dx * (steps_taken + 1), r0 + dy * (steps_taken + 1), w, h)
+                                        if dst is None or (self.blocked_mask & (1 << dst)):
+                                            break
+                                        cells.append(dst)
+                                        pc = None
+                                        if disp == "push":
+                                            cand_pc = axial_to_hex(q0 + dx * (steps_taken + 2), r0 + dy * (steps_taken + 2), w, h)
+                                            if cand_pc is not None and not (self.blocked_mask & (1 << cand_pc)):
                                                 pc = cand_pc
-                                    push_cells.append(pc)
-                                    steps_taken += 1
-                                    nx += dx
-                                    ny += dy
+                                        push_cells.append(pc)
+                                        steps_taken += 1
+                                else:
+                                    nx, ny = x0 + dx, y0 + dy
+                                    while 0 <= nx < w and 0 <= ny < h:
+                                        if max_range is not None and steps_taken >= int(max_range):
+                                            break
+                                        dst = ny * w + nx
+                                        if self.blocked_mask & (1 << dst):
+                                            break
+                                        cells.append(dst)
+                                        pc = None
+                                        if disp == "push":
+                                            px, py = nx + dx, ny + dy
+                                            if 0 <= px < w and 0 <= py < h:
+                                                cand_pc = py * w + px
+                                                if not (self.blocked_mask & (1 << cand_pc)):
+                                                    pc = cand_pc
+                                        push_cells.append(pc)
+                                        steps_taken += 1
+                                        nx += dx
+                                        ny += dy
                                 if cells:
                                     aid_dummy = None
                                     for idx_c, dst_c in enumerate(cells):
@@ -521,6 +580,9 @@ def position_key(
     phase: int = 0,
     phase_plies: int = 0,
     tempo_stage: int = 0,
+    reserve0: int = 0,
+    reserve1: int = 0,
+    chain_cell: int = -1,
 ) -> int:
     n = compiled.n
     key = p0 | (p1 << n) | (turn << (2 * n))
@@ -535,6 +597,14 @@ def position_key(
         shift += 7
     if str(getattr(compiled, "mode", "")) == "tempo":
         key |= (int(tempo_stage) & 0x1) << shift
+        shift += 1
+    if bool(getattr(compiled, "reserve_enabled", False)):
+        key |= (int(reserve0) & 0x3F) << shift
+        shift += 6
+        key |= (int(reserve1) & 0x3F) << shift
+        shift += 6
+    if bool(getattr(compiled, "chain_capture", False)):
+        key |= (int(chain_cell) + 1 & 0x7F) << shift
     return key
 
 
@@ -548,6 +618,9 @@ def position_key_state(compiled: CompiledRules, state: State) -> int:
         int(getattr(state, "phase", 0) or 0),
         int(getattr(state, "phase_plies", 0) or 0),
         int(getattr(state, "tempo_stage", 0) or 0),
+        int(getattr(state, "reserve0", 0) or 0),
+        int(getattr(state, "reserve1", 0) or 0),
+        int(getattr(state, "chain_cell", -1)),
     )
 
 
@@ -979,6 +1052,16 @@ def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
         return _go_legal_actions(compiled, state)
     if compiled.piece_mode:
         piece_acts = _piece_legal_actions(compiled, state)
+        if bool(getattr(compiled, "reserve_enabled", False)):
+            res_now = state.reserve0 if state.turn == 0 else state.reserve1
+            if res_now > 0:
+                occupied_r = state.p0 | state.p1 | compiled.blocked_mask
+                drops = [
+                    c
+                    for c in range(compiled.n)
+                    if not (occupied_r & (1 << c))
+                ]
+                piece_acts = drops + piece_acts
         if (
             compiled.action_points > 1
             and state.actions_left < compiled.action_points
@@ -1012,6 +1095,27 @@ def _compute_actions(compiled: CompiledRules, state: State) -> list[int]:
             actions = _placement_actions(compiled, spec, own, opp, empty, state.turn)
         if not actions and "move" in kinds and spec.movement is not None:
             actions = _move_actions(compiled, spec, own, opp, empty, state.turn)
+    if bool(getattr(compiled, "reserve_enabled", False)):
+        res_now = state.reserve0 if state.turn == 0 else state.reserve1
+        if res_now > 0:
+            drops = [
+                c
+                for c in range(compiled.n)
+                if not ((occupied | compiled.blocked_mask) & (1 << c))
+            ]
+            actions = drops + actions
+    if bool(getattr(compiled, "chain_capture", False)):
+        chain_src = int(getattr(state, "chain_cell", -1))
+        if chain_src >= 0:
+            filtered_chain: list[int] = []
+            for a in actions:
+                if compiled.n <= a < compiled.swap_action:
+                    q_c = a - compiled.n
+                    if q_c // compiled.n == chain_src and _classic_move_is_capture(
+                        compiled, state, a
+                    ):
+                        filtered_chain.append(a)
+            actions = filtered_chain
     if (
         "swap" in kinds
         and compiled.plan_pie_swap
@@ -1056,18 +1160,19 @@ def _apply_capture(
     return own | captured, opp & ~captured
 
 
-def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[int, int, int, int]:
-    """Apply a legal action; return (p0, p1, mover, dest_cell) without resolving."""
+def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[int, int, int, int, int]:
+    """Apply a legal action; return (p0, p1, mover, dest_cell, captured) without resolving."""
     n = compiled.n
     mover = state.turn
     p0, p1 = state.p0, state.p1
     if action == compiled.swap_action:
         p0, p1 = p1, p0
-        return p0, p1, mover, -1
+        return p0, p1, mover, -1, 0
     if state.turn == 0:
         own, opp = p0, p1
     else:
         own, opp = p1, p0
+    opp_before = opp.bit_count()
     spec = compiled.specs[mover]
     capture = compiled.capture_effect[mover]
     replace = capture == "replacement"
@@ -1088,11 +1193,24 @@ def apply_action(compiled: CompiledRules, state: State, action: int) -> tuple[in
         own |= dbit
     if capture in ("custodian", "flip"):
         own, opp = _apply_capture(compiled, own, opp, dest, capture)
+    captured = max(0, opp_before - opp.bit_count())
     if state.turn == 0:
         p0, p1 = own, opp
     else:
         p1, p0 = own, opp
-    return p0, p1, mover, dest
+    return p0, p1, mover, dest, captured
+
+
+def _classic_move_is_capture(
+    compiled: CompiledRules, state: State, action: int
+) -> bool:
+    if action < compiled.n or action >= compiled.swap_action:
+        return False
+    try:
+        _p0, _p1, _mover, _dest, captured = apply_action(compiled, state, action)
+    except Exception:
+        return False
+    return captured > 0
 
 
 def _apply_piece_move(
@@ -1109,8 +1227,47 @@ def _apply_piece_move(
     tuple[tuple[int, int, int], ...],
 ]:
     n = compiled.n
+    if bool(getattr(compiled, "reserve_enabled", False)) and action < n:
+        dst = action
+        mover = state.turn
+        if compiled.blocked_mask & (1 << dst):
+            raise ValueError("reserve drop on blocked cell")
+        if (state.p0 | state.p1) & (1 << dst):
+            raise ValueError("reserve drop on occupied cell")
+        t_drop = int(getattr(compiled, "reserve_piece_type", -1))
+        if t_drop < 0 or t_drop >= len(compiled.piece_ids):
+            raise ValueError("no reserve drop piece type")
+        pieces0 = list(state.pieces0)
+        pieces1 = list(state.pieces1)
+        mover_pieces = pieces0 if mover == 0 else pieces1
+        mover_pieces[t_drop] |= 1 << dst
+        res0 = _resources_dict(state.resources0)
+        res1 = _resources_dict(state.resources1)
+        if compiled.has_piece_resources:
+            mover_res = res0 if mover == 0 else res1
+            mu = int(compiled.piece_max_uses[t_drop])
+            cd_cfg = int(compiled.piece_cooldowns[t_drop])
+            if mu > 0 or cd_cfg > 0:
+                mover_res[int(dst)] = [mu if mu > 0 else -1, 0]
+        p0 = 0
+        for bb in pieces0:
+            p0 |= bb
+        p1 = 0
+        for bb in pieces1:
+            p1 |= bb
+        return (
+            p0,
+            p1,
+            mover,
+            dst,
+            False,
+            tuple(pieces0),
+            tuple(pieces1),
+            _resources_tuple(res0),
+            _resources_tuple(res1),
+        )
     if action < n or action >= compiled.swap_action:
-        raise ValueError("piece rulesets only support move actions")
+        raise ValueError("piece rulesets only support move or drop actions")
     q = action - n
     src, dst = q // n, q % n
     mover = state.turn
@@ -1372,6 +1529,9 @@ def _make_result(
     phase: int = 0,
     phase_plies: int = 0,
     tempo_stage: int = 0,
+    reserve0: int = 0,
+    reserve1: int = 0,
+    chain_cell: int = -1,
 ) -> int:
     if immediate_winner is not None:
         return immediate_winner
@@ -1388,6 +1548,9 @@ def _make_result(
         phase,
         phase_plies,
         tempo_stage,
+        reserve0,
+        reserve1,
+        chain_cell,
     )
     rep_limit = compiled.repetition_limit
     rep = rep_limit is not None and history_new.count(key) >= int(rep_limit)
@@ -1410,6 +1573,9 @@ def _make_result(
         phase=phase,
         phase_plies=phase_plies,
         tempo_stage=tempo_stage,
+        reserve0=reserve0,
+        reserve1=reserve1,
+        chain_cell=chain_cell,
     )
     if not _compute_actions(compiled, probe):
         rule = term.get("no_actions", "full_draw_else_mover_wins")
@@ -1692,6 +1858,27 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
             res0,
             res1,
         ) = _apply_piece_move(compiled, state, action)
+        reserve0 = state.reserve0
+        reserve1 = state.reserve1
+        before_opp_piece_count = sum(
+            int(bb).bit_count()
+            for bb in (state.pieces1 if state.turn == 0 else state.pieces0)
+        )
+        after_opp_piece_count = sum(
+            int(bb).bit_count() for bb in (pieces1 if state.turn == 0 else pieces0)
+        )
+        if bool(getattr(compiled, "reserve_enabled", False)):
+            if action < compiled.n:
+                if mover == 0:
+                    reserve0 = max(0, int(reserve0) - 1)
+                else:
+                    reserve1 = max(0, int(reserve1) - 1)
+            elif bool(getattr(compiled, "reserve_capture", False)) and after_opp_piece_count < before_opp_piece_count:
+                gained = before_opp_piece_count - after_opp_piece_count
+                if mover == 0:
+                    reserve0 = int(reserve0) + gained
+                else:
+                    reserve1 = int(reserve1) + gained
         ply_new = state.ply + 1
         if compiled.action_points > 1:
             current_left = state.actions_left if state.actions_left > 0 else compiled.action_points
@@ -1710,7 +1897,10 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                 res0 = _decay_resources(res0)
             else:
                 res1 = _decay_resources(res1)
-        key = position_key(compiled, p0, p1, next_turn, actions_new)
+        key = position_key(
+            compiled, p0, p1, next_turn, actions_new,
+            reserve0=reserve0, reserve1=reserve1,
+        )
         history_new = state.history + (key,) if compiled.action_points > 1 else state.history
         mover_spec = compiled.specs[mover]
         result: int | None = None
@@ -1755,6 +1945,8 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                     resources1=res1,
                     phase=int(getattr(state, "phase", 0) or 0),
                     phase_plies=int(getattr(state, "phase_plies", 0) or 0),
+                    reserve0=reserve0,
+                    reserve1=reserve1,
                 )
                 if _compute_actions(compiled, probe):
                     result = ONGOING
@@ -1768,13 +1960,6 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                     result = _score_winner(compiled, p0, p1, pieces0, pieces1)
                 else:
                     result = mover
-        before_opp_piece_count = sum(
-            int(bb).bit_count()
-            for bb in (state.pieces1 if mover == 0 else state.pieces0)
-        )
-        after_opp_piece_count = sum(
-            int(bb).bit_count() for bb in (pieces1 if mover == 0 else pieces0)
-        )
         phase_new, phase_plies_new, result = _phase_after_action(
             compiled,
             p0,
@@ -1799,6 +1984,8 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                     actions_new,
                     phase_new,
                     phase_plies_new,
+                    reserve0=reserve0,
+                    reserve1=reserve1,
                 ),
             )
         return State(
@@ -1815,9 +2002,62 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
             resources1=res1,
             phase=phase_new,
             phase_plies=phase_plies_new,
+            reserve0=reserve0,
+            reserve1=reserve1,
         )
-    p0, p1, mover, _dest = apply_action(compiled, state, action)
+    reserve0 = state.reserve0
+    reserve1 = state.reserve1
+    is_reserve_drop = bool(getattr(compiled, "reserve_enabled", False)) and action < compiled.n
+    if is_reserve_drop:
+        mover = state.turn
+        dest = action
+        bit = 1 << dest
+        if (compiled.blocked_mask | state.p0 | state.p1) & bit:
+            raise ValueError("illegal reserve drop destination")
+        if mover == 0:
+            if reserve0 <= 0:
+                raise ValueError("no reserve stones left")
+            reserve0 -= 1
+            p0, p1 = state.p0 | bit, state.p1
+        else:
+            if reserve1 <= 0:
+                raise ValueError("no reserve stones left")
+            reserve1 -= 1
+            p0, p1 = state.p0, state.p1 | bit
+        captured_action = 0
+    else:
+        p0, p1, mover, dest, captured_action = apply_action(compiled, state, action)
+        if (
+            bool(getattr(compiled, "reserve_enabled", False))
+            and bool(getattr(compiled, "reserve_capture", False))
+            and captured_action > 0
+            and compiled.capture_effect[mover] != "flip"
+        ):
+            if mover == 0:
+                reserve0 += captured_action
+            else:
+                reserve1 += captured_action
     ply_new = state.ply + 1
+    chain_new = -1
+    if (
+        bool(getattr(compiled, "chain_capture", False))
+        and not is_reserve_drop
+        and compiled.n <= action < compiled.swap_action
+        and captured_action > 0
+    ):
+        probe_chain = State(
+            p0,
+            p1,
+            mover,
+            ply_new,
+            (),
+            ONGOING,
+            reserve0=reserve0,
+            reserve1=reserve1,
+            chain_cell=dest,
+        )
+        if _compute_actions(compiled, probe_chain):
+            chain_new = dest
     if compiled.mode == "tempo":
         m_spec = compiled.specs[mover]
         kinds = getattr(compiled, "action_kinds", {"place", "move"})
@@ -1909,7 +2149,13 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
     else:
         next_turn = 1 - mover
         actions_new = 0
-    key = position_key(compiled, p0, p1, next_turn, actions_new)
+    if chain_new >= 0:
+        next_turn = mover
+        actions_new = 0
+    key = position_key(
+        compiled, p0, p1, next_turn, actions_new,
+        reserve0=reserve0, reserve1=reserve1, chain_cell=chain_new,
+    )
     history_new = state.history + (key,)
 
     immediate: int | None = None
@@ -1938,6 +2184,9 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         actions_left=actions_new,
         phase=int(getattr(state, "phase", 0) or 0),
         phase_plies=int(getattr(state, "phase_plies", 0) or 0),
+        reserve0=reserve0,
+        reserve1=reserve1,
+        chain_cell=chain_new,
     )
     before_opp_stones = (
         state.p1.bit_count() if mover == 0 else state.p0.bit_count()
@@ -1967,8 +2216,13 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
                 actions_new,
                 phase_new,
                 phase_plies_new,
+                reserve0=reserve0,
+                reserve1=reserve1,
+                chain_cell=chain_new,
             ),
         )
+    if result != ONGOING:
+        chain_new = -1
     return State(
         p0,
         p1,
@@ -1979,6 +2233,9 @@ def step(compiled: CompiledRules, state: State, action: int) -> State:
         actions_left=actions_new if result == ONGOING else 0,
         phase=phase_new,
         phase_plies=phase_plies_new,
+        reserve0=reserve0,
+        reserve1=reserve1,
+        chain_cell=chain_new,
     )
 
 
@@ -2030,6 +2287,9 @@ def initial_state(compiled: CompiledRules) -> State:
         actions_init = compiled.action_points if compiled.action_points > 1 else 0
         res0_init = _initial_piece_resources(compiled, 0)
         res1_init = _initial_piece_resources(compiled, 1)
+        reserve0_init, reserve1_init = (
+            compiled.reserve_initial if compiled.reserve_enabled else (0, 0)
+        )
         st = State(
             p0,
             p1,
@@ -2042,6 +2302,8 @@ def initial_state(compiled: CompiledRules) -> State:
             actions_left=actions_init,
             resources0=res0_init,
             resources1=res1_init,
+            reserve0=reserve0_init,
+            reserve1=reserve1_init,
         )
         if result == ONGOING and not _compute_actions(compiled, st):
             term = compiled.termination
@@ -2065,12 +2327,25 @@ def initial_state(compiled: CompiledRules) -> State:
                 actions_left=actions_init if result == ONGOING else 0,
                 resources0=res0_init,
                 resources1=res1_init,
+                reserve0=reserve0_init,
+                reserve1=reserve1_init,
             )
         return st
     p0, p1 = _program_initial_bitboards(compiled)
     actions_init = compiled.action_points if compiled.action_points > 1 else 0
-    key0 = position_key(compiled, p0, p1, 0, actions_init)
-    st = State(p0, p1, 0, 0, (key0,), ONGOING, actions_left=actions_init)
+    reserve0_init, reserve1_init = (
+        compiled.reserve_initial if compiled.reserve_enabled else (0, 0)
+    )
+    key0 = position_key(
+        compiled, p0, p1, 0, actions_init,
+        reserve0=reserve0_init, reserve1=reserve1_init,
+    )
+    st = State(
+        p0, p1, 0, 0, (key0,), ONGOING,
+        actions_left=actions_init,
+        reserve0=reserve0_init,
+        reserve1=reserve1_init,
+    )
     result = ONGOING
     if compiled.objective_plan.get(0) or compiled.objective_plan.get(1):
         if compiled.objective_plan.get(0) and _has_win(compiled, p0, 0, full_p0=p0, full_p1=p1):
@@ -2101,6 +2376,8 @@ def initial_state(compiled: CompiledRules) -> State:
             st.history,
             result,
             actions_left=0,
+            reserve0=st.reserve0,
+            reserve1=st.reserve1,
         )
     return st
 

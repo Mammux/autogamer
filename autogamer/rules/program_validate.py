@@ -106,10 +106,23 @@ def _objective_errors(
     unblocked = n - len(blocked)
     topo_name = getattr(topo, "topology", "square") if topo is not None else "square"
     if wt == "line":
-        if topo_name == "graph":
-            errs.append(f"{label}: line objective is not supported on graph boards")
-            return
         k = int(spec.get("k", 3))
+        if topo_name == "graph":
+            # Graph lines are simple paths along explicit edges (directions ignored).
+            if k < 3:
+                errs.append(f"{label}: line k must be >= 3")
+            if k > 4:
+                errs.append(f"{label}: graph line k must be <= 4")
+            if k > unblocked:
+                errs.append(f"{label}: line k larger than available cells")
+            masks = (
+                topo.line_window_masks(k, ())
+                if topo is not None and 3 <= k <= min(4, unblocked)
+                else ()
+            )
+            if 3 <= k <= min(4, unblocked) and not masks:
+                errs.append(f"{label}: no unblocked graph line path exists")
+            return
         dirs = tuple(spec.get("directions") or ())
         allowed = set(HEX_AXES) if topo_name == "hex" else set(DIRECTIONS)
         if not dirs:
@@ -365,9 +378,10 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
     topo = BoardTopology(w, h, blocked, topology, edges)
     if topology != "square":
         if mode == "pieces" or setup.get("pieces"):
-            errs.append("piece mode is only supported on square boards")
-        if initial != "none":
-            errs.append("initial setups are only supported on square boards")
+            if topology != "hex":
+                errs.append("piece mode is only supported on square/hex boards")
+        if initial != "none" and topology != "graph":
+            errs.append("initial setups are only supported on square/graph boards")
     s0 = _player_values(players, 0)
     s1 = _player_values(players, 1)
     if any(spec.get("win_type") == "territory" for spec in (s0, s1)) and not setup.get("regions"):
@@ -521,7 +535,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 if not isinstance(val, int) or not (1 <= val <= 10):
                     errs.append(f"trigger {tid!r}: passes_to_end out of range")
     actions = p.get("actions") or []
-    allowed_action_kinds = {"place", "move", "swap", "pass"}
+    allowed_action_kinds = {"place", "move", "swap", "pass", "drop"}
     for i, a in enumerate(actions):
         if not isinstance(a, dict):
             errs.append(f"actions[{i}]: must be an object")
@@ -547,6 +561,72 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             errs.append(f"termination: unknown key {k!r}")
         elif val not in allowed_term[k]:
             errs.append(f"termination: invalid value {val!r} for {k!r}")
+    if isinstance(setup.get("reserve"), dict):
+        res = setup["reserve"]
+        if set(res) - {"initial", "capture_to_reserve", "piece"}:
+            errs.append("reserve has unknown fields")
+        rinit = res.get("initial")
+        rvals: list[int] = []
+        if not isinstance(rinit, list) or len(rinit) != 2:
+            errs.append("reserve.initial must be a two-element integer list")
+        else:
+            for rv in rinit:
+                try:
+                    ival = int(rv)
+                except (TypeError, ValueError):
+                    errs.append("reserve.initial counts must be integers")
+                    continue
+                if not (0 <= ival <= 20):
+                    errs.append("reserve.initial counts must be between 0 and 20")
+                rvals.append(ival)
+        if not isinstance(res.get("capture_to_reserve", False), bool):
+            errs.append("reserve.capture_to_reserve must be a boolean")
+        if mode == "go":
+            errs.append("reserve is not supported in Go mode")
+        elif mode == "pieces":
+            rp = res.get("piece")
+            piece_ids_early = {str(pc.get("id", "")) for pc in (setup.get("pieces") or [])}
+            if rp is None or str(rp) not in piece_ids_early:
+                errs.append("piece reserve needs reserve.piece matching a defined piece id")
+            if action_points > 1:
+                errs.append("reserve is not supported with piece action_points")
+            if setup.get("royal_check"):
+                errs.append("royal_check is not supported with reserve")
+        else:
+            if mode not in ("move", "both"):
+                errs.append("classic reserve requires mode=move or mode=both")
+            if any(spec.get("placement") is not None for spec in (s0_pre, s1_pre)):
+                errs.append("classic reserve requires placement=None")
+            if any(spec.get("movement") is None for spec in (s0_pre, s1_pre)):
+                errs.append("classic reserve requires a movement rule")
+            if initial == "none":
+                errs.append("classic reserve requires an initial setup")
+            if action_points > 1:
+                errs.append("reserve is not supported with action_points")
+            if setup.get("pie_rule"):
+                errs.append("reserve is not supported with pie_rule")
+            if phases:
+                errs.append("reserve is not supported with phases")
+    elif "reserve" in setup:
+        errs.append("reserve must be an object")
+    if "chain_capture" in setup:
+        if not isinstance(setup.get("chain_capture"), bool):
+            errs.append("chain_capture must be a boolean")
+        elif setup.get("chain_capture"):
+            if mode not in ("move", "both"):
+                errs.append("chain_capture requires classic mode=move or mode=both")
+            if mode in ("go", "pieces"):
+                errs.append("chain_capture is only supported in classic mode")
+            if any(spec.get("movement") is None or spec.get("capture") is None for spec in (s0_pre, s1_pre)):
+                errs.append("chain_capture requires movement and capture for both players")
+            if action_points > 1:
+                errs.append("chain_capture is not supported with action_points")
+            if setup.get("pie_rule"):
+                errs.append("chain_capture is not supported with pie_rule")
+            if isinstance(setup.get("reserve"), dict):
+                errs.append("chain_capture is not supported with reserve")
+            if phases:
+                errs.append("chain_capture is not supported with phases")
     if errs:
         return errs
 
@@ -623,7 +703,11 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 if disp == "push":
                     for dx, dy in list(steps) + list(rays):
                         ddx, ddy = int(dx), int(dy)
-                        if not (ddx == 0 or ddy == 0 or abs(ddx) == abs(ddy)):
+                        if topology == "hex":
+                            straight = ddx == 0 or ddy == 0 or ddx == -ddy
+                        else:
+                            straight = ddx == 0 or ddy == 0 or abs(ddx) == abs(ddy)
+                        if not straight:
                             errs.append(
                                 f"piece {pid!r}: push patterns need straight-line steps/rays"
                             )
@@ -633,6 +717,7 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 mr = pat.get("max_range")
                 if mr is not None and int(mr) < 1:
                     errs.append(f"piece {pid!r}: max_range must be >= 1")
+                hex_ray_dirs = {(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)}
                 for dx, dy in steps:
                     if int(dx) == 0 and int(dy) == 0:
                         errs.append(f"piece {pid!r}: zero step offset")
@@ -641,6 +726,11 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
                 for dx, dy in rays:
                     if int(dx) == 0 and int(dy) == 0:
                         errs.append(f"piece {pid!r}: zero ray direction")
+                    elif topology == "hex":
+                        if (int(dx), int(dy)) not in hex_ray_dirs:
+                            errs.append(
+                                f"piece {pid!r}: hex ray directions must be unit hex axes"
+                            )
                     elif abs(int(dx)) > 1 or abs(int(dy)) > 1:
                         errs.append(f"piece {pid!r}: ray directions must be unit vectors")
         if s0.get("win_type") == "royal" and not royal_ids:
@@ -706,7 +796,9 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
         if not errs:
             if s0.get("win_type") == "line":
                 spec0 = _objective_proxy(s0)
-                masks = line_window_masks_wh(
+                masks = topo.line_window_masks(
+                    int(spec0["k"]), tuple(spec0["directions"])
+                ) if topology == "hex" else line_window_masks_wh(
                     w, h, blocked, int(spec0["k"]), tuple(spec0["directions"])
                 )
                 if has_line(init_masks[0], masks) or has_line(init_masks[1], masks):
@@ -714,10 +806,29 @@ def structural_program_errors(program: dict[str, Any]) -> list[str]:
             elif s0.get("win_type") == "group":
                 k = int(s0.get("k", 3))
                 diag = bool(s0.get("group_diagonal", False))
-                if has_group(init_masks[0], k, w, h, diag) or has_group(init_masks[1], k, w, h, diag):
+                if topology == "hex":
+                    win_group = (
+                        has_group_adj(init_masks[0], k, topo.neighbors)
+                        or has_group_adj(init_masks[1], k, topo.neighbors)
+                    )
+                else:
+                    win_group = (
+                        has_group(init_masks[0], k, w, h, diag)
+                        or has_group(init_masks[1], k, w, h, diag)
+                    )
+                if win_group:
                     errs.append("initial piece layout already contains a winning group")
             elif s0.get("win_type") == "connect":
-                if has_connection(init_masks[0], w, h, 0) or has_connection(init_masks[1], w, h, 1):
+                if topology == "hex":
+                    conn = False
+                    for pl_i, spec_i in ((0, s0), (1, s1)):
+                        src_i, tgt_i = topo.connection_sets(pl_i, spec_i)
+                        if has_connection_cells(init_masks[pl_i], src_i, tgt_i, topo.neighbors):
+                            conn = True
+                    win_conn = conn
+                else:
+                    win_conn = has_connection(init_masks[0], w, h, 0) or has_connection(init_masks[1], w, h, 1)
+                if win_conn:
                     errs.append("initial piece layout already connects the edges")
             elif s0.get("win_type") == "goal":
                 if _goal_met(s0, init_masks[0]) or _goal_met(s1, init_masks[1]):

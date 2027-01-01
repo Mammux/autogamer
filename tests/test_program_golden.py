@@ -16,14 +16,18 @@ from autogamer.rules import BUILTINS
 from autogamer.rules.program_canonical import canonicalize_program
 
 EXPECTED = {
+    "chain_capture_4x4": "5a4f811a1b5a04a4",
     "checker_war_4x4": "0d4f3870d0691a41",
     "connect_5x5": "0b3a811d17d5f3da",
     "custodian_4x4": "0d0c51ddc929f24e",
     "directional_lines_5x5": "1c62badcd78ca28d",
+    "drop_duel_4x4": "0b4f65be02826888",
     "five_in_row_6x6": "aedcfcf29fcef531",
     "flip_4x4": "c8206876962b1301",
     "four_in_row_5x5": "245fa763dc1b9fbf",
     "graph_connect_3x3": "0a68f8478c9ef241",
+    "graph_race_3x3": "9d0872bcb01b425a",
+    "hex_chess_4x4": "82319c07bfd312ce",
     "hex_connect_5x5": "2fee34b40a63cfa2",
     "hex_lines_4x4": "e4df22940a3443c6",
     "tempo_4x4": "d77ed5058800975f",
