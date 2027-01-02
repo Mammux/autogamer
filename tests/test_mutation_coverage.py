@@ -5,11 +5,16 @@ import numpy as np
 from autogamer.rules import BUILTINS, build_program
 from autogamer.rules.program import program_hash
 from autogamer.rules.program_ops import (
+    _base_of,
+    _op_chain_capture,
     _op_goal,
     _op_macro_classic,
     _op_macro_pieces,
     _op_phases,
+    _op_regions,
+    _op_reserve,
     propose_program_module_crossover,
+    random_program,
 )
 from autogamer.rules.program_validate import structural_program_errors
 from autogamer.rules.search_mutate import (
@@ -81,6 +86,48 @@ def test_goal_and_phase_operators_cover_fine_grained_changes():
     assert 3 in phase_counts or 4 in phase_counts
     assert "after_plies" in trigger_kinds or "on_capture" in trigger_kinds or "when" in trigger_kinds
     assert len(phase_objs) >= 2
+
+
+def test_frontier_operators_broaden_applicability_and_random_variants():
+    rng = np.random.default_rng(17)
+    for name in ("tic_tac_toe", "three_in_row_4x4", "flip_4x4", "drop_duel_4x4"):
+        seed = BUILTINS[name]
+        reserve = _op_reserve(_base_of(seed), rng)
+        assert reserve is not None and not structural_program_errors(reserve)
+        if not isinstance(seed["setup"].get("reserve"), dict):
+            assert isinstance(reserve["setup"].get("reserve"), dict)
+        chain = _op_chain_capture(_base_of(seed), rng)
+        assert chain is not None and not structural_program_errors(chain)
+        assert chain["setup"].get("chain_capture") is True
+        regions = _op_regions(_base_of(seed), rng)
+        assert regions is not None and not structural_program_errors(regions)
+        assert regions["setup"].get("regions")
+        assert regions["players"][0]["win_type"] == "territory"
+    for name in ("simple_chess", "piece_drop_4x4"):
+        seed = BUILTINS[name]
+        cand = _op_reserve(_base_of(seed), rng)
+        assert cand is not None and not structural_program_errors(cand)
+        if not isinstance(seed["setup"].get("reserve"), dict):
+            assert isinstance(cand["setup"].get("reserve"), dict)
+
+    for name in ("graph_lines_4x4", "piece_drop_4x4", "go_lines_5x5"):
+        assert structural_program_errors(BUILTINS[name]) == []
+
+    seen: dict[str, int] = {}
+    rng = np.random.default_rng(5)
+    for _ in range(320):
+        prog = random_program(rng)
+        assert structural_program_errors(prog) == []
+        feats = record_features({"program": prog, "program_hash": "x", "valid": True})
+        for feat in (
+            "reserve", "chain_capture", "topology:graph", "topology:hex", "regions"
+        ):
+            if feat in feats:
+                seen[feat] = seen.get(feat, 0) + 1
+    for feat in (
+        "reserve", "chain_capture", "topology:graph", "topology:hex", "regions"
+    ):
+        assert seen.get(feat, 0) > 0, feat
 
 
 def test_macro_operators_and_module_mutations():

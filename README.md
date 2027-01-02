@@ -268,10 +268,13 @@ Builtins (used as calibration anchors and search seeds): `tic_tac_toe`, `misere_
 top-bottom, O links left-right), `tempo_4x4` (per-turn place-then-move tempo), `hex_lines_4x4`,
 `hex_connect_5x5`, `graph_connect_3x3`, `graph_race_3x3`, `drop_duel_4x4`,
 `chain_capture_4x4` (frontier wave-2 classic seeds), `hex_chess_4x4` (hex piece-mode variant),
-`simple_chess` (fixed piece-mode variant), and `mini_go_7x7` (fixed Go-mode variant). The piece/Go
+`graph_lines_4x4` (4×4 graph path-line + king/replacement variant), `piece_drop_4x4` (piece-cycle
+variant with reserve drops), `go_lines_5x5` (line-objective Go variant), `simple_chess` (fixed
+piece-mode variant), and `mini_go_7x7` (fixed Go-mode variant). The piece/Go
 builtins are excluded from `default_builtin_names()` and from the default benchmark
 (`benchmark --include-pieces` includes special-rule builtins), but default search seeds them via
-`SearchConfig.frontier_builtins` (alongside the new hex/graph/tempo/drop/chain classic seeds) so
+`SearchConfig.frontier_builtins` (`simple_chess`, `mini_go_7x7`, `hex_chess_4x4`,
+`piece_drop_4x4`, `go_lines_5x5`) alongside the hex/graph/tempo/drop/chain classic seeds so
 Go/piece/hex/graph/frontier mechanics are explored from the start; search mutations can also
 convert classic rulesets into piece/Go families and topology variants.
 
@@ -620,16 +623,24 @@ be recalibrated if the learner changes.
   periodic migration (`--migration-interval` seconds or `--migration-every` candidates) copies
   elite/novel programs to a neighboring island (ring or random) without duplicating evaluations.
   Island assignments and migrations are persisted in lineage/meta and restored on resume.
-- **Adaptive operator weights**: operators behind promoted/full evaluations that reach
-  `promote_threshold` get a weight boost (×1.25), operators behind invalid or very weak
-  (`< operator_weak_threshold`, default 0.15) full results decay; weights are capped at
-  `operator_weight_cap` (3.0) and floored at `operator_weight_floor` (0.35), and a fraction
-  `uniform_explore_prob` (0.10) of proposals samples operators with uniform base weights so
-  family-specific operators are not starved. Weights are persisted in run metadata and reused
-  on resume (disable with `adapt_operators=False`). Candidates rejected by a cheap viability
-  pre-check (already terminal, no legal actions, or immediate first-player win) are skipped
-  before proxy evaluation (`rules/search_mutate.py:program_quick_viable`). The share of
-  evaluated candidates from the reduced-profile `pieces`/`go` families is capped by
+- **Adaptive operator allocation**: by default (`operator_allocation="bandit"`) each island
+  tracks per-operator attempts, valid rate, full/confirmed yield, score sums and Beta-posterior
+  success/failure pseudo-counts over proxy/full/confirmed outcomes; proposals use Thompson
+  sampling from those posteriors instead of saturating multiplicative weights. Confirmed
+  (held-out verified) outcomes receive `operator_confirm_weight` (2.0), invalid outcomes
+  `operator_invalid_weight` (0.5), and the Beta prior is `operator_bandit_prior` (1.0). The
+  legacy bounded multiplicative mode (`operator_allocation="multiplicative"`) remains available
+  with its cap/floor controls; a fraction `uniform_explore_prob` (0.10) of proposals samples
+  operators with uniform base weights. Operator stats and posterior weights are persisted in
+  run metadata and reused on resume (disable adaptation with `adapt_operators=False`). A
+  fraction `frontier_operator_boost` (2.0) boosts mutation operators whose mechanics/features
+  (`reserve`, `chain_capture`, `regions`, `topology:graph`, promotion/displacement/resources)
+  are under-represented; reserve/drop, chain-capture and regions operators now clear/normalize
+  conflicting fields and fill prerequisites so they are reachable from most compatible
+  rulesets, and random restarts occasionally apply frontier variants. Candidates rejected by a
+  cheap viability pre-check (already terminal, no legal actions, or immediate first-player win)
+  are skipped before proxy evaluation (`rules/search_mutate.py:program_quick_viable`). The share
+  of evaluated candidates from the reduced-profile `pieces`/`go` families is capped by
   `max_special_share` (default 0.30; CLI `--max-special-share`, negative disables) so classic
   search is not crowded out. After a CLI search, `--verify-special N` (default 1) auto-verifies
   the top N piece/Go full results scoring at least `--verify-special-threshold` (default 0.45)
@@ -669,14 +680,16 @@ be recalibrated if the learner changes.
 evaluation funnel and invalid reasons, full/proxy score statistics and proxy/full correlation,
 criteria means, top games, feature coverage and missing core features, family/archive diversity,
 lineage depth/islands/migrations, per-operator attempts, validity, full yield and scores plus
-operator weight saturation and attempt entropy, and auto-verified special-family finalists. The 5-minute pilot matrix is in
+operator bandit posteriors (valid rate, full/confirmed yield, uncertainty) or legacy weight
+saturation, attempt entropy, and auto-verified special-family finalists. The 5-minute pilot matrix is in
 [`docs/audit-pilot.md`](docs/audit-pilot.md); the 2-hour before/after audit and the improvements
 it motivated are in [`docs/audit-long.md`](docs/audit-long.md); the controlled LCB/search-eval/racing
 A/B is in [`docs/reliable-search-ab.md`](docs/reliable-search-ab.md); the follow-up
 dedup/diversity/topology A/B is in [`docs/diversity-step4-ab.md`](docs/diversity-step4-ab.md);
 the tempo + frontier-seeding A/B is in [`docs/frontier-step5-ab.md`](docs/frontier-step5-ab.md);
 in-loop confirmation and scoring recalibration are in
-[`docs/calibration-step6.md`](docs/calibration-step6.md).
+[`docs/calibration-step6.md`](docs/calibration-step6.md); confirm-outcome bandit allocation and
+frontier-coverage changes are in [`docs/bandit-frontier.md`](docs/bandit-frontier.md).
 
 ### Human playtest feedback
 

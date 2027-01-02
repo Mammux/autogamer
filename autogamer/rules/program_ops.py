@@ -796,29 +796,61 @@ def _op_reserve(base, rng):
         pieces = setup.get("pieces") or []
         if not pieces:
             return None
-        if int(setup.get("action_points", 1) or 1) > 1 or setup.get("royal_check"):
-            return None
+        # Reserve is broadened by clearing the piece-mode conflicts instead of
+        # only applying to already-compatible rulesets.
+        setup.pop("action_points", None)
+        setup["royal_check"] = False
         setup["reserve"] = {
             "initial": [int(rng.integers(1, 3)), int(rng.integers(1, 3))],
             "capture_to_reserve": bool(rng.integers(2)),
             "piece": str(_pick(rng, [str(p.get("id", "")) for p in pieces])),
         }
         return _finish(base)
+    topology = _board_topology(base.get("board") or {})
+    if topology == "hex":
+        # Classic initial setups are not supported on hex, which reserve needs.
+        return None
+    # Broaden reserve applicability: instead of rejecting a ruleset because of
+    # conflicts, clear/normalize the incompatible fields so drop mechanics are
+    # reachable from most classic move/both programs.
+    setup.pop("action_points", None)
+    setup["pie_rule"] = False
+    setup.pop("phases", None)
+    for spec in specs:
+        spec.pop("phase_objectives", None)
+        spec["placement"] = None
+        if spec.get("movement") is None or (
+            topology == "graph" and spec.get("movement") in ("slide", "queen")
+        ):
+            choices = [
+                m
+                for m in MOVEMENTS
+                if not (topology == "graph" and m in ("slide", "queen"))
+            ]
+            spec["movement"] = _pick(rng, choices)
+        if topology == "graph" and spec.get("capture") in ("custodian", "flip"):
+            spec["capture"] = None
     if setup.get("mode") not in ("move", "both"):
-        return None
-    if any(s.get("placement") is not None for s in specs):
-        return None
-    if any(s.get("movement") is None for s in specs):
-        return None
+        setup["mode"] = "move"
+    initial_choice = None
     if setup.get("initial", "none") == "none":
-        return None
-    if int(setup.get("action_points", 1) or 1) > 1 or setup.get("pie_rule") or setup.get("phases"):
-        return None
+        initial_choice = str(_pick(rng, ("corners", "checker")))
+        setup["initial"] = initial_choice
     setup["reserve"] = {
-        "initial": [int(rng.integers(1, 3)), int(rng.integers(1, 3))],
+        "initial": [int(rng.integers(1, 4)), int(rng.integers(1, 4))],
         "capture_to_reserve": bool(rng.integers(2)),
     }
-    return _finish(base)
+    cand = _finish(base)
+    if cand is None and initial_choice is not None:
+        for alt in ("corners", "checker"):
+            if alt == initial_choice:
+                continue
+            trial = copy.deepcopy(base)
+            trial["setup"]["initial"] = alt
+            cand = _finish(trial)
+            if cand is not None:
+                break
+    return cand
 
 
 def _op_chain_capture(base, rng):
@@ -829,16 +861,57 @@ def _op_chain_capture(base, rng):
         setup.pop("chain_capture", None)
         return _finish(base)
     specs = base["players"]
-    if setup.get("mode") not in ("move", "both"):
-        return None
-    if any(s.get("movement") is None or s.get("capture") is None for s in specs):
-        return None
-    if int(setup.get("action_points", 1) or 1) > 1:
-        return None
-    if setup.get("pie_rule") or setup.get("phases") or isinstance(setup.get("reserve"), dict):
-        return None
+    topology = _board_topology(base.get("board") or {})
+    # Clear incompatible mechanics and fill in missing prerequisites so chain
+    # capture is reachable from most classic rulesets rather than only already
+    # move+capture rules.
+    setup.pop("action_points", None)
+    setup["pie_rule"] = False
+    setup.pop("phases", None)
+    setup.pop("reserve", None)
+    for spec in specs:
+        spec.pop("phase_objectives", None)
+        spec["placement"] = None
+        if spec.get("movement") is None or (
+            topology == "graph" and spec.get("movement") in ("slide", "queen")
+        ):
+            choices = [
+                m
+                for m in MOVEMENTS
+                if not (topology == "graph" and m in ("slide", "queen"))
+            ]
+            spec["movement"] = _pick(rng, choices)
+        if spec.get("capture") is None or (
+            topology == "graph" and spec.get("capture") in ("custodian", "flip")
+        ):
+            choices = [
+                c
+                for c in CAPTURES
+                if not (topology == "graph" and c in ("custodian", "flip"))
+            ]
+            spec["capture"] = _pick(rng, choices)
+    if setup.get("initial", "none") == "none" and topology == "hex":
+        # Hex has no classic initial setup; keep placement available in both mode.
+        setup["mode"] = "both"
+        for spec in specs:
+            if spec.get("placement") is None:
+                spec["placement"] = "any"
+    else:
+        if setup.get("mode") not in ("move", "both"):
+            setup["mode"] = "move"
+        if setup.get("initial", "none") == "none":
+            setup["initial"] = str(_pick(rng, ("corners", "checker")))
     setup["chain_capture"] = True
-    return _finish(base)
+    cand = _finish(base)
+    if cand is None and topology != "hex" and setup.get("initial", "none") == "corners":
+        trial = copy.deepcopy(base)
+        trial["setup"]["initial"] = "checker"
+        cand = _finish(trial)
+    elif cand is None and topology != "hex" and setup.get("initial", "none") == "checker":
+        trial = copy.deepcopy(base)
+        trial["setup"]["initial"] = "corners"
+        cand = _finish(trial)
+    return cand
 
 
 def _op_pie(base, rng):
@@ -2073,13 +2146,32 @@ def _op_convert_family(base, rng):
 
 
 def _op_regions(base, rng):
+    family = _family(base)
+    if family == "go":
+        return None
     setup = base.get("setup") or {}
     specs = base.get("players") or []
-    if not setup.get("regions") and not any(
-        s.get("win_type") == "territory" for s in specs
-    ):
-        return None
     ctx = _board_ctx(base)
+    has_regions = bool(setup.get("regions"))
+    has_territory = any(s.get("win_type") == "territory" for s in specs)
+    if not has_regions and not has_territory:
+        # Broadened applicability: create live regions + territory objectives
+        # instead of only mutating already-territory rulesets.
+        regions = _random_regions(ctx, rng)
+        if not regions:
+            return None
+        base.setdefault("setup", {})["regions"] = regions
+        for spec in specs:
+            spec.update(
+                win_type="territory",
+                k=0,
+                directions=[],
+                group_diagonal=False,
+                misere=False,
+                expr=None,
+            )
+            _clear_goal(spec)
+        return _finish(base)
     blocked = set(ctx.blocked)
     regions = [list(r) for r in (setup.get("regions") or [])]
     if not regions:
@@ -2212,7 +2304,7 @@ def _operators_for(program):
         ("max_turns", 0.5, _op_max_turns),
         ("convert_family", 2.0, _op_convert_family),
         ("scoring", 0.5, _op_scoring),
-        ("regions", 0.8, _op_regions),
+        ("regions", 1.2, _op_regions),
         ("action_points", 0.4, _op_action_points),
         ("phases", 0.5, _op_phases),
         ("goal", 0.6, _op_goal),
@@ -2222,30 +2314,30 @@ def _operators_for(program):
         base_ops.append(("topology", 0.9, _op_topology))
     if _board_topology(program.get("board") or {}) == "graph":
         base_ops += [
-            ("graph_edges", 2.0, _op_graph_edges),
-            ("graph_terminals", 0.8, _op_graph_terminals),
+            ("graph_edges", 2.5, _op_graph_edges),
+            ("graph_terminals", 1.2, _op_graph_terminals),
         ]
     if family == "go":
         base_ops += [
-            ("go_objective", 1.5, _op_go_objective),
+            ("go_objective", 2.0, _op_go_objective),
             ("go_komi", 1.2, _op_go_komi),
-            ("go_ko", 1.2, _op_go_ko),
+            ("go_ko", 1.5, _op_go_ko),
             ("go_suicide", 0.8, _op_go_suicide),
             ("go_passes", 0.9, _op_go_passes),
         ]
     elif family == "pieces":
         base_ops += [
-            ("piece_objective", 1.2, _op_piece_objective),
+            ("piece_objective", 1.6, _op_piece_objective),
             ("piece_moves", 2.0, _op_piece_moves),
-            ("promotion", 1.0, _op_promotion),
-            ("displacement", 1.0, _op_displacement),
-            ("resources", 0.9, _op_piece_resources),
+            ("promotion", 1.4, _op_promotion),
+            ("displacement", 1.4, _op_displacement),
+            ("resources", 1.3, _op_piece_resources),
             ("piece_set", 1.4, _op_piece_set),
             ("piece_layout", 2.0, _op_piece_layout),
-            ("objective_expr", 0.8, _op_piece_expr),
+            ("objective_expr", 1.0, _op_piece_expr),
             ("asymmetric", 0.6, _op_asymmetric),
             ("check_toggle", 0.8, _op_check_toggle),
-            ("reserve", 0.7, _op_reserve),
+            ("reserve", 1.0, _op_reserve),
             ("macro_pieces", 0.35, _op_macro_pieces),
         ]
     else:
@@ -2263,12 +2355,56 @@ def _operators_for(program):
             ("group_diagonal", 0.4, _op_group_diagonal),
             ("asymmetric", 1.4, _op_asymmetric),
             ("objective_expr", 1.0, _op_objective_expr),
-            ("reserve", 0.5, _op_reserve),
-            ("chain_capture", 0.45, _op_chain_capture),
+            ("reserve", 1.0, _op_reserve),
+            ("chain_capture", 1.0, _op_chain_capture),
             ("check_toggle", 0.0, _op_check_toggle),
             ("macro_classic", 0.35, _op_macro_classic),
         ]
     return [(name, weight, fn) for name, weight, fn in base_ops if weight > 0]
+
+
+OPERATOR_NAMES: tuple[str, ...] = (
+    "resize", "blocked", "max_turns", "convert_family", "scoring", "regions",
+    "action_points", "phases", "goal", "capture_trigger", "topology",
+    "graph_edges", "graph_terminals",
+    "go_objective", "go_komi", "go_ko", "go_suicide", "go_passes",
+    "piece_objective", "piece_moves", "promotion", "displacement", "resources",
+    "piece_set", "piece_layout", "objective_expr", "asymmetric", "check_toggle",
+    "reserve", "macro_pieces",
+    "mode", "k", "directions", "win_type", "misere", "placement", "movement",
+    "capture", "initial", "pie", "group_diagonal", "chain_capture",
+    "macro_classic",
+    "module", "crossover", "module_crossover", "seed", "random",
+)
+
+
+def _random_frontier_variant(
+    program: dict[str, Any], rng: np.random.Generator
+) -> dict[str, Any]:
+    """Occasionally push a random seed toward an under-explored mechanic."""
+    family = _family(program)
+    roll = float(rng.random())
+    nxt = None
+    if family == "classic":
+        if roll < 0.12:
+            nxt = _op_chain_capture(_base_of(program), rng)
+        elif roll < 0.24:
+            nxt = _op_reserve(_base_of(program), rng)
+        elif roll < 0.42:
+            nxt = _op_topology(_base_of(program), rng)
+        elif roll < 0.54:
+            nxt = _op_regions(_base_of(program), rng)
+    elif family == "pieces":
+        if roll < 0.12:
+            nxt = _op_reserve(_base_of(program), rng)
+        elif roll < 0.22:
+            nxt = _op_piece_resources(_base_of(program), rng)
+    elif family == "go":
+        if roll < 0.15:
+            nxt = _op_go_objective(_base_of(program), rng)
+    if nxt is not None and not structural_program_errors(nxt):
+        return nxt
+    return program
 
 
 def random_program(rng: np.random.Generator, max_attempts: int = 40) -> dict[str, Any]:
@@ -2297,7 +2433,9 @@ def random_program(rng: np.random.Generator, max_attempts: int = 40) -> dict[str
         else:
             cand = _random_piece_base(w, h, blocked, rng)
         if cand is not None and not structural_program_errors(cand):
-            return cand
+            cand = _random_frontier_variant(cand, rng)
+            if not structural_program_errors(cand):
+                return cand
     raise RuntimeError("could not sample a valid random program")
 
 
@@ -2458,6 +2596,7 @@ def propose_program_base_mutation(
 
 
 __all__ = [
+    "OPERATOR_NAMES",
     "propose_program_base_mutation",
     "propose_program_crossover",
     "propose_program_module_crossover",

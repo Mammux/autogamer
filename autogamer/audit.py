@@ -33,6 +33,67 @@ def _score_stats(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def _operator_bandit_summary(
+    operator_stats: dict[str, Any],
+    prior: float,
+) -> dict[str, Any]:
+    """Derive rates and Beta posterior uncertainty from tracked operator stats."""
+    p = max(1e-6, float(prior))
+    out: dict[str, Any] = {}
+    for op, raw in sorted((operator_stats or {}).items()):
+        if not isinstance(raw, dict):
+            continue
+        attempts = int(raw.get("attempts", 0) or 0)
+        valid = int(raw.get("valid", 0) or 0)
+        full = int(raw.get("full", 0) or 0)
+        full_valid = int(raw.get("full_valid", 0) or 0)
+        full_good = int(raw.get("full_good", 0) or 0)
+        confirmed = int(raw.get("confirmed", 0) or 0)
+        confirmed_valid = int(raw.get("confirmed_valid", 0) or 0)
+        confirmed_good = int(raw.get("confirmed_good", 0) or 0)
+        successes = float(raw.get("successes", 0.0) or 0.0)
+        failures = float(raw.get("failures", 0.0) or 0.0)
+        alpha = p + successes
+        beta = p + failures
+        total = max(1e-9, alpha + beta)
+        mean = alpha / total
+        variance = alpha * beta / (total * total * (total + 1.0))
+        out[str(op)] = {
+            "attempts": attempts,
+            "valid": valid,
+            "valid_rate": round(valid / attempts, 4) if attempts else None,
+            "full": full,
+            "full_valid": full_valid,
+            "full_good": full_good,
+            "full_yield": round(full_valid / attempts, 4) if attempts else None,
+            "full_good_rate": round(full_good / full, 4) if full else None,
+            "full_score_mean": (
+                round(float(raw.get("full_score_sum", 0.0)) / full_valid, 4)
+                if full_valid
+                else None
+            ),
+            "confirmed": confirmed,
+            "confirmed_valid": confirmed_valid,
+            "confirmed_good": confirmed_good,
+            "confirmed_yield": (
+                round(confirmed_valid / attempts, 4) if attempts else None
+            ),
+            "confirmed_good_rate": (
+                round(confirmed_good / confirmed, 4) if confirmed else None
+            ),
+            "confirmed_score_mean": (
+                round(float(raw.get("confirmed_score_sum", 0.0)) / confirmed_valid, 4)
+                if confirmed_valid
+                else None
+            ),
+            "successes": round(successes, 4),
+            "failures": round(failures, 4),
+            "posterior_mean": round(mean, 4),
+            "uncertainty": round(math.sqrt(max(0.0, variance)), 4),
+        }
+    return out
+
+
 def _op_names_from_mutation(mut: dict[str, Any]) -> list[str]:
     ops = mut.get("ops")
     if isinstance(ops, list) and ops:
@@ -73,6 +134,7 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         search_config = store.get_meta("search_config") or {}
         last_result = store.get_meta("last_result") or {}
         operator_weights = store.get_meta("operator_weights") or {}
+        operator_stats = store.get_meta("operator_stats") or {}
         migrations = store.get_meta("island_migrations") or []
         started = store.get_meta("last_started_at")
         finished = store.get_meta("last_finished_at")
@@ -418,20 +480,32 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         )
         op_entropy = round(ent / math.log(len(attempt_counts)), 4)
     weight_values = [float(v) for v in (operator_weights or {}).values()]
+    default_allocation = "bandit" if operator_stats else "multiplicative"
+    allocation = str(search_config.get("operator_allocation", default_allocation))
+    if operator_stats and "operator_allocation" not in search_config:
+        allocation = "bandit"
     cap = float(search_config.get("operator_weight_cap", 5.0))
     floor = float(search_config.get("operator_weight_floor", 0.1))
+    prior = float(search_config.get("operator_bandit_prior", 1.0))
+    bandit_stats = _operator_bandit_summary(operator_stats, prior)
     weight_stats = None
     if weight_values:
         weight_stats = {
+            "allocation": allocation,
             "count": len(weight_values),
             "mean": round(statistics.mean(weight_values), 3),
             "min": round(min(weight_values), 3),
             "max": round(max(weight_values), 3),
-            "at_cap": sum(1 for v in weight_values if v >= cap - 1e-6),
-            "at_floor": sum(1 for v in weight_values if v <= floor + 1e-6),
-            "cap": cap,
-            "floor": floor,
         }
+        if allocation != "bandit":
+            weight_stats.update(
+                {
+                    "at_cap": sum(1 for v in weight_values if v >= cap - 1e-6),
+                    "at_floor": sum(1 for v in weight_values if v <= floor + 1e-6),
+                    "cap": cap,
+                    "floor": floor,
+                }
+            )
 
     wall = None
     if started and finished and finished >= started:
@@ -448,8 +522,11 @@ def audit_run(run_dir: str) -> dict[str, Any]:
         "pareto_front_reported": last_result.get("pareto_front"),
         "coverage_reported": last_result.get("coverage"),
         "auto_verified": last_result.get("auto_verified", []),
+        "operator_allocation": allocation,
         "operator_weights": operator_weights,
         "operator_weight_stats": weight_stats,
+        "operator_bandit_stats": bandit_stats,
+        "operator_bandit_prior": prior,
         "operator_attempt_entropy": op_entropy,
     }
     return {
@@ -476,7 +553,10 @@ def format_audit(report: dict[str, Any]) -> str:
             "budget_seconds", "seed", "workers", "islands", "novelty_prob",
             "novelty_weight", "coverage_prob", "crossover_prob",
             "module_mutation_prob", "module_crossover_prob", "adapt_operators",
+            "operator_allocation", "operator_bandit_prior",
+            "operator_confirm_weight", "operator_invalid_weight",
             "uniform_explore_prob", "operator_weight_cap", "operator_weight_floor",
+            "frontier_operator_boost",
             "max_special_share", "promote_batch", "cohort_promotion",
             "bin_novelty_bonus", "top_duplicate_penalty",
             "target_non_square_share", "topology_explore_boost",
@@ -630,11 +710,38 @@ def format_audit(report: dict[str, Any]) -> str:
         )
     ws = run.get("operator_weight_stats") or {}
     if ws:
+        if ws.get("allocation") == "bandit":
+            lines.append(
+                f"Operator posterior weights: n={ws['count']} mean={ws['mean']:.2f} "
+                f"min={ws['min']:.2f} max={ws['max']:.2f}"
+            )
+        else:
+            lines.append(
+                f"Operator weight stats: n={ws['count']} mean={ws['mean']:.2f} "
+                f"min={ws['min']:.2f} max={ws['max']:.2f} at_cap={ws['at_cap']} "
+                f"at_floor={ws['at_floor']} (cap={ws['cap']:.2f}, floor={ws['floor']:.2f})"
+            )
+    bandit = run.get("operator_bandit_stats") or {}
+    if bandit:
         lines.append(
-            f"Operator weight stats: n={ws['count']} mean={ws['mean']:.2f} "
-            f"min={ws['min']:.2f} max={ws['max']:.2f} at_cap={ws['at_cap']} "
-            f"at_floor={ws['at_floor']} (cap={ws['cap']:.2f}, floor={ws['floor']:.2f})"
+            f"Operator bandit stats (prior={run.get('operator_bandit_prior', 1.0):.2f}):"
         )
+        for op, st in sorted(
+            bandit.items(),
+            key=lambda kv: (-int(kv[1].get("attempts", 0)), kv[0]),
+        ):
+            if not st.get("attempts") and not st.get("full") and not st.get("confirmed"):
+                continue
+            lines.append(
+                f"  {op:28s} attempts={st['attempts']:4d} "
+                f"valid_rate={st.get('valid_rate') or 0.0:.2f} "
+                f"full={st['full']:4d} full_yield={st.get('full_yield') or 0.0:.2f} "
+                f"full_good={st['full_good']:4d} "
+                f"confirmed={st['confirmed']:4d} "
+                f"confirmed_yield={st.get('confirmed_yield') or 0.0:.2f} "
+                f"confirmed_good={st['confirmed_good']:4d} "
+                f"mean={st['posterior_mean']:.3f} unc={st['uncertainty']:.3f}"
+            )
     if run.get("operator_attempt_entropy") is not None:
         lines.append(
             f"Operator attempt entropy (normalized): {run['operator_attempt_entropy']:.3f}"

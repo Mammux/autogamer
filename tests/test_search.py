@@ -211,6 +211,66 @@ def test_search_local_refinement_and_operator_weights(tmp_path):
     assert isinstance(res["operator_weights"], dict)
 
 
+def test_search_bandit_operator_stats_and_audit(tmp_path):
+    from autogamer.audit import audit_run, format_audit
+
+    run_dir = str(tmp_path / "bandit")
+    res = run_search(
+        run_dir,
+        _tiny_search(
+            max_candidates=6,
+            exploration_prob=0.0,
+            operator_allocation="bandit",
+            confirm_in_loop=False,
+        ),
+    )
+    store = RunStore(run_dir)
+    stats = store.get_meta("operator_stats")
+    weights = store.get_meta("operator_weights")
+    config = store.get_meta("search_config") or {}
+    store.close()
+    assert config.get("operator_allocation") == "bandit"
+    assert stats and any(int(st.get("attempts", 0)) > 0 for st in stats.values())
+    assert any(int(st.get("full", 0)) > 0 for st in stats.values())
+    for st in stats.values():
+        assert set(
+            {
+                "attempts", "valid", "full", "full_valid", "full_good",
+                "confirmed", "confirmed_valid", "confirmed_good",
+                "successes", "failures",
+            }
+        ).issubset(st)
+    assert weights and all(0.0 < float(v) < 1.0 for v in weights.values())
+    assert res["operator_stats"]
+    report = audit_run(run_dir)
+    bandit = report["run"]["operator_bandit_stats"]
+    assert report["run"]["operator_allocation"] == "bandit"
+    assert bandit and any(st["attempts"] > 0 for st in bandit.values())
+    for st in bandit.values():
+        assert {
+            "valid_rate", "full_yield", "confirmed_yield", "uncertainty"
+        }.issubset(st)
+        assert 0.0 <= st["uncertainty"] <= 0.5
+    text = format_audit(report)
+    assert "Operator bandit stats" in text
+
+
+def test_search_multiplicative_operator_allocation_still_supported(tmp_path):
+    run_dir = str(tmp_path / "multiplicative")
+    res = run_search(
+        run_dir,
+        _tiny_search(
+            max_candidates=3,
+            exploration_prob=0.0,
+            operator_allocation="multiplicative",
+        ),
+    )
+    assert isinstance(res["operator_weights"], dict)
+    store = RunStore(run_dir)
+    assert store.get_meta("operator_stats", {}) == {}
+    store.close()
+
+
 def test_propose_mutation_named_reports_operators():
     import numpy as np
 

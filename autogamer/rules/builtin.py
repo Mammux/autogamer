@@ -185,6 +185,74 @@ def _graph_race_3x3() -> dict[str, Any]:
     )
 
 
+def _graph_lines_4x4() -> dict[str, Any]:
+    edges = []
+    for y in range(4):
+        for x in range(4):
+            c = y * 4 + x
+            if x + 1 < 4:
+                edges.append((c, c + 1))
+            if y + 1 < 4:
+                edges.append((c, c + 4))
+    return build_program(
+        width=4,
+        height=4,
+        topology="graph",
+        edges=edges,
+        win_type="line",
+        k=4,
+        directions=(),
+        mode="both",
+        placement="any",
+        movement="king",
+        capture="replacement",
+        initial="corners",
+        max_turns=64,
+    )
+
+
+def _piece_drop_4x4() -> dict[str, Any]:
+    pieces = [
+        piece_def("K", [move_pattern(steps=KING)], royal=True),
+        piece_def("P", [move_pattern(steps=ORTHO)]),
+    ]
+    initial = [(0, 0, "K"), (0, 1, "P"), (1, 15, "K"), (1, 14, "P")]
+    return build_program(
+        width=4,
+        height=4,
+        mode="pieces",
+        win_type="royal",
+        placement=None,
+        movement=None,
+        capture=None,
+        pieces=pieces,
+        initial_pieces=initial,
+        reserve={"initial": [2, 2], "capture_to_reserve": True, "piece": "P"},
+        max_turns=64,
+        repetition_limit=None,
+    )
+
+
+def _go_lines_5x5() -> dict[str, Any]:
+    return build_program(
+        width=5,
+        height=5,
+        mode="go",
+        win_type="line",
+        k=3,
+        directions=("h", "v"),
+        placement=None,
+        movement=None,
+        capture=None,
+        komi=0.5,
+        ko_rule="simple",
+        allow_suicide=False,
+        passes_to_end=2,
+        max_turns=100,
+        repetition_limit=None,
+    )
+
+
 BUILTINS: dict[str, dict[str, Any]] = {
     "tic_tac_toe": _classic(3, 3, k=3, max_turns=18),
     "misere_tic_tac_toe": _classic(3, 3, k=3, misere=True, max_turns=18),
@@ -307,6 +375,9 @@ BUILTINS: dict[str, dict[str, Any]] = {
     "graph_race_3x3": _graph_race_3x3(),
     "simple_chess": _simple_chess(),
     "mini_go_7x7": _mini_go_7x7(),
+    "graph_lines_4x4": _graph_lines_4x4(),
+    "piece_drop_4x4": _piece_drop_4x4(),
+    "go_lines_5x5": _go_lines_5x5(),
 }
 
 
