@@ -51,6 +51,8 @@ def test_audit_run_and_cli(tmp_path, capsys):
     assert report["diversity"]["families"].get("classic", 0) >= 1
     assert report["lineage"]["lineage_rows"] >= 1
     assert "seed" in report["operators"]
+    assert report["run"]["operator_allocation"] == "bandit"
+    assert "operator_bandit_stats" in report["run"]
     text = format_audit(report)
     assert "Audit:" in text and "Funnel:" in text and "Coverage:" in text
     assert "Operators (from lineage):" in text

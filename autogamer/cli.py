@@ -389,6 +389,12 @@ def _cmd_search(args: argparse.Namespace) -> int:
         cfg.target_non_square_share = float(args.target_non_square_share)
     if getattr(args, "topology_explore_boost", None) is not None:
         cfg.topology_explore_boost = float(args.topology_explore_boost)
+    if getattr(args, "operator_allocation", None) is not None:
+        cfg.operator_allocation = str(args.operator_allocation)
+    if getattr(args, "operator_bandit_prior", None) is not None:
+        cfg.operator_bandit_prior = float(args.operator_bandit_prior)
+    if getattr(args, "frontier_operator_boost", None) is not None:
+        cfg.frontier_operator_boost = float(args.frontier_operator_boost)
     cache_path = None if args.no_cache else (args.cache or default_cache_path())
     cfg.cache_path = cache_path
     if args.promote_threshold is not None:
@@ -895,6 +901,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--topology-explore-boost", type=float, default=None,
         help="multiplicative topology/graph operator boost when below target share (default 2.0)",
+    )
+    sp.add_argument(
+        "--operator-allocation", choices=["bandit", "multiplicative"], default=None,
+        help="adaptive operator allocation: Thompson-sampled Beta posteriors over full/confirmed outcomes (default bandit) or legacy multiplicative weights",
+    )
+    sp.add_argument(
+        "--operator-bandit-prior", type=float, default=None,
+        help="Beta prior pseudo-count for bandit operator allocation (default 1.0)",
+    )
+    sp.add_argument(
+        "--frontier-operator-boost", type=float, default=None,
+        help="multiplicative boost for under-represented frontier mutation operators (default 2.0; <=1 disables)",
     )
     sp.set_defaults(func=_cmd_search)
 

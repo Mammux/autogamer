@@ -27,7 +27,7 @@ from autogamer.rules import BUILTINS
 from autogamer.rules.complexity import program_complexity
 from autogamer.rules.program import canonical_program, program_hash
 from autogamer.rules.program_canonical import symmetry_key
-from autogamer.rules.program_ops import random_program
+from autogamer.rules.program_ops import OPERATOR_NAMES, random_program
 from autogamer.rules.search_mutate import (
     canonicalize_program_for_search,
     program_family,
@@ -59,6 +59,76 @@ class SyncExecutor:
         pass
 
 
+# Frontier mechanics whose mutation operators are boosted while the feature is
+# under-represented in the evaluated rule-program space.
+_FRONTIER_FEATURE_TARGETS: tuple[tuple[str, tuple[str, ...], float], ...] = (
+    ("reserve", ("reserve",), 0.02),
+    ("chain_capture", ("chain_capture",), 0.02),
+    ("regions", ("regions",), 0.03),
+    ("topology:graph", ("graph_edges", "graph_terminals"), 0.15),
+    ("promotion", ("promotion",), 0.02),
+    ("displacement:push", ("displacement",), 0.03),
+    ("displacement:swap", ("displacement",), 0.03),
+    ("cooldown", ("resources",), 0.02),
+    ("limited_uses", ("resources",), 0.02),
+)
+
+_OP_STAT_INT_FIELDS = (
+    "attempts", "valid", "full", "full_valid", "full_good",
+    "confirmed", "confirmed_valid", "confirmed_good",
+)
+_OP_STAT_FLOAT_FIELDS = (
+    "full_score_sum", "confirmed_score_sum", "successes", "failures",
+)
+
+
+def _new_operator_stat() -> dict[str, Any]:
+    stat: dict[str, Any] = {k: 0 for k in _OP_STAT_INT_FIELDS}
+    for k in _OP_STAT_FLOAT_FIELDS:
+        stat[k] = 0.0
+    return stat
+
+
+def _normalize_operator_stat(raw: Any) -> dict[str, Any]:
+    stat = _new_operator_stat()
+    if isinstance(raw, dict):
+        for k in _OP_STAT_INT_FIELDS:
+            try:
+                stat[k] = int(raw.get(k, 0) or 0)
+            except (TypeError, ValueError):
+                stat[k] = 0
+        for k in _OP_STAT_FLOAT_FIELDS:
+            try:
+                stat[k] = float(raw.get(k, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                stat[k] = 0.0
+    return stat
+
+
+def _merge_operator_stats(stats_list: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for stats in stats_list:
+        for op, raw in (stats or {}).items():
+            dst = merged.setdefault(str(op), _new_operator_stat())
+            st = _normalize_operator_stat(raw)
+            for k in _OP_STAT_INT_FIELDS:
+                dst[k] += int(st[k])
+            for k in _OP_STAT_FLOAT_FIELDS:
+                dst[k] += float(st[k])
+    return merged
+
+
+def operator_posterior(stat: dict[str, Any], prior: float = 1.0) -> tuple[float, float]:
+    """Beta posterior mean and standard deviation for one operator."""
+    p = max(1e-6, float(prior))
+    alpha = p + float(stat.get("successes", 0.0))
+    beta = p + float(stat.get("failures", 0.0))
+    total = max(1e-9, alpha + beta)
+    mean = alpha / total
+    variance = alpha * beta / (total * total * (total + 1.0))
+    return mean, math.sqrt(max(0.0, variance))
+
+
 @dataclass
 class SearchConfig:
     budget_seconds: float = 300.0
@@ -76,7 +146,13 @@ class SearchConfig:
     # frontier builtins seeded in addition to the classic defaults when
     # `builtins` is not explicitly given
     frontier_builtins: list[str] | None = field(
-        default_factory=lambda: ["simple_chess", "mini_go_7x7", "hex_chess_4x4"]
+        default_factory=lambda: [
+            "simple_chess",
+            "mini_go_7x7",
+            "hex_chess_4x4",
+            "piece_drop_4x4",
+            "go_lines_5x5",
+        ]
     )
     max_candidates: int | None = None
     min_full_seconds: float = 6.0
@@ -100,16 +176,23 @@ class SearchConfig:
     # Pareto-front parent sampling and focused single-op local refinement
     pareto_fraction: float = 0.2
     refine_prob: float = 0.15
-    # adaptive operator weights updated from full-evaluation outcomes
+    # adaptive operator allocation: "bandit" uses per-operator Beta posteriors
+    # with Thompson sampling over proxy/full/confirmed outcomes; "multiplicative"
+    # keeps the legacy bounded multiplicative weights.
     adapt_operators: bool = True
+    operator_allocation: str = "bandit"
+    operator_bandit_prior: float = 1.0
+    operator_confirm_weight: float = 2.0
+    operator_invalid_weight: float = 0.5
     operator_reward: float = 0.25
     operator_decay: float = 0.08
-    # keep adaptive weights from saturating/collapsing: cap, floor, only decay
-    # truly weak/invalid results, and periodically sample operators uniformly
+    # legacy multiplicative controls (also used in operator_weight_stats audit)
     operator_weight_cap: float = 3.0
     operator_weight_floor: float = 0.35
     operator_weak_threshold: float = 0.15
     uniform_explore_prob: float = 0.10
+    # boost frontier mutation operators while their mechanics/features are rare
+    frontier_operator_boost: float = 2.0
     # cap the share of evaluated candidates from the reduced-profile special
     # families so classic search is not crowded out (None disables the cap)
     max_special_share: float | None = 0.30
@@ -246,6 +329,7 @@ class Island:
     proxy_by_hash: dict[str, dict[str, Any]] = field(default_factory=dict)
     bin_counts: dict[str, int] = field(default_factory=dict)
     operator_weights: dict[str, float] = field(default_factory=dict)
+    operator_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     inflight: int = 0
     last_evaluated_at: float = 0.0
     migrations_in: int = 0
@@ -286,9 +370,11 @@ def run_search(
         _key = _sym_dedup_key(_rec.get("program"))
         if _key is not None:
             symmetry_known.add(_key)
-    feature_counts, _coverage_programs = compute_feature_counts(existing_all)
+    feature_counts, valid_program_count = compute_feature_counts(existing_all)
     loaded_weights = store.get_meta("operator_weights", {}) or {}
     loaded_island_weights = store.get_meta("island_operator_weights", {}) or {}
+    loaded_stats = store.get_meta("operator_stats", {}) or {}
+    loaded_island_stats = store.get_meta("island_operator_stats", {}) or {}
 
     def _stored_island(h: str) -> int:
         if n_islands <= 1:
@@ -317,6 +403,17 @@ def run_search(
             str(k): float(v)
             for k, v in (raw_w if isinstance(raw_w, dict) and raw_w else loaded_weights).items()
         }
+        raw_stats = (
+            loaded_island_stats.get(str(idx), loaded_island_stats.get(idx))
+            if isinstance(loaded_island_stats, dict)
+            else None
+        )
+        source_stats = raw_stats if isinstance(raw_stats, dict) and raw_stats else loaded_stats
+        if isinstance(source_stats, dict):
+            isl.operator_stats = {
+                str(k): _normalize_operator_stat(v)
+                for k, v in source_stats.items()
+            }
         islands.append(isl)
 
     counted_valid: set[str] = set()
@@ -484,6 +581,8 @@ def run_search(
             progress(msg)
 
     def _reward_ops(ops: list[str], valid: bool, score_v: float, island: Island) -> None:
+        if cfg.operator_allocation == "bandit":
+            return
         if not cfg.adapt_operators or not ops:
             return
         weights = island.operator_weights
@@ -503,7 +602,7 @@ def run_search(
                 )
 
     def _proxy_decay(ops: list[str], island: Island) -> None:
-        if not cfg.adapt_operators:
+        if cfg.operator_allocation == "bandit" or not cfg.adapt_operators:
             return
         weights = island.operator_weights
         for op in ops:
@@ -511,6 +610,68 @@ def run_search(
             weights[str(op)] = max(
                 float(cfg.operator_weight_floor), w * 0.995
             )
+
+    def _observe_ops(
+        ops: list[str],
+        fidelity: str,
+        valid: bool,
+        score_v: float,
+        island: Island,
+    ) -> None:
+        if not cfg.adapt_operators or cfg.operator_allocation != "bandit" or not ops:
+            return
+        threshold = float(cfg.promote_threshold)
+        confirm_weight = max(0.0, float(cfg.operator_confirm_weight))
+        invalid_weight = max(0.0, float(cfg.operator_invalid_weight))
+        for op in dict.fromkeys(str(o) for o in ops):
+            stat = island.operator_stats.setdefault(op, _new_operator_stat())
+            if fidelity == "proxy":
+                stat["attempts"] += 1
+                if valid:
+                    stat["valid"] += 1
+                else:
+                    stat["failures"] += invalid_weight
+            elif fidelity == "full":
+                stat["full"] += 1
+                stat["full_score_sum"] += float(score_v)
+                if valid:
+                    stat["full_valid"] += 1
+                    if score_v >= threshold:
+                        stat["full_good"] += 1
+                        stat["successes"] += 1.0
+                    else:
+                        stat["failures"] += 1.0
+                else:
+                    stat["failures"] += invalid_weight
+            elif fidelity == "verified":
+                stat["confirmed"] += 1
+                stat["confirmed_score_sum"] += float(score_v)
+                if valid:
+                    stat["confirmed_valid"] += 1
+                    if score_v >= threshold:
+                        stat["confirmed_good"] += 1
+                        stat["successes"] += confirm_weight
+                    else:
+                        stat["failures"] += confirm_weight
+                else:
+                    stat["failures"] += confirm_weight * invalid_weight
+
+    def _sample_operator_weights(island: Island) -> dict[str, float]:
+        prior = max(1e-6, float(cfg.operator_bandit_prior))
+        names = list(OPERATOR_NAMES)
+        for op in island.operator_stats:
+            if op not in names:
+                names.append(op)
+        weights: dict[str, float] = {}
+        for op in names:
+            st = island.operator_stats.get(op)
+            if st is None:
+                weights[op] = float(rng.beta(prior, prior))
+            else:
+                alpha = prior + float(st.get("successes", 0.0))
+                beta = prior + float(st.get("failures", 0.0))
+                weights[op] = float(rng.beta(alpha, beta))
+        return weights
 
     def _needs_confirmation(score_v: float, island: Island) -> bool:
         if score_v >= float(cfg.confirm_threshold):
@@ -527,6 +688,7 @@ def run_search(
         return bool(top) and score_v > float(top[-1].get("score", 0.0))
 
     def handle_result(task: dict[str, Any], raw: dict[str, Any], from_cache: bool) -> dict[str, Any]:
+        nonlocal valid_program_count
         rec = raw
         h = task["hash"]
         fidelity = task["fidelity"]
@@ -650,6 +812,13 @@ def run_search(
                 if island.archive.add(rec):
                     counters["promoted"] += 1
             full_ops = [str(op) for op in (full_meta.get("ops") or ops)]
+            _observe_ops(
+                full_ops,
+                "verified",
+                bool(rec.get("valid")),
+                float(rec.get("score", 0.0)),
+                island,
+            )
             _reward_ops(full_ops, confirmed, float(confirmed_score or 0.0), island)
         else:
             store.save_record(rec)
@@ -659,6 +828,14 @@ def run_search(
             symmetry_known.add(_skey)
         if rec.get("valid"):
             island.archive.observe(rec)
+        if fidelity in ("proxy", "full"):
+            _observe_ops(
+                ops,
+                fidelity,
+                bool(rec.get("valid")),
+                float(rec.get("score", 0.0)),
+                island,
+            )
         if fidelity == "full" and rec.get("valid") and not confirm_pending:
             conf_status = str((rec.get("confirmation") or {}).get("status", ""))
             if conf_status == "not_required":
@@ -672,6 +849,7 @@ def run_search(
                 _proxy_decay(ops, island)
         if rec.get("valid") and h not in counted_valid:
             counted_valid.add(h)
+            valid_program_count += 1
             fam_rec = _record_family(rec)
             if fam_rec in family_eval_counts:
                 family_eval_counts[fam_rec] += 1
@@ -961,9 +1139,12 @@ def run_search(
                                     "parent2_hash": record_key(mate),
                                 },
                             )
-                use_weights = (
-                    dict(island.operator_weights) if cfg.adapt_operators else {}
-                )
+                if cfg.adapt_operators and cfg.operator_allocation == "bandit":
+                    use_weights = _sample_operator_weights(island)
+                else:
+                    use_weights = (
+                        dict(island.operator_weights) if cfg.adapt_operators else {}
+                    )
                 if rng.random() < float(cfg.uniform_explore_prob):
                     use_weights = {}
                 topo_total = sum(topology_eval_counts.values())
@@ -980,6 +1161,17 @@ def run_search(
                     if graph_share < 0.08:
                         boost = float(cfg.topology_explore_boost)
                         for op_name in ("graph_edges", "graph_terminals"):
+                            use_weights[op_name] = (
+                                float(use_weights.get(op_name, 1.0)) * boost
+                            )
+                if float(cfg.frontier_operator_boost) > 1.0:
+                    n_programs = max(1, int(valid_program_count))
+                    for feat, op_names, target_share in _FRONTIER_FEATURE_TARGETS:
+                        threshold = max(2, int(math.ceil(target_share * n_programs)))
+                        if feature_counts.get(feat, 0) >= threshold:
+                            continue
+                        boost = float(cfg.frontier_operator_boost)
+                        for op_name in op_names:
                             use_weights[op_name] = (
                                 float(use_weights.get(op_name, 1.0)) * boost
                             )
@@ -1247,21 +1439,39 @@ def run_search(
                 cache.close()
 
     store.set_meta("last_finished_at", time.time())
+    merged_stats: dict[str, dict[str, Any]] = {}
     if cfg.adapt_operators:
-        merged_weights: dict[str, list[float]] = {}
-        for isl in islands:
-            for k, v in isl.operator_weights.items():
-                merged_weights.setdefault(str(k), []).append(float(v))
-        operator_weights = {
-            k: float(sum(vals) / max(1, len(vals)))
-            for k, vals in merged_weights.items()
-        }
-        store.set_meta("operator_weights", operator_weights)
-        if n_islands > 1:
-            store.set_meta(
-                "island_operator_weights",
-                {str(isl.id): isl.operator_weights for isl in islands},
+        if cfg.operator_allocation == "bandit":
+            merged_stats = _merge_operator_stats(
+                [isl.operator_stats for isl in islands]
             )
+            prior = max(1e-6, float(cfg.operator_bandit_prior))
+            operator_weights = {
+                op: operator_posterior(st, prior)[0]
+                for op, st in merged_stats.items()
+            }
+            store.set_meta("operator_stats", merged_stats)
+            store.set_meta("operator_weights", operator_weights)
+            if n_islands > 1:
+                store.set_meta(
+                    "island_operator_stats",
+                    {str(isl.id): isl.operator_stats for isl in islands},
+                )
+        else:
+            merged_weights: dict[str, list[float]] = {}
+            for isl in islands:
+                for k, v in isl.operator_weights.items():
+                    merged_weights.setdefault(str(k), []).append(float(v))
+            operator_weights = {
+                k: float(sum(vals) / max(1, len(vals)))
+                for k, vals in merged_weights.items()
+            }
+            store.set_meta("operator_weights", operator_weights)
+            if n_islands > 1:
+                store.set_meta(
+                    "island_operator_weights",
+                    {str(isl.id): isl.operator_weights for isl in islands},
+                )
     if n_islands > 1:
         store.set_meta("island_migrations", migration_history)
     verified_final = {
@@ -1363,6 +1573,7 @@ def run_search(
             if cfg.adapt_operators
             else {}
         ),
+        "operator_stats": merged_stats if cfg.adapt_operators else {},
         "best": (
             {
                 "hash": best_rec["program_hash"],
